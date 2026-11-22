@@ -32,15 +32,8 @@ M.HEAVY_CYCLES, M.HEAVY_MIN = 6, 200
 
 M.PARAMS = { attention = 0.4, use_gold = 0.9, praise = 0.30, direct_command = 0.03, mistake = 0.35, miss = 0.50, noise = 0.04 }
 
--- A small reproducible generator (no math.random state shared with anything else).
-local function rng(seed)
-    local state = (tonumber(seed) or 1) % 2147483647
-    if state == 0 then state = 1 end
-    return function()
-        state = (state * 48271) % 2147483647
-        return state / 2147483647
-    end
-end
+-- A small reproducible generator (no math.random state shared with anything else): eval/lib.lua's, numbers in (0, 1).
+local rng = require("eval.lib").uniform
 
 --- The event (if any) one search leaves behind, given where the gold ranked.
 --- rank: the gold's position among the results (nil: not offered); first_id: the first result.

@@ -30,11 +30,7 @@ do local i=1 while i<=#arg do
     elseif arg[i]=="--lr" then LR=tonumber(arg[i+1]); i=i+2
     else i=i+1 end end end
 
-local function load_jsonl(p)
-    local f=assert(io.open(p,"r")); local r={}
-    for line in f:lines() do if line:match("%S") then local o=cjson.decode(line); if o then r[#r+1]=o end end end
-    f:close(); return r
-end
+local load_jsonl = require("eval.lib").read_jsonl
 local corpus  = load_jsonl("eval/personalization/corpus.jsonl")
 local queries = load_jsonl("eval/personalization/queries.jsonl")
 

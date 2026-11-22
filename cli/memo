@@ -1427,7 +1427,7 @@ Options:
   --no-gguf             Never pick / suggest the in-process GGUF embedder
   -h, --help            Show this help and exit
 
-Federation (optional — see README "Team memory (federation)"):
+Federation (optional — see FEDERATION.md):
   --org-url URL         Join an org central as a dev (local network / VPN only):
                         read-only org replica + feedback push. Creates this
                         device's key and asks the central to pair it — the org
@@ -2054,7 +2054,7 @@ _calibrate_mcp_phase() {
     echo ""
     _mcp_print_config "" | sed 's/^/  /'
     echo "  (Claude Code with the luamemo plugin needs nothing: the plugin starts memo mcp.)"
-    echo "  More clients: README.md → Connect any MCP client."
+    echo "  More clients: mcp/README.md."
     echo ""
 }
 

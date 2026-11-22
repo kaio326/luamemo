@@ -74,6 +74,13 @@ function M.available(cfg)
     return (m ~= nil and m ~= "") and not ffishim.missing(cfg) and require("luamemo.util").exists(m)
 end
 
+--- Load the shim and model once (cached in _handle) -> true | nil, err.
+function M.load(cfg)
+    local ok, err = pcall(ensure, cfg)
+    if not ok then return nil, "generate: " .. tostring(err) end
+    return true
+end
+
 --- complete(prompt, cfg, opts) -> string | nil, err. Greedy/deterministic. opts.max_tokens (cfg.max_tokens, 256).
 function M.complete(prompt, cfg, opts)
     local ok, res = pcall(function()

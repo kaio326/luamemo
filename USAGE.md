@@ -1,0 +1,165 @@
+# Using luamemo
+
+The day-to-day reference: where the data is, how memory keeps itself tidy, the `memo`
+commands, settings and the codebase map. The MCP tools an agent calls are in
+[mcp/README.md](mcp/README.md).
+
+## Where your data lives
+
+| Path | What |
+|---|---|
+| `~/.local/share/luamemo/<name>.db` | one database per project (`$XDG_DATA_HOME/luamemo`; the directory is 0700, the files 0600). An org's projects on one machine share one. |
+| `~/.local/share/luamemo/backups/` | `memo backup`'s copies |
+| `~/.config/luamemo/` | `vault.key` (the vault's key), `keyring.db` / `keyring.key` (this device's identity), `orgs.json` (which database each org uses), `trusted_rc` (settings files you trusted), `clients.json` (the MCP clients that started luamemo: names and versions) — `MEMO_FEDERATION_DIR` moves it |
+| `<project>/.luamemorc` | the project's settings: which database, which embedder (kept out of git) |
+| `~/.luamemorc` | settings for every project |
+
+A database holds the project's memories and their vectors, knowledge-graph facts,
+observations, feedback, learned weights and the vault's encrypted secrets. SQLite's
+write-ahead log lets the MCP server, `memo` and the hooks use it at the same time.
+
+```bash
+memo backup                           # a consistent copy, safe while agents use the database
+memo backup ~/safe/my-app.db
+memo export > my-app.jsonl            # memories + facts as JSON Lines (vectors too, unless --no-vectors)
+memo import my-app.jsonl --db other   # into another database — re-embedded if its embedder differs
+```
+
+A backup is the database alone: keep `~/.config/luamemo/vault.key` too, or the secrets
+in it can't be read. Importing the same export twice adds nothing. Moving to another
+embedder: `memo config set …` then `memo reembed --all` ([EMBEDDERS.md](EMBEDDERS.md)).
+
+## How memory stays tidy
+
+Every memory has an `importance` (0–10, default 1) and an optional daily `decay_rate`,
+and sits in a **tier**: 0 ephemeral, 1 working, 2 consolidated, 3 core. The tier follows
+the importance unless it is set (`< 0.3` → 0 · `< 5` → 1 · `< 9` → 2 · `≥ 9` → 3), and
+search hides tier 0 unless asked (`tier_min: 0`).
+
+Self-maintenance is on by default and runs beside the agent, never inside its calls: a
+write that makes it due starts `memo maintain` as a silent background process (so does
+the session brief, once a day, when a review is due or the usage log is to be pruned),
+and a search never waits on a language model. It does three things:
+
+- **The digest** promotes memories proven useful, folds related ones into observations
+  and lets stale scratch notes fade.
+- **Summarizing:** old, low-weight memories are summarized once a day by the language
+  model you configured (`MEMO_GEN_MODEL`; without one they are joined as they were).
+- **Folding never deletes at once.** A memory folded into a summary or an observation is
+  archived — hidden, kept for 30 days — and then reviewed against what replaced it. It is
+  deleted only if it was never shown useful or the summary holds its facts; otherwise the
+  missing facts are added to the summary and it waits again (restored, never deleted,
+  after two such corrections). If what it was folded into has since disappeared it is
+  given back too — restored to its tier, or, for a tier-0 memory, kept (back as it was,
+  hidden like any tier-0 memory); raw conversation the digest folded into an observation
+  is the one exception: deleted unless it was ever useful. Every deletion is recorded in
+  the database's `.maintenance.log` (next to the file) first, and is not made if the
+  record cannot be written.
+
+`memo maintain` runs it by hand (below); learning from use adds to it
+([LEARNING.md](LEARNING.md)).
+
+## The memo CLI
+
+`memo help` lists every flag. The commands:
+
+| Command | What it does |
+|---|---|
+| `memo calibrate` | Set up a project: embedder, database, existing knowledge, MCP clients (`--help`) |
+| `memo mcp [--project P]` · `--print-config` | The MCP server, as clients start it / the entry that starts it ([mcp/README.md](mcp/README.md)) |
+| `memo gguf [status / install]` | The in-process GGUF embedder's runtime: what is in use; install the release's prebuilt one |
+| `memo maintain [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet] [--max-seconds N]` | The maintenance that runs beside the agent — the digest, one batch of summarizing, the review of folded memories whose grace period is over, the learned reranker's training, the usage log's retention. A write that makes it due starts it in the background, silent (`<database>.maintenance.log` has the result); run by hand it prints a line per scope, and what went wrong. `--max-seconds N` (default 900): no part is started after N seconds, for the whole run however many scopes `--all` takes, and the review stops there; N must be a positive number or it is a usage error |
+| `memo usage [--scope S] [--days N] [--gap SECONDS] [--json]` | What the usage log says about how your agent really uses memory — searches, follow-ups within `--gap` seconds (default 120: asked again / in other words), what was said afterwards, where a memory confirmed useful stood in the results. Needs `MEMO_FEEDBACK_ENABLED=true`; reads only |
+| `memo eval status / install / fetch / run / history / build-corpus` | The retrieval benchmarks on your machine — R@k, miss rate, bytes to the right memory — from an optional, checksum-checked kit ([eval/README.md](eval/README.md)) |
+| `memo ping` / `memo doctor` | Health check (libraries, database, embedder) / corpus health (truncation, row sizes), the GGUF runtime when the embedder is `gguf_ffi`, and MCP clients too old for something luamemo needs |
+| `memo write` / `search` / `recent` / `get` / `update` | The memories, as the MCP tools do |
+| `memo delete ID` · `memo delete --scope S [--kind K] [--meta JSON] [--yes]` | Delete one (a `warning` in the answer when the observations made from it could not be removed), or preview a filter and delete it with `--yes` |
+| `memo context QUERY` | Search + current facts in one block, formatted for an agent |
+| `memo brief` | The session-start digest a hook injects (memories, code map, pending org decisions) |
+| `memo kg assert / query / invalidate / timeline` | The knowledge graph — recording facts is for people and their scripts; `memo search` and `memory_search` return the current ones ([KG.md](KG.md)) |
+| `memo promote` / `summarize` / `digest` / `consolidate` | Session promotion and maintenance |
+| `memo sense` / `memo learn SCOPE [--status / --rollback]` | Feedback signals; the learned reranker ([LEARNING.md](LEARNING.md)) |
+| `memo agent install \| uninstall \| status \| import-notes` | Claude Code: hooks in `~/.claude/settings.json`, a block in `CLAUDE.md`, the project's Claude memory notes moved into luamemo (`memo calibrate` does it; [HOOKS.md](HOOKS.md)) |
+| `memo embed TEXT [--compare-to TEXT]` | The embedder's view of a text |
+| `memo tune-weights --scope S` | Measure the best search blend; prints the `memo config set` that applies it |
+| `memo reembed --scope S / --all` | Re-embed after switching embedders |
+| `memo index ingest / update / search / explore / status / invalidate / diff` | The codebase map (below) |
+| `memo backup` / `export` / `import` | Copies and transfers (above) |
+| `memo config list / get / set / unset / check / trust` | Settings ([SETTINGS.md](SETTINGS.md)) |
+| `memo secret-store / secret-list / secret-delete / secret-execute` | The vault ([SECRETS.md](SECRETS.md)) |
+| `memo org …` / `memo serve` | Team memory: a dev's replica and proposals; the central's pairing, review, directives ([FEDERATION.md](FEDERATION.md)) |
+| `memo setup` | Write first-run instructions for an agent (`SETUP_CHECK`) |
+
+`memo` works on the database the project's `.luamemorc` names (the project is
+`calibrate --root` / `mcp --project` when given, else `MEMO_PROJECT`, else the nearest
+directory from here upward with a `.luamemorc`, so any subfolder works). Output is JSON
+unless a command says otherwise; exit status 0 is success, 1 means the command failed, 2
+a usage error (a bad option or a missing argument).
+
+## Settings
+
+Every setting is a `MEMO_<NAME>` line in the project's `.luamemorc`, in `~/.luamemorc`
+(every project), or an environment variable — the project's file wins. `memo config`
+reads and changes them:
+
+```bash
+memo config list                          # every setting, its value and where it comes from
+memo config set MEMO_DEDUP_THRESHOLD 0.9  # checked (type, range), then written
+memo config set MEMO_RERANK_TOP_N 10 --user
+memo config check                         # values that don't parse, names luamemo doesn't read
+```
+
+- Settings files are **data**: nothing in them runs.
+- A project's `.luamemorc` is used only when **memo wrote it** (`memo calibrate`, `memo
+  config set`) **or you trusted it**: one committed to git, downloaded with the project
+  or edited by hand is ignored until you review it and run `memo config trust` (again
+  whenever it changes).
+- A project's file never names code to run: `MEMO_LUA`, `MEMO_LIB_SQLITE3`,
+  `MEMO_LIB_SODIUM` and `MEMO_GGUF_SHIM` (and its older name `MEMO_GEMMA_SHIM`) are read
+  only from the environment and `~/.luamemorc`.
+- A credential never goes into a setting: store it with `memo secret-store NAME` and
+  refer to it — `MEMO_EMBEDDER_HEADERS='{"Authorization": "Bearer {secret:NAME}"}'`.
+- Over MCP, settings are read-only (`memory_status` with `details`) — people change them
+  with `memo config`.
+
+[SETTINGS.md](SETTINGS.md) lists every setting with its default and meaning — generated
+from the code (`memo config list --markdown`), so it can't fall behind.
+
+## Codebase index
+
+`memo index` maps a whole repository into searchable rows so an agent can find **where**
+code lives and **what** a file defines without grepping or reading files. The map lives
+in its own `codeindex:<project>` scope, apart from your memories, and costs nothing until
+queried.
+
+```bash
+memo index ingest                         # the whole repository (scope codeindex:<project>: MEMO_SCOPE without its repo:)
+memo index update                         # only changed / new / deleted files
+memo index ingest --extensions lua,py     # narrow the walk
+memo index ingest --exclude dist/,fixtures/   # skip more (added to .git, vendor/, node_modules/)
+memo index search "where is dedup handled"
+memo index explore "store.write"          # callers and callees
+memo index diff --commit HEAD             # a commit's hunks, attributed to symbols
+```
+
+**Rows:** `file` (one per file, kept out of vector search to bound embedding cost),
+`symbol` (functions, classes, methods — `path`, `line`, type, exported), `dependency`
+(import / require edges, also in the knowledge graph for `explore`) and `diff` (commit
+hunks).
+
+**Languages:** pure-Lua parsers for Lua, Python and JavaScript/TypeScript; for any other
+language universal-ctags is used when it is on `PATH` (files are indexed either way).
+
+**Never indexed:** files git ignores (tracked files are kept; `--no-gitignore` turns
+this off) and, whatever the flags, credential files — `.env` / `.env.*` (templates like
+`.env.example` are kept), `.envrc`, `.luamemorc`, `.memorc`, `.pgpass`, `.netrc`,
+`.npmrc`, `.pypirc`, `.htpasswd`, `.git-credentials`, `*.pem` / `*.key` / `*.p12` /
+`*.pfx` / `*.jks` / `*.keystore`, SSH private keys, and anything under `.ssh/`, `.aws/`
+or `.gnupg/`. The map is served to agents and file rows keep each file's first line, so
+a credential must never land there; a map that holds such a file is purged by the next
+`memo index update`.
+
+**For agents:** `index_status` (is there a map?), `index_search` (find code — compact
+`path:line — name (type) — doc` lines, not file contents), `index_outline` (everything a
+file defines, before editing it), `index_explore` (blast radius before refactoring). The
+map locates; the file on disk stays the truth to read before editing.

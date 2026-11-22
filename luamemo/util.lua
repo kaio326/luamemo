@@ -414,12 +414,34 @@ function M.exists(p)
     return false
 end
 
---- Is the path a directory?
-function M.is_dir(p)
+-- `test FLAG path` → true / false (os.execute returns 0 on LuaJIT, true with 5.2 compatibility).
+local function path_test(flag, p)
     if type(p) ~= "string" or p == "" then return false end
-    local r = os.execute("test -d " .. M.shell_quote(p))
+    local r = os.execute("test " .. flag .. " " .. M.shell_quote(p))
     return r == 0 or r == true
 end
+
+--- Is the path a directory?
+function M.is_dir(p) return path_test("-d", p) end
+
+--- Does anything exist at the path — a file, a directory, a device, or a link to one — whatever its permissions?
+--- (M.exists needs a file it can read.)
+function M.exists_path(p) return path_test("-e", p) end
+
+--- A field of what the path names, a link followed: "mode" → the octal permission bits ("600"), "inode" → the inode
+--- number as text. GNU stat -c, else BSD / macOS stat -f. nil when the path does not exist.
+local STAT_FORMATS = { mode = { gnu = "%a", bsd = "%Lp" }, inode = { gnu = "%i", bsd = "%i" } }
+function M.stat(p, field)
+    local fmt = STAT_FORMATS[field or "mode"]
+    assert(fmt, "util.stat: unknown field " .. tostring(field))
+    if type(p) ~= "string" or p == "" then return nil end
+    local q = M.shell_quote(p)
+    -- (both silenced: on macOS the GNU form always fails first, and a missing path fails both)
+    return M.sh(("stat -L -c %s %s 2>/dev/null || stat -L -f %s %s"):format(fmt.gnu, q, fmt.bsd, q)):match("^(%d+)")
+end
+
+--- The octal permission bits of what the path names, a link followed ("600"), or nil.
+function M.mode(p) return M.stat(p, "mode") end
 
 --- The values of a list that are numbers, as whole numbers (ids from a caller or from stored metadata): what is not one
 --- is left out.
@@ -439,10 +461,21 @@ function M.clamp_tier(x)
 end
 
 --- Is the path a symbolic link (the link itself, whatever it points at)?
-function M.is_symlink(p)
-    if type(p) ~= "string" or p == "" then return false end
-    local r = os.execute("test -L " .. M.shell_quote(p))
-    return r == 0 or r == true
+function M.is_symlink(p) return path_test("-L", p) end
+
+--- May this process write to the path (a file, or a directory to create files in)?
+function M.is_writable(p) return path_test("-w", p) end
+
+--- The absolute path a path names once every link is followed (`readlink -f`), also when its last component does not
+--- exist yet (a dangling link, a new file) → path, or nil when it cannot be followed (a missing directory on the way, a
+--- loop). The name is kept as it is (only readlink's own newline is removed).
+function M.canonical(p)
+    if type(p) ~= "string" or p == "" then return nil end
+    local h = io.popen("readlink -f -- " .. M.shell_quote(p) .. " 2>/dev/null")   -- `--`: a name like "-x" is a path
+    if not h then return nil end
+    local out = h:read("*a"); h:close()
+    out = out:gsub("\n$", "")
+    return out ~= "" and out or nil
 end
 
 -- libc, when LuaJIT's FFI is available (mkdir / chmod / umask). nil otherwise — the

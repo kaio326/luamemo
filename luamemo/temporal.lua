@@ -2,11 +2,23 @@
 -- Natural-language temporal expression parser + proximity boost helper.
 --
 -- Public API:
---   temporal.parse(query_str)
---     → { since = epoch, until_ = epoch, center = epoch, half_secs = N } | nil
+--   temporal.parse(query_str [, now_epoch])
+--     → { since = epoch, until_ = epoch, focus = epoch, reach = N [, running = true] } | nil
+--     `focus` is the instant the ranking prefers and `reach` the distance (seconds, at least 1)
+--     at which a memory's closeness to it falls to 0. A period that is over ("last month",
+--     "in June", "yesterday", "last week") is ranked by closeness to its middle (focus = the
+--     middle, reach = half its span). Any period that includes now ("today", "this week / month /
+--     year", "past week", "recently", "last N days / weeks / months / years", "in 2026" or "2026"
+--     during 2026) is `running`: it ends at now and ranks its newest memories first (until_ =
+--     focus = now, reach = now - since). Before 2026-11 a running period was also ranked around
+--     its middle, so from the 16th "this month" put a memory from the 15th above today's.
+--     `now_epoch` defaults to os.time() (tests pass a fixed one).
+--
+--   temporal.closeness(epoch, window) → 0..1   (1 at the focus, 0 at `reach` or more away, and 0
+--     after now in a running period) — the one rule the temporal leg and proximity_boost share
 --
 --   temporal.proximity_boost(row_created_at_epoch, window, alpha)
---     → multiplier   (1 + alpha*(prox - 0.5), default alpha = 0.2)
+--     → multiplier   (1 + alpha*(closeness - 0.5), default alpha = 0.2)
 --
 -- Zero external dependencies.  Pure Lua 5.1.
 
@@ -16,54 +28,46 @@ local M = {}
 -- Utilities
 -- ---------------------------------------------------------------------------
 
-local function now()
-    return os.time()
-end
-
 -- Return seconds since epoch for midnight of a date given as a table
 -- { year, month, day }.
 local function date_epoch(y, m, d)
     return os.time({ year = y, month = m, day = d, hour = 0, min = 0, sec = 0 })
 end
 
--- Build a {since, until_} window centred at `center_epoch` with
--- `half_secs` seconds on each side.
+-- The {since, until_} window `half_secs` seconds on each side of `center_epoch`.
 local function sym_window(center_epoch, half_secs)
-    return {
-        since   = center_epoch - half_secs,
-        until_  = center_epoch + half_secs,
-        center  = center_epoch,
-        half_secs = half_secs,
-    }
+    return { since = center_epoch - half_secs, until_ = center_epoch + half_secs }
+end
+
+-- A whole calendar day starting at midnight `since`.
+local function day_window(since)
+    return { since = since, until_ = since + 86399 }
 end
 
 -- Return a window spanning a whole calendar month (y, m).
 local function month_window(y, m)
-    local since  = date_epoch(y, m, 1)
     -- Next month's first day minus one second.
     local next_m = m == 12 and 1 or m + 1
     local next_y = m == 12 and y + 1 or y
-    local until_ = date_epoch(next_y, next_m, 1) - 1
-    local half   = math.floor((until_ - since) / 2)
-    return {
-        since     = since,
-        until_    = until_,
-        center    = since + half,
-        half_secs = half,
-    }
+    return { since = date_epoch(y, m, 1), until_ = date_epoch(next_y, next_m, 1) - 1 }
 end
 
 -- Return a window spanning a whole year y.
 local function year_window(y)
-    local since  = date_epoch(y, 1, 1)
-    local until_ = date_epoch(y + 1, 1, 1) - 1
-    local half   = math.floor((until_ - since) / 2)
-    return {
-        since     = since,
-        until_    = until_,
-        center    = since + half,
-        half_secs = half,
-    }
+    return { since = date_epoch(y, 1, 1), until_ = date_epoch(y + 1, 1, 1) - 1 }
+end
+
+-- Where the ranking of window `w` looks, given now `t` (see the header): a period that contains
+-- now ends at now and prefers its newest memories; a past one prefers its middle.
+local function set_focus(w, t)
+    if w.since <= t and t <= w.until_ then
+        w.until_, w.running = t, true
+        w.focus, w.reach = t, math.max(1, t - w.since)   -- at least 1 s: at the very start of a period, t == since
+    else
+        w.reach = math.max(1, math.floor((w.until_ - w.since) / 2))
+        w.focus = w.since + w.reach
+    end
+    return w
 end
 
 -- Month name → number.
@@ -90,18 +94,9 @@ local function season_window(season_name, reference_year)
     local sm, em = s[1], s[2]
     local sy = reference_year
     local ey = reference_year
-    if sm > em then
-        -- winter: Dec ref_year .. Feb (ref_year+1)
-        ey = sy + 1
-        local since  = date_epoch(sy, sm, 1)
-        local until_ = date_epoch(ey, em + 1, 1) - 1
-        local half   = math.floor((until_ - since) / 2)
-        return { since = since, until_ = until_, center = since + half, half_secs = half }
-    end
-    local since  = date_epoch(sy, sm, 1)
-    local until_ = date_epoch(ey, em + 1, 1) - 1
-    local half   = math.floor((until_ - since) / 2)
-    return { since = since, until_ = until_, center = since + half, half_secs = half }
+    -- winter: Dec ref_year .. Feb (ref_year+1)
+    if sm > em then ey = sy + 1 end
+    return { since = date_epoch(sy, sm, 1), until_ = date_epoch(ey, em + 1, 1) - 1 }
 end
 
 -- ---------------------------------------------------------------------------
@@ -120,17 +115,13 @@ end
 -- "today"
 rule("today", function(_, t)
     local d = os.date("*t", t)
-    local since  = date_epoch(d.year, d.month, d.day)
-    local until_ = since + 86399
-    return { since = since, until_ = until_, center = since + 43200, half_secs = 43200 }
+    return day_window(date_epoch(d.year, d.month, d.day))
 end)
 
 -- "yesterday"
 rule("yesterday", function(_, t)
     local d = os.date("*t", t - 86400)
-    local since  = date_epoch(d.year, d.month, d.day)
-    local until_ = since + 86399
-    return { since = since, until_ = until_, center = since + 43200, half_secs = 43200 }
+    return day_window(date_epoch(d.year, d.month, d.day))
 end)
 
 -- "recently" → last 30 days
@@ -280,12 +271,12 @@ rule("^(%d%d%d%d)$", function(caps, t)
 end)
 
 -- ---------------------------------------------------------------------------
--- parse(query_str) → window | nil
+-- parse(query_str [, now_epoch]) → window | nil   (see the header)
 -- ---------------------------------------------------------------------------
-function M.parse(query)
+function M.parse(query, now_epoch)
     if type(query) ~= "string" or query == "" then return nil end
     local q = query:lower()
-    local t = now()
+    local t = now_epoch or os.time()
     for _, r in ipairs(RULES) do
         -- Collect captures from the pattern.
         local caps = { q:match(r.pat) }
@@ -295,7 +286,7 @@ function M.parse(query)
         if matched then
             if caps[1] == nil then caps = {} end  -- pattern had no captures
             local w = r.fn(caps, t)
-            if w then return w end
+            if w then return set_focus(w, t) end
         end
     end
     return nil
@@ -303,19 +294,32 @@ end
 
 -- ---------------------------------------------------------------------------
 -- proximity_boost(row_created_at_epoch, window, alpha)
--- Returns a multiplier in the range [1 - alpha/2, 1 + alpha/2].
--- When the row is exactly at the window centre → prox=1.0 → boost = 1 + alpha*0.5
--- When the row is at or beyond the window edge → prox=0.0 → boost = 1 - alpha*0.5
+-- Returns a multiplier in the range [1 - alpha/2, 1 + alpha/2], from closeness() below.
+-- When the row is exactly at the window's focus                → boost = 1 + alpha*0.5
+-- When the row is `reach` or more away (or after a running one) → boost = 1 - alpha*0.5
 -- Default alpha = 0.2  → range [0.90, 1.10].
 -- ---------------------------------------------------------------------------
 function M.proximity_boost(row_epoch, window, alpha)
     if not window or not row_epoch then return 1.0 end
     alpha = alpha or 0.2
-    local half = window.half_secs
-    if half <= 0 then return 1.0 end
-    local dist = math.abs(row_epoch - window.center)
-    local prox = math.max(0.0, 1.0 - dist / half)
-    return 1.0 + alpha * (prox - 0.5)
+    return 1.0 + alpha * (M.closeness(row_epoch, window) - 0.5)
+end
+
+-- ---------------------------------------------------------------------------
+-- closeness(epoch, window) → 0..1: how near `epoch` (seconds, fractions allowed) is to what the window
+-- prefers — 1 at its focus, 0 at `reach` or more away. The ONE rule both the temporal leg and
+-- proximity_boost use. A running period ends now: its focus is now in whole seconds, so anything in
+-- the current second is "now" (1), and anything after the current second is outside the period (0).
+-- ---------------------------------------------------------------------------
+function M.closeness(epoch, window)
+    local dist
+    if window.running then
+        if epoch >= window.focus + 1 then return 0.0 end
+        dist = math.max(0, window.focus - epoch)
+    else
+        dist = math.abs(epoch - window.focus)
+    end
+    return math.max(0.0, 1.0 - dist / window.reach)
 end
 
 -- ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
 local json    = require("luamemo.json")
 local metrics = require("eval.metrics")
+local lib     = require("eval.lib")
 
 local args = { embedder = "hash", out = nil, queries = "eval/codemap/queries.jsonl", root = nil, n = nil }
 do
@@ -83,11 +84,9 @@ end
 -- grep: files holding the most of the words first (then the most hits), read whole.
 local function grep_rank(q, gold) return require("eval.grep_baseline").rank(files, q, gold, metrics.LIMIT) end
 
-local queries = {}
-for line in io.lines(args.queries) do
-    local q = line:match("%S") and json.decode(line)
-    if q then queries[#queries + 1] = q end
-    if args.n and #queries >= args.n then break end
+local queries = lib.read_jsonl(args.queries)
+if args.n and #queries > args.n then
+    for i = #queries, args.n + 1, -1 do queries[i] = nil end
 end
 
 local m = metrics.new()
@@ -110,18 +109,10 @@ for _, q in ipairs(queries) do
 end
 
 local overall = metrics.summary(m)
-local function median(t)
-    if #t == 0 then return nil end
-    local s = {}
-    for i, v in ipairs(t) do s[i] = v end
-    table.sort(s)
-    local mid = math.floor(#s / 2) + 1
-    return #s % 2 == 1 and s[mid] or (s[mid - 1] + s[mid]) / 2
-end
 local sum = 0
 for _, v in ipairs(grep_hit) do sum = sum + v end
 overall.grep_bytes_to_hit_mean = #grep_hit > 0 and sum / #grep_hit or nil
-overall.grep_bytes_to_hit_median = median(grep_hit)
+overall.grep_bytes_to_hit_median = lib.median(grep_hit)
 overall.grep_miss_rate = #queries > 0 and grep_miss / #queries or 0
 print(("index_search: R@1 %.1f %% · miss %.1f %% · bytes to hit %s   grep: bytes to hit %s · miss %.1f %%"):format(
     100 * overall["recall@1"], 100 * overall.miss_rate, tostring(overall.bytes_to_hit_mean and

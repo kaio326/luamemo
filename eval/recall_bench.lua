@@ -35,7 +35,10 @@
 -- recall@K / MRR numbers against a locked-in baseline. Designed to run
 -- in <5 s with no network deps so it can guard regressions in any CI
 -- pipeline. Non-zero exit on metric drift beyond the configured
--- tolerance (default 0.001 absolute).
+-- tolerance (default 0.001 absolute). The test suite runs it
+-- (eval/tests/test_recall_bench.lua) with `--corpus` in its own temp
+-- directory: the baseline holds for the corpus eval/helpers.lua
+-- generates, wherever it is written.
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package.path
 
@@ -74,10 +77,11 @@ do
     end
 end
 if args.mode == "ci" then
-    -- CI mode is deterministic: hash embedder only, full canonical corpus,
+    -- CI mode is deterministic: hash embedder only, every question of the corpus
+    -- at --corpus (read as it is; eval/helpers.lua generates it there when the
+    -- file is missing, and the baseline holds only for that generated corpus),
     -- locked baseline. Override any conflicting flags.
     args.embedder    = "hash"
-    args.corpus      = "eval/data/longmemeval_synthetic.json"
     args.n           = nil  -- use every question in the corpus
     args.k_max       = 20
     args.diagnostics = false
@@ -88,6 +92,13 @@ args.out = args.out or ("eval/results/recall_" .. args.embedder .. ".json")
 -- Locked-in baseline for `--mode ci`. Only the hash embedder + the
 -- canonical synthetic corpus produce these numbers deterministically.
 -- Update this block intentionally if and only if either changes.
+-- Checked 2026-11-21: this MRR used to hold only from the 1st to the 15th of
+-- a month (0.738731 from the 16th). bk1 asks about "this month", and the
+-- temporal leg ranked by distance from the middle of the month. A running
+-- period now ends at now and lists its newest memories first
+-- (luamemo/temporal.lua, store._search_temporal), so bk1 ranks 2nd on every
+-- date: the bench writes its sessions in id order within one second, and only
+-- sess_bk1_sib_bk2 is written after the gold one.
 local CI_BASELINE = {
     n_questions    = 33,
     ["recall@1"]   = 0.63636363636364,
@@ -108,7 +119,8 @@ local function ensure_corpus(path)
     local i = -1
     while arg and arg[i - 1] do i = i - 1 end
     local lua = (arg and arg[i]) or "luajit"
-    local cmd = ("%s eval/helpers.lua %s"):format(lua, path)
+    local q = require("luamemo.util").shell_quote
+    local cmd = ("%s eval/helpers.lua %s"):format(q(lua), q(path))
     local ok = os.execute(cmd)
     if ok ~= true and ok ~= 0 then
         io.stderr:write("\nfailed to run: " .. cmd .. "\n")
@@ -295,15 +307,7 @@ end
 print("")
 
 -- --- aggregate -----------------------------------------------------------
-local function median(t)
-    if #t == 0 then return nil end
-    local sorted = {}
-    for _, v in ipairs(t) do sorted[#sorted + 1] = v end
-    table.sort(sorted)
-    local mid = math.floor(#sorted / 2) + 1
-    if #sorted % 2 == 1 then return sorted[mid] end
-    return (sorted[mid - 1] + sorted[mid]) / 2
-end
+local median = require("eval.lib").median
 
 local n = #rows
 local report = {

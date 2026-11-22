@@ -347,7 +347,7 @@ end)
 -- ---------------------------------------------------------------------------
 -- Delta round: what a plain install, an uninstall and a dry run do with entries that are not (or not only) luamemo's.
 section("transcript hooks: whose they are decides whether they stay; uninstall and dry runs leave what is not ours", function()
-    -- wired by hand as the README describes (a path through luamemo/hooks/claude, no marker): re-wired, not deleted
+    -- wired by hand as the README once described (a path through luamemo/hooks/claude, no marker): re-wired, not deleted
     local w = world()
     put(w.settings, '{"hooks":{"PreCompact":[{"hooks":[{"type":"command","command":"bash /home/u/code/luamemo/hooks/claude/pre_compact.sh"}]}],'
         .. '"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"bash /home/u/code/luamemo/hooks/claude/post_message.sh"}]}]}}\n')

@@ -59,7 +59,7 @@ M.REPO_URL = require("luamemo.embedders.native.bundle").REPO_URL
 -- The kit: what `install --from` copies and eval/release/eval_kit.sh packs — one list.
 M.KIT_FILES = {
     "LICENSE",
-    "eval/metrics.lua",
+    "eval/lib.lua", "eval/metrics.lua",
     "eval/personalization_run.lua", "eval/locomo_run.lua", "eval/convomem_run.lua",
     "eval/longmemeval_run.lua", "eval/membench_run.lua", "eval/build_convomem_corpus.lua",
     "eval/datasets/locomo.lua", "eval/datasets/convomem.lua", "eval/datasets/longmemeval.lua",

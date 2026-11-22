@@ -247,15 +247,8 @@ end
 
 -- ── multiscope ───────────────────────────────────────────────────────────────
 
--- A small seeded generator (no shared math.random state).
-local function lcg(seed)
-    local state = (tonumber(seed) or 1) % 2147483647
-    if state == 0 then state = 1 end
-    return function(n)
-        state = (state * 48271) % 2147483647
-        return (state % n) + 1
-    end
-end
+-- A small seeded generator (no shared math.random state): eval/lib.lua's, the one every runner uses.
+local lcg = require("eval.lib").rng
 
 local function run_multiscope()
     local all = eval_queries()
@@ -482,12 +475,7 @@ local function run_task_cost()
     take(llm, math.floor(cap / 2))
     take(mech, cap - #qs)
     local line_bytes = function(r) return #format.results({ r }) + 1 end
-    local function median(t)
-        if #t == 0 then return nil end
-        table.sort(t)
-        local mid = math.floor(#t / 2) + 1
-        return #t % 2 == 1 and t[mid] or (t[mid - 1] + t[mid]) / 2
-    end
+    local median = require("eval.lib").median
     local groups = {}
     local function group(name)
         if not groups[name] then groups[name] = { m = metrics.new(), hit = {}, miss = 0, n = 0 } end

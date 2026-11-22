@@ -85,13 +85,7 @@ local function sorted_copy(t)
     return s
 end
 
-local function median(t)
-    if #t == 0 then return nil end
-    local s, mid = sorted_copy(t), nil
-    mid = math.floor(#s / 2) + 1
-    if #s % 2 == 1 then return s[mid] end
-    return (s[mid - 1] + s[mid]) / 2
-end
+local median = require("eval.lib").median
 
 --- Nearest-rank percentile (p in 0..100).
 local function percentile(t, p)

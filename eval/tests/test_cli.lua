@@ -400,7 +400,7 @@ check("Claude Desktop: an entry of the user's own is kept", kept.command == mine
     and table.concat(kept.args or {}, " ") == table.concat(mine.args, " ") and kept.env == nil
     and out:find("of your own is there — kept", 1, true) ~= nil, json.encode(cd))
 check("the generic entry is always printed (and the doc named)", out:find('"mcpServers"', 1, true) ~= nil
-    and out:find("Connect any MCP client", 1, true) ~= nil, out:sub(-1500))
+    and out:find("More clients: mcp/README.md", 1, true) ~= nil, out:sub(-1500))
 check("… and which clients have started luamemo (none yet: open one, then memo doctor)",
     out:find("No MCP client has started luamemo", 1, true) ~= nil, out:sub(-800))
 local all = (H.slurp(home .. "/.cursor/mcp.json") or "") .. (H.slurp(proj .. "/.vscode/mcp.json") or "")

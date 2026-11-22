@@ -14,6 +14,7 @@
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
 local json = require("luamemo.json")
 local util = require("luamemo.util")
+local lib  = require("eval.lib")
 
 local args = { memo = "memo", out = nil, corpus = "eval/personalization/corpus.jsonl" }
 do
@@ -37,12 +38,9 @@ local proj = dir .. "/proj"
 local memory = require("luamemo")
 memory.setup({ embedder_local = "hash", embed_dim = 384, skip_embed_probe = true })
 local batch = {}
-for line in io.lines(args.corpus) do
-    local m = line:match("%S") and json.decode(line)
-    if m then
-        batch[#batch + 1] = { scope = "repo:proj", kind = m.kind or "fact", title = m.title or m.id,
-                              body = m.body or "", tags = m.tags }
-    end
+for _, m in ipairs(lib.read_jsonl(args.corpus)) do
+    batch[#batch + 1] = { scope = "repo:proj", kind = m.kind or "fact", title = m.title or m.id,
+                          body = m.body or "", tags = m.tags }
 end
 assert(memory.store.write_many(batch, {}))
 

@@ -66,8 +66,8 @@ object, `dedup_strategy`); `items` writes several turns in one call.
 
 In Claude Code the capture hooks do the session part for you: they save the last
 messages into `session:<session id>` before a compaction and every few minutes
-while the agent works (`memo agent install --with-transcripts`; README → *Session
-continuity and hooks*). Those saves are tier 0 — raw material for `memo digest`;
+while the agent works (`memo agent install --with-transcripts`;
+[HOOKS.md](HOOKS.md)). Those saves are tier 0 — raw material for `memo digest`;
 `memory_promote` folds what the agent wrote itself (tier 1 and up). `memo calibrate`
 sets up the rest by itself: what you say
 reaches memory (a correction, a standing rule), the brief opens each session, and

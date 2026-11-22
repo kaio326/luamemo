@@ -1723,6 +1723,17 @@ end
 -- search (hybrid: exact vector cosine ∪ FTS, normalised, blended, weighted)
 -- ---------------------------------------------------------------------------
 
+-- The scopes a scope set really names: blanks dropped, each scope once (the first occurrence kept). The
+-- ONE cleaning rule for a scope-set filter (_filters: `scope = ?` for one scope, `scope IN (…)` for more)
+-- and for the temporal leg's per-scope reads.
+local function _scope_list(set)
+    local seen, out = {}, {}
+    for _, s in ipairs(set) do
+        if s ~= nil and s ~= "" and not seen[s] then seen[s] = true; out[#out + 1] = s end
+    end
+    return out
+end
+
 -- WHERE fragments + parameters for the filters every search leg shares. `scope` may
 -- be a string or a scope SET (hierarchical multi-scope search). `p` prefixes the
 -- columns ("m." in the FTS join). Tier already factors into the candidate weight,
@@ -1732,9 +1743,11 @@ local function _filters(f, p, with_time)
     p = p or ""
     local conds, params = {}, {}
     if type(f.scope) == "table" then
-        local parts = {}
-        for _, s in ipairs(f.scope) do if s ~= nil and s ~= "" then parts[#parts + 1] = s end end
-        if #parts > 0 then
+        local parts = _scope_list(f.scope)
+        if #parts == 1 then
+            -- one scope is `scope = ?`: SQLite can then order by the (scope, created_at) index
+            conds[#conds + 1] = p .. "scope = ?"; params[#params + 1] = parts[1]
+        elseif #parts > 1 then
             conds[#conds + 1] = p .. "scope IN (" .. db.placeholders(#parts) .. ")"
             push_all(params, parts)
         end
@@ -1887,27 +1900,66 @@ local function _search_hybrid(q, qvec, f, limit, wv, wf, ignore_decay)
     return _trim(rows, limit)
 end
 
+-- The temporal leg's rows for filter `f`: the `limit` nearest the window's focus, ordered and limited by
+-- SQLite (an earlier version read every row of the window, whole, and sorted them in Lua). The date filter
+-- is widened to 3× the reach so nearby-but-outside rows still contribute (they get a low closeness). A
+-- running period ends now (up to the end of this second), so the nearest are the newest: for one scope
+-- the (scope, created_at DESC) index gives them without sorting the window (a scope set, `scope IN (…)`,
+-- would sort it: _search_temporal asks per scope). → rows | nil
+local function _temporal_rows(f, window, limit)
+    local reach_us = window.reach * 1000000
+    local focus_us = math.floor(window.focus) * 1000000
+    local conds, params = _filters(f, "", false)
+    conds[#conds + 1] = "created_at BETWEEN ? AND ?"
+    params[#params + 1] = focus_us - 3 * reach_us
+    local order
+    if window.running then
+        params[#params + 1] = focus_us + 999999
+        order = " ORDER BY created_at DESC LIMIT ?"
+    else
+        params[#params + 1] = focus_us + 3 * reach_us
+        params[#params + 1] = focus_us
+        order = " ORDER BY abs(created_at - ?) LIMIT ?"
+    end
+    params[#params + 1] = limit
+    return db.query("SELECT " .. RETURN_COLS .. " FROM " .. tbl() .. " WHERE "
+        .. table.concat(conds, " AND ") .. order, unpack(params, 1, #params))
+end
+
 -- Third search leg: proximity-weighted date filter. Fires only when the caller's
 -- query has a temporal expression. Same filters as the hybrid leg except since/until.
+-- Ranked by closeness to the window's focus (temporal.closeness: its middle, or now for a
+-- period that contains now, so the newest come first), falling to 0 at `reach`.
 local function _search_temporal(f, window, fetch_limit, ignore_decay)
-    local half_us = math.max(1, window.half_secs) * 1000000
-    local center_us = math.floor(window.center) * 1000000
-    local conds, params = _filters(f, "", false)
-    -- Widen the date filter to 3× the half-window so nearby-but-outside rows
-    -- still contribute (they'll receive a low proximity score).
-    conds[#conds + 1] = "created_at BETWEEN ? AND ?"
-    params[#params + 1] = center_us - 3 * half_us
-    params[#params + 1] = center_us + 3 * half_us
-    -- The nearest first, `fetch_limit` of them, chosen by SQLite (the proximity score falls
-    -- with the distance): it read every row of the window, whole, to sort them in Lua.
-    params[#params + 1] = center_us
-    params[#params + 1] = math.max(1, math.floor(tonumber(fetch_limit) or 20))
-    local rows = db.query("SELECT " .. RETURN_COLS .. " FROM " .. tbl() .. " WHERE "
-        .. table.concat(conds, " AND ") .. " ORDER BY abs(created_at - ?) LIMIT ?", unpack(params, 1, #params))
-    if not rows then return {} end  -- temporal leg is best-effort
+    local limit = math.max(1, math.floor(tonumber(fetch_limit) or 20))
+    -- (one distinct scope in a set is `scope = ?` in _filters, so it needs no per-scope reads)
+    local scopes = (window.running and type(f.scope) == "table") and _scope_list(f.scope) or {}
+    local rows
+    if #scopes > 1 then
+        -- A running period over a scope set: `scope IN (…)` would sort the whole window, so take the
+        -- newest `limit` of each scope from the index and keep the newest `limit` of them all (ties in
+        -- the index's own order, the lower id first).
+        rows = {}
+        for _, s in ipairs(scopes) do
+            local fs = {}
+            for k, v in pairs(f) do fs[k] = v end
+            fs.scope = s
+            local part = _temporal_rows(fs, window, limit)
+            if not part then return {} end  -- temporal leg is best-effort
+            for _, r in ipairs(part) do rows[#rows + 1] = r end
+        end
+        table.sort(rows, function(a, b)
+            if a.created_at ~= b.created_at then return a.created_at > b.created_at end
+            return a.id < b.id
+        end)
+        for i = #rows, limit + 1, -1 do rows[i] = nil end
+    else
+        rows = _temporal_rows(f, window, limit)
+        if not rows then return {} end  -- temporal leg is best-effort
+    end
     local now_us = util.now_us()
     for _, r in ipairs(rows) do
-        local ts = math.max(0.0, 1.0 - math.abs(r.created_at - center_us) / half_us)
+        local ts = temporal.closeness(r.created_at / 1000000, window)
         r.vec_score, r.fts_score = 0, 0
         r.temporal_score = ts
         r.weight = _weight(r, ignore_decay, now_us)
@@ -1915,13 +1967,7 @@ local function _search_temporal(f, window, fetch_limit, ignore_decay)
     end
     return rows
 end
-
--- The creation day of a row (µs, UTC) as local-midnight epoch seconds — the
--- granularity the temporal proximity boost has always used.
-local function _day_epoch(us)
-    local t = os.date("!*t", math.floor((tonumber(us) or 0) / 1000000))
-    return os.time({ year = t.year, month = t.month, day = t.day, hour = 0, min = 0, sec = 0 })
-end
+M._search_temporal = _search_temporal   -- (tests: the order of the temporal leg alone)
 
 -- Resolve an effective scope SET from context parts, highest-authority first
 -- (org directives → project → personal → global). Nils/blanks skipped, duplicates
@@ -2036,9 +2082,12 @@ function M.search(args)
         local t_rows = _search_temporal(f, twindow, rrf_fetch, ignore_decay)
         -- Apply temporal proximity boost to the baseline rows, then re-sort
         -- so that RRF uses the boost-adjusted rank (not the raw vector rank).
+        -- The row's exact time, as the temporal leg uses (a day start built from its UTC
+        -- date as local midnight lay after now west of UTC in the evening, and a running
+        -- period puts anything after now outside it).
         local alpha = (cfg.temporal_alpha) or 0.2
         for _, r in ipairs(rows) do
-            r.score = (r.score or 0) * temporal.proximity_boost(_day_epoch(r.created_at), twindow, alpha)
+            r.score = (r.score or 0) * temporal.proximity_boost((tonumber(r.created_at) or 0) / 1000000, twindow, alpha)
         end
         table.sort(rows, function(a, b) return (a.score or 0) > (b.score or 0) end)
         local lists = { rows }

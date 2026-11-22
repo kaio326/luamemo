@@ -161,9 +161,9 @@ function H.slurp(path)
     return s
 end
 
---- Octal permission bits of a path ("600") — GNU stat -c, else BSD / macOS stat -f.
+--- Octal permission bits of what a path names ("600"; a link is followed): luamemo.util.mode, the one definition.
 function H.mode(path)
-    return (H.sh(("stat -c %%a %q 2>/dev/null || stat -f %%Lp %q"):format(path, path))):match("%d+")
+    return require("luamemo.util").mode(path)
 end
 
 -- The platform's tools differ: GNU (Linux) or BSD (macOS).

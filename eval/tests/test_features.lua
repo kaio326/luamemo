@@ -551,7 +551,7 @@ do
         local w = temporal.parse(expr)
         if expect_window then
             check("temporal.parse('" .. expr .. "')",
-                w ~= nil and w.since and w.until_ and w.center and w.half_secs > 0,
+                w ~= nil and w.since and w.until_ and w.since <= w.focus and w.focus <= w.until_ and w.reach > 0,
                 w == nil and "got nil" or nil)
         else
             check("temporal.parse('" .. expr .. "') → nil", w == nil,
@@ -573,12 +573,60 @@ do
 
     local w = temporal.parse("recently")
     assert(w, "parse('recently') returned nil")
-    local boost_centre = temporal.proximity_boost(w.center, w, 0.2)
-    local boost_edge   = temporal.proximity_boost(w.center - w.half_secs, w, 0.2)
-    check("temporal: proximity_boost at centre > 1.0", boost_centre > 1.0,
-        tostring(boost_centre))
-    check("temporal: proximity_boost at edge   < 1.0", boost_edge   < 1.0,
+    local boost_focus = temporal.proximity_boost(w.focus, w, 0.2)
+    local boost_edge  = temporal.proximity_boost(w.focus - w.reach, w, 0.2)
+    check("temporal: proximity_boost at the focus > 1.0", boost_focus > 1.0,
+        tostring(boost_focus))
+    check("temporal: proximity_boost at the reach < 1.0", boost_edge < 1.0,
         tostring(boost_edge))
+
+    -- Where a window's ranking looks, at fixed dates (the day of the month must not matter):
+    -- a period that contains now ends at now and prefers the newest; a past one its middle.
+    local function at(y, m, d, h) return os.time({ year = y, month = m, day = d, hour = h or 0, min = 0, sec = 0 }) end
+    for _, dom in ipairs({ 3, 21 }) do
+        local t = at(2026, 11, dom, 12)
+        local tm = temporal.parse("which novel did we pick this month?", t)
+        check(("temporal: 'this month' on Nov %d runs from Nov 1 to now, focused on now"):format(dom),
+            tm and tm.since == at(2026, 11, 1) and tm.until_ == t and tm.focus == t and tm.reach == t - tm.since)
+        check(("temporal: 'this month' on Nov %d boosts today over the 2nd"):format(dom),
+            tm and temporal.proximity_boost(t - 3600, tm) > temporal.proximity_boost(at(2026, 11, 2), tm))
+        local lm = temporal.parse("what changed last month", t)
+        local oct_mid = at(2026, 10, 1) + math.floor((at(2026, 11, 1) - 1 - at(2026, 10, 1)) / 2)
+        check(("temporal: 'last month' on Nov %d is October, focused on its middle"):format(dom),
+            lm and lm.since == at(2026, 10, 1) and lm.until_ == at(2026, 11, 1) - 1 and lm.focus == oct_mid
+            and lm.reach == oct_mid - lm.since)
+    end
+    -- at the very first second of a running period (t == since) the reach is 1 s, never 0 (no 0/0, no NaN boost)
+    for _, c in ipairs({ { "today's work", at(2026, 11, 21) }, { "this year", at(2026, 1, 1) } }) do
+        local w0 = temporal.parse(c[1], c[2])
+        local b0 = w0 and temporal.proximity_boost(w0.focus, w0)
+        check(("temporal: '%s' at its first second: reach 1, focus now, a finite boost of 1.1"):format(c[1]),
+            w0 and w0.running and w0.reach == 1 and w0.focus == c[2] and b0 == b0 and math.abs(b0 - 1.1) < 1e-12, tostring(b0))
+    end
+    local t21 = at(2026, 11, 21, 12)
+    local tm21 = temporal.parse("this month", t21)
+    check("temporal: 'this month' on Nov 21 ranks the 20th above the 15th (its middle)",
+        temporal.proximity_boost(at(2026, 11, 20), tm21) > temporal.proximity_boost(at(2026, 11, 15), tm21))
+    local cases = {
+        { "today's work",          at(2026, 11, 21),  true  },
+        { "this week",             t21 - 7 * 86400,   true  },
+        { "this year",             at(2026, 1, 1),    true  },
+        { "events in 2026",        at(2026, 1, 1),    true  },
+        { "last 30 days",          t21 - 30 * 86400,  true  },
+        { "recently",              t21 - 30 * 86400,  true  },
+        { "yesterday's stand-up",  at(2026, 11, 20),  false },
+        { "events in 2025",        at(2025, 1, 1),    false },
+        { "decisions in June",     at(2026, 6, 1),    false },
+    }
+    for _, c in ipairs(cases) do
+        local cw = temporal.parse(c[1], t21)
+        local ok = cw ~= nil and cw.since == c[2]
+        if c[3] then ok = ok and cw.running == true and cw.until_ == t21 and cw.focus == t21 and cw.reach == t21 - c[2]
+        else ok = ok and cw.running == nil and cw.until_ < t21 and cw.focus == cw.since + cw.reach
+            and cw.reach == math.floor((cw.until_ - cw.since) / 2) end
+        check(("temporal: '%s' %s"):format(c[1], c[3] and "contains now: ends at now, focused on now" or "is over: focused on its middle"),
+            ok, cw and ("since=%s until=%s focus=%s reach=%s"):format(cw.since, cw.until_, cw.focus, cw.reach) or "nil")
+    end
 
     local list_a = { { id = 2, score = 0.95 }, { id = 1, score = 0.8 }, { id = 3, score = 0.1 } }
     local list_b = { { id = 2, score = 0.90 }, { id = 3, score = 0.5 } }
@@ -653,6 +701,199 @@ do
 
     local b_skip = top_body("what happened recently", { skip_temporal = true })
     check("temporal routing: skip_temporal=true → results still returned", b_skip ~= nil)
+
+    -- A period that contains now ranks its newest memory first, whichever text it has: two
+    -- near-identical notes, 1 and 20 days old, asked about "the last 30 days" (whose middle,
+    -- 15 days ago, the 20-day-old one is nearer), then again with their ages swapped.
+    local NEW_SCOPE = "smoke:temporal_newest"
+    local notes = { "sprint notes: the team shipped the alpha build", "sprint notes: the team shipped the beta build" }
+    for swap = 0, 1 do
+        db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", NEW_SCOPE)
+        local newest
+        for i, body in ipairs(notes) do
+            local row = assert(memory.write({ scope = NEW_SCOPE, body = body, dedup_strategy = "append" }))
+            local age = ((i - 1 + swap) % 2 == 0) and 1 or 20
+            if age == 1 then newest = body end
+            local ts_us = (now_epoch - age * day) * 1000000
+            assert(db.run("UPDATE " .. tbl .. " SET created_at = ?, updated_at = ? WHERE id = ?", ts_us, ts_us, row.id))
+        end
+        local r = assert(memory.search({ scope = NEW_SCOPE, query = "what did the team ship in the last 30 days",
+            limit = 2, skip_observations = true }))
+        check(("temporal routing: the last 30 days → the 1-day-old note first (%s newest)"):format(newest:match("(%a+) build")),
+            #r == 2 and r[1].body == newest, r[1] and r[1].body)
+        -- the temporal leg on its own (in the fused list a tie goes to the text leg, which the boost already orders)
+        local leg = memory.store._search_temporal({ scope = NEW_SCOPE }, temporal.parse("the last 30 days"), 10, true)
+        check(("temporal leg: the last 30 days lists the 1-day-old note first (%s newest)"):format(newest:match("(%a+) build")),
+            #leg == 2 and leg[1].body == newest and leg[1].temporal_score > leg[2].temporal_score, leg[1] and leg[1].body)
+    end
+    -- within the current second too: "now" is whole seconds, and the rows written later in that second are the newest
+    -- (ranked by distance from the whole second, they came oldest-first)
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", NEW_SCOPE)
+    local T = at(2026, 11, 21, 12)
+    for i, body in ipairs(notes) do
+        local row = assert(memory.write({ scope = NEW_SCOPE, body = body, dedup_strategy = "append" }))
+        local ts_us = T * 1000000 + i * 100000                           -- 0.1 s and 0.2 s into the second
+        assert(db.run("UPDATE " .. tbl .. " SET created_at = ?, updated_at = ? WHERE id = ?", ts_us, ts_us, row.id))
+    end
+    local same = memory.store._search_temporal({ scope = NEW_SCOPE }, temporal.parse("what did we ship today", T), 10, true)
+    check("temporal leg: two notes written in the same second as now — the later one first, both fully 'now' (score 1)",
+        #same == 2 and same[1].body == notes[2] and same[1].temporal_score == 1 and same[2].temporal_score == 1,
+        same[1] and same[1].body)
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", NEW_SCOPE)
+
+    -- one closeness rule for both legs: in a running period the current second is "now" and anything after it is
+    -- outside the period (so a row dated tomorrow is not boosted like today's); a past period is symmetric
+    local wt = temporal.parse("what did we plan this month", T)
+    check("temporal.closeness: running period — now and later in this second 1, the next second and tomorrow 0",
+        temporal.closeness(T, wt) == 1 and temporal.closeness(T + 0.5, wt) == 1 and temporal.closeness(T + 1, wt) == 0
+        and temporal.closeness(T + 86400, wt) == 0 and temporal.closeness(T - wt.reach / 2, wt) == 0.5)
+    check("temporal: 'this month' on Nov 21 — a row dated Nov 22 gets the lowest boost, below the 15th and today",
+        math.abs(temporal.proximity_boost(at(2026, 11, 22), wt) - 0.9) < 1e-12
+        and temporal.proximity_boost(at(2026, 11, 22), wt) < temporal.proximity_boost(at(2026, 11, 15), wt)
+        and temporal.proximity_boost(at(2026, 11, 15), wt) < temporal.proximity_boost(at(2026, 11, 21), wt))
+    local wl = temporal.parse("what changed last month", T)
+    check("temporal.closeness: a past period is symmetric around its middle and 0 at its reach",
+        temporal.closeness(wl.focus, wl) == 1 and temporal.closeness(wl.focus - 3600, wl) == temporal.closeness(wl.focus + 3600, wl)
+        and temporal.closeness(wl.focus + wl.reach, wl) == 0)
+
+    -- the temporal leg for a period that is over: nearest its middle first, not the newest
+    -- write a memory (`extra`: more write fields, such as kind or tier) and date it `epoch`
+    local function dated(scope, body, epoch, extra)
+        local fields = { scope = scope, body = body, dedup_strategy = "append" }
+        for k, v in pairs(extra or {}) do fields[k] = v end
+        local row = assert(memory.write(fields))
+        local ts_us = epoch * 1000000
+        assert(db.run("UPDATE " .. tbl .. " SET created_at = ?, updated_at = ? WHERE id = ?", ts_us, ts_us, row.id))
+    end
+    dated(NEW_SCOPE, "release notes: the mid-October build", at(2026, 10, 16))
+    dated(NEW_SCOPE, "release notes: the early October build", at(2026, 10, 2))
+    dated(NEW_SCOPE, "release notes: yesterday's build", at(2026, 11, 20))
+    local past = memory.store._search_temporal({ scope = NEW_SCOPE }, wl, 10, true)
+    check("temporal leg: 'last month' on Nov 21 lists Oct 16 (its middle) before Oct 2, then Nov 20, scores falling",
+        #past == 3 and past[1].body:find("mid-October", 1, true) and past[2].body:find("early October", 1, true)
+        and past[3].body:find("yesterday", 1, true) and past[1].temporal_score > past[2].temporal_score
+        and past[2].temporal_score >= past[3].temporal_score, past[1] and past[1].body)
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", NEW_SCOPE)
+
+    -- a running period over a scope set: each scope from its index (no sorting of the window), merged newest first
+    local SA, SB = "smoke:temporal_scope_a", "smoke:temporal_scope_b"
+    local stamps = { { SA, 3600 }, { SB, 7200 }, { SA, 10800 }, { SB, 14400 }, { SA, 18000 }, { SB, 60 } }
+    for i, s in ipairs(stamps) do dated(s[1], ("scoped note %d"):format(i), T - s[2]) end
+    -- the temporal leg over filter `f` with its date queries ("created_at BETWEEN") captured; `handler(real, sql, ...)`,
+    -- when given, answers them instead of the database → ok, rows, the captured { sql, args }, whether any of them
+    -- sorts the window (a TEMP B-TREE in its query plan)
+    local H = require("eval.tests._harness")
+    local function leg_queries(f, window, limit, handler)
+        local sqls = {}
+        local ok, rows = pcall(H.on_sql, db, "query", "created_at BETWEEN", function(real, sql, ...)
+            sqls[#sqls + 1] = { sql = sql, args = { ... } }
+            if handler then return handler(real, sql, ...) end
+            return real(sql, ...)
+        end, memory.store._search_temporal, f, window, limit, true)
+        local sorted = false
+        for _, q in ipairs(sqls) do
+            for _, p in ipairs(db.query("EXPLAIN QUERY PLAN " .. q.sql, unpack(q.args)) or {}) do
+                if tostring(p.detail):find("TEMP B-TREE", 1, true) then sorted = true end
+            end
+        end
+        return ok, rows, sqls, sorted
+    end
+    local ok_leg, merged, sqls, sorted_somewhere = leg_queries({ scope = { SA, SB, SA, "" } }, wt, 4)
+    local got_order = {}
+    for i, r in ipairs(ok_leg and merged or {}) do got_order[i] = r.body:match("%d+") end
+    check("temporal leg over two scopes (one listed twice): the 4 newest of both, newest first",
+        ok_leg and table.concat(got_order, ",") == "6,1,2,3", table.concat(got_order, ","))
+    check("…one indexed query per scope (2 queries), none sorting the window", #sqls == 2 and not sorted_somewhere, #sqls)
+    -- a set naming one scope twice is that one scope: `scope = ?`, read from the index too
+    local ok_one, one, one_sqls, one_sorted = leg_queries({ scope = { SA, SA, "" } }, wt, 4)
+    check("temporal leg over {SA, SA, ''}: one query on `scope = ?`, not sorting the window, SA's 3 notes newest first",
+        ok_one and #one_sqls == 1 and one_sqls[1].sql:find("scope = ?", 1, true) ~= nil and not one_sorted and #one == 3
+        and one[1].body == "scoped note 1", #one_sqls)
+    -- the per-scope reads keep the caller's other filters (kind, tier)
+    dated(SA, "scoped decision A", T - 120, { kind = "decision" })
+    dated(SB, "scoped decision B", T - 240, { kind = "decision" })
+    dated(SB, "scoped raw decision", T - 30, { kind = "decision", tier = 0 })
+    local kinds = memory.store._search_temporal({ scope = { SA, SB }, kind = "decision", tier_min = 1 }, wt, 10, true)
+    local kind_bodies = {}
+    for i, r in ipairs(kinds) do kind_bodies[i] = r.body end
+    check("temporal leg over two scopes keeps kind and tier_min: only the two tier-1 decisions, newest first",
+        table.concat(kind_bodies, "|") == "scoped decision A|scoped decision B", table.concat(kind_bodies, "|"))
+    -- one scope's query failing leaves the leg empty (best effort), never an error
+    local n_between = 0
+    local ok_fail, failed = leg_queries({ scope = { SA, SB } }, wt, 4, function(real, sql, ...)
+        n_between = n_between + 1
+        if n_between == 2 then return nil, "simulated failure" end
+        return real(sql, ...)
+    end)
+    check("temporal leg over two scopes, the second query failing: an empty list, no error",
+        ok_fail and type(failed) == "table" and #failed == 0 and n_between == 2, tostring(failed))
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", SA)
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", SB)
+    -- a tie in the merge: the lower id first (here the only one kept at the limit)
+    local SC, SD = "smoke:temporal_scope_c", "smoke:temporal_scope_d"
+    dated(SC, "tie note C (written first)", T - 100)
+    dated(SD, "tie note D (written second)", T - 100)
+    dated(SD, "newest note D", T - 50)
+    local tie = memory.store._search_temporal({ scope = { SD, SC } }, wt, 2, true)
+    check("temporal leg merge: a tie at the limit keeps the lower id (the one written first)",
+        #tie == 2 and tie[1].body == "newest note D" and tie[2].body == "tie note C (written first)", tie[2] and tie[2].body)
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", SC)
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", SD)
+    -- a past period over a scope set keeps its middle-first order (the per-scope newest-first merge is only for running ones)
+    dated(SA, "release notes: the mid-October build", at(2026, 10, 16))
+    dated(SB, "release notes: the early October build", at(2026, 10, 2))
+    dated(SA, "release notes: yesterday's build", at(2026, 11, 20))
+    local past2 = memory.store._search_temporal({ scope = { SA, SB } }, wl, 10, true)
+    check("temporal leg over two scopes, 'last month' on Nov 21: Oct 16, Oct 2, Nov 20 (its middle first)",
+        #past2 == 3 and past2[1].body:find("mid-October", 1, true) and past2[2].body:find("early October", 1, true)
+        and past2[3].body:find("yesterday", 1, true), past2[1] and past2[1].body)
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", SA)
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", SB)
+
+    -- west of UTC in the evening: the boost of the text-ranked leg uses the row's exact time, so a memory written half
+    -- an hour ago (already tomorrow in UTC) still ranks above one from the 15th (a child process: TZ is per process)
+    local script = os.tmpname()
+    local sf = assert(io.open(script, "w"))
+    sf:write([[
+package.path = "./?.lua;./?/init.lua;" .. package.path
+local NOW = os.time({ year = 2026, month = 11, day = 21, hour = 20, min = 30, sec = 0 })
+local real_time = os.time
+os.time = function(t) if t == nil then return NOW end return real_time(t) end
+local util = require("luamemo.util")
+util.now_us = function() return NOW * 1000000 end
+local memory = require("luamemo")
+local db = require("luamemo.db")
+memory.setup({ embedder_local = "hash", embed_dim = 384, default_scope = "smoke:temporal_tz" })
+-- the same text twice, so only time can order them; written fresh-first, then old-first
+local out = {}
+for swap = 0, 1 do
+    db.run("DELETE FROM lm_memories WHERE scope = ?", "smoke:temporal_tz")
+    local fresh
+    for i = 1, 2 do
+        local row = assert(memory.write({ scope = "smoke:temporal_tz", body = "planning notes: we picked the venue",
+            dedup_strategy = "append" }))
+        local young = ((i - 1 + swap) % 2 == 0)
+        if young then fresh = row.id end
+        local epoch = young and (NOW - 1800) or os.time({ year = 2026, month = 11, day = 15, hour = 12, min = 0, sec = 0 })
+        assert(db.run("UPDATE lm_memories SET created_at = ?, updated_at = ? WHERE id = ?", epoch * 1000000, epoch * 1000000, row.id))
+    end
+    local r = assert(memory.search({ scope = "smoke:temporal_tz", query = "what did we plan this month", limit = 2,
+        skip_observations = true }))
+    out[#out + 1] = (#r == 2 and r[1].id == fresh) and "fresh-first" or ("old-first:" .. tostring(#r))
+end
+db.run("DELETE FROM lm_memories WHERE scope = ?", "smoke:temporal_tz")
+local utc_day = os.date("!%d", NOW)
+io.write(utc_day, " ", table.concat(out, " "))
+]])
+    sf:close()
+    local lua_bin = require("eval.tests._harness").lua_bin()
+    local util_q = require("luamemo.util").shell_quote
+    -- a POSIX rule (New York's: UTC-5, daylight time from March to November), not the zone name: it needs no
+    -- time-zone database, where an unknown name would silently fall back to UTC
+    local p = io.popen(("TZ='EST5EDT,M3.2.0,M11.1.0' %s %s 2>&1"):format(util_q(lua_bin), util_q(script)))
+    local tz_out = p:read("*a"); p:close(); os.remove(script)
+    check("New York time (TZ=EST5EDT,M3.2.0,M11.1.0) at 20:30, already the 22nd in UTC: 'this month' ranks the half-hour-old memory first, both ways round",
+        tz_out == "22 fresh-first fresh-first", tz_out)
 
     db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", SCOPE)
 end

@@ -236,7 +236,8 @@ local function ours_commands()
 end
 
 -- Are the transcript hooks (PreCompact, PostToolUse) luamemo's in the settings (installed by an earlier run, or wired by
--- hand as the README describes)? They stay so on a plain install; a plain install never turns them on by itself.
+-- hand to a checkout's hooks/claude scripts, as the README once described)? They stay so on a plain install; a plain
+-- install never turns them on by itself.
 local function transcripts_wired(cmds)
     return cmds:find("pre_compact.sh", 1, true) ~= nil or cmds:find("post_message.sh", 1, true) ~= nil
 end
@@ -657,8 +658,7 @@ Makes luamemo the agent's memory in Claude Code: hooks (the brief at session sta
 → corrections and standing rules reach memory; no file memory in a luamemo project) merged into
 ~/.claude/settings.json, a luamemo block in ~/.claude/CLAUDE.md, and the project's existing
 Claude Code memory notes moved into luamemo. memo calibrate does it (without asking; skip it
-with memo calibrate --no-agent). See README.md → Session
-continuity and hooks.]]
+with memo calibrate --no-agent). See HOOKS.md.]]
 
 function M.run(argv)
     argv = argv or {}

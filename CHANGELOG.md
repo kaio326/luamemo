@@ -1,5 +1,65 @@
 # Changelog
 
+## [Unreleased]
+
+One change to search (the first entry), the README rewritten as a short landing page (the second); the rest is
+development tooling.
+
+- **Changed: the README is a short landing page; the detail moved to its own documents.** The README keeps what
+  luamemo is, the quick start, install, connecting a client, a guide to the documents, a benchmark summary and how
+  it works. The rest moved, unchanged in substance: `USAGE.md` (where data lives, how memory stays tidy, every
+  `memo` command, settings, the codebase map), `HOOKS.md` (Claude Code hooks, `memo agent install`, the VS Code
+  plugin), `LEARNING.md`, `SECRETS.md`, `FEDERATION.md`; the MCP tools and each client's setup were already in
+  `mcp/README.md`, and how a search ranks is now in `RETRIEVAL_TUNING.md`. Stale parts were removed: the comparisons
+  with the PostgreSQL store (their history is in `eval/README.md`), a latency table from 0.5.0, ConvoMem's numbers
+  from before this release's re-measurement, a hand-wired hook recipe (`memo agent install --with-transcripts`
+  wires those hooks), and the *Upgrading from 0.4* section, whose `psql` → `memo import` recipe is now in the 0.5.0
+  entry below. `memo help`, `memo agent --help` and calibrate's client hint point to the new documents.
+- **Fixed: a question about a period that is still running ranks the newest memories first.** Any period that
+  includes now ("today", "this week / month / year", "past week", "recently", "the last N days / weeks / months /
+  years", "in 2026" or a bare "2026" during 2026) used to favour the memories nearest the middle of the period, so from
+  the 16th of a month "this month" put a memory from the 15th above one from today (and "this week" preferred three
+  days ago). Such a period now ends at now, a memory dated after now is outside it, and the newest rank first (read
+  straight from the `(scope, created_at)` index, one scope at a time when a search names several, without sorting the
+  window); a period that is over ("last month", "in June", "yesterday", "last week") still favours its middle. The
+  same flaw made `recall_bench.lua --mode ci` pass only from the 1st to the 15th of
+  a month; its baseline (MRR 0.747822) now holds on every date, and the test suite runs it (`test_recall_bench`), so a
+  drift fails CI instead of waiting for a manual audit.
+  With the hash embedder, LoCoMo and LongMemEval (oracle and `_s`) rank every question exactly as before (their
+  memories are dated long ago, so no running period covers them). ConvoMem has no dates, so its sessions are all
+  written "now" and a running period ranks them by the order they were written: 22 of its 2,478 questions moved one
+  place (12 down, whose answer is in the first session; 10 up, in a later one), R@1 83.01 → 82.89 %, MRR 0.8923 →
+  0.8917. ConvoMem's entries in `eval/baselines.json` and eval/README's table were re-measured with all four embedders
+  (`memo eval run convomem`): R@1 moved by 0.1–0.2 points; R@5, R@10 and the miss rate did not move.
+- **Added: `eval/nn_bench.lua`, a timing harness that cannot lie quietly.** It runs named variants in alternating
+  order for at least 5 rounds, reports the median and the min–max with the paired ratio against a baseline, and fails
+  the run when a child crashes, times out, prints nothing or prints no number. It refuses to start on a loaded machine
+  (`--force` labels the numbers contended) and records the CPU, kernel, LuaJIT, compiler and git commit. Tests:
+  `eval/tests/test_nn_bench.lua`; usage: `eval/README.md`.
+- **Added: a golden set of real searches, with pooled candidates and paired statistics** (`eval/golden.lua`,
+  `eval/golden_label.lua`, `eval/golden_run.lua`). It samples the searches an agent really made, pools the top results
+  of several embedders (shuffled, no names, no ranks) for a person to judge, and reports each system against a baseline
+  with a paired bootstrap interval, plus the gate lines of the plan. The real text stays in the user's data directory,
+  never in the repository. Tests: `test_golden_lib`, `test_golden_run`, `test_golden_label`.
+- **Added: a golden set of the owner's own turns** (`eval/golden_turns.lua`): it samples typed turns from the Claude
+  Code transcripts (never tool results, hooks or pasted text), scrubs them, spreads them over strata, asks the owner
+  one question per turn (should luamemo keep this?), and reports today's patterns against those labels with Wilson intervals and the
+  G-CLS numbers. Test: `test_golden_turns`.
+- **Added: proposals for both golden sets** (`propose` and `review` in `golden_label.lua` and `golden_turns.lua`): answers
+  prepared on the same blind screen are imported, checked, and shown to the owner, who accepts each with Enter (or by
+  typing the same answer) or overrides it with a different one. Every label records how it was made (owner,
+  accepted, overridden), and the reports count each. A second, independent set can be imported (`propose --second`;
+  a set that copies most of the first word for word is refused); `agree` labels what both sets answer the same way, on the item as it is
+  now, with source `agreed` (nobody reviewed it, both proposals kept), so the owner reviews only what the two sets did
+  not settle, with both shown. `status`, the turns report and `golden_run.lua report` count agreed labels apart.
+- **Changed: the eval runners share one set of small helpers, `eval/lib.lua`** (the seeded generator and shuffle, the
+  JSON Lines reader, the median, text made safe for a terminal), now part of the `memo eval` kit. Seeded results are
+  unchanged for all non-zero seeds modulo `2^31 - 1` (`eval/golden.lua` with `seed = 0` now maps to state `1` like
+  the corpus runners instead of `2^31 - 2`; `test_eval_lib` checks the shared sequences against the old copies). Two visible differences: a corrupt line in a JSON Lines
+  file (the personalization set, a golden set) is now an error naming the line instead of being skipped, and
+  `summarizer_bench.lua` reports a true median of the batch times (for an even count, the mean of the two middle
+  values; it took the upper one before).
+
 ## [0.5.4] — unreleased
 
 A bug-fix release for the GGUF embedder (`MEMO_EMBEDDER=gguf_ffi`) when luamemo is installed with LuaRocks.
@@ -709,9 +769,34 @@ password, no Docker.
   says what replaced it. `hooks/cursor/pre_compact.sh` is gone too: it targeted a
   hook interface Cursor doesn't offer and couldn't be tested — Cursor gets
   luamemo through MCP; a Cursor hook is a future goal.
-- **No automatic migration from 0.4** (pre-1.0): run `memo calibrate` in each
-  project; README → *Upgrading from 0.4* has a `psql` → `memo import` recipe for
-  the old memories and facts.
+- **No automatic migration from 0.4** (pre-1.0). There is no database server, no
+  `memo migrate` and no `MEMO_DB_URL` any more — luamemo warns about the old names and
+  says what replaced them. Per project:
+  1. Install this version (LuaJIT + SQLite + libsodium, README → *Install*) and run
+     `memo calibrate` — it creates the project's new database.
+  2. To bring the old memories along, export them from Postgres as JSON Lines and
+     import them (they are embedded again; facts keep their link to their memory):
+
+     ```bash
+     psql -At -d your_old_db -c "SELECT row_to_json(m) FROM (SELECT id, scope, kind, title, body, tags,
+         metadata, importance, decay_rate, created_at, updated_at FROM lm_memories
+         WHERE scope LIKE 'repo:my-app%') m" > memories.jsonl
+     psql -At -d your_old_db -c "SELECT row_to_json(f) FROM (SELECT 'fact' AS type, scope, subject,
+         predicate, object, valid_from, valid_until, source_memory_id AS memory FROM lm_kg_facts
+         WHERE scope LIKE 'repo:my-app%') f" >> memories.jsonl
+     memo import memories.jsonl --dedup skip     # --dedup skip: running it twice adds nothing
+     ```
+
+  3. Secrets: store them again with `memo secret-store` (the old vault file isn't read).
+  4. Team memory: org tokens are gone and an old org database isn't converted. On the
+     central run `memo calibrate --role org --org-name NAME`, then `memo org directives
+     ./standards` (directives aren't carried over) and `memo serve`. Each dev runs `memo
+     calibrate --org-url URL --org-fingerprint FP`, reads the pairing code to the admin,
+     who runs `memo org devs approve <CODE>` ([FEDERATION.md](FEDERATION.md)).
+
+  Tiers now follow importance (`< 0.3` → 0 · `< 5` → 1 · `< 9` → 2 · `≥ 9` → 3), so
+  imported memories land in the tier their importance gives them. (This recipe was the
+  README's *Upgrading from 0.4* section until the README was shortened.)
 
 ### The Lua API is internal — every capability is on `memo` and MCP
 

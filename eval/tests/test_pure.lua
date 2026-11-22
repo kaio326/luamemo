@@ -595,6 +595,40 @@ do
         util.is_symlink(weird) and util.is_symlink(link_dir .. "/dangling") and not util.is_symlink(plain)
         and not util.is_symlink(link_dir) and not util.is_symlink(link_dir .. "/missing") and not util.is_symlink(nil)
         and not util.is_symlink(""))
+    -- util.exists_path / is_writable / canonical / stat / mode (links followed; GNU or BSD stat)
+    os.execute(("chmod 0640 %s"):format(q(plain)))
+    check("util.exists_path: a file, a directory, a device and a link to a file exist; a dangling link and a missing path do not",
+        util.exists_path(plain) and util.exists_path(link_dir) and util.exists_path("/dev/null") and util.exists_path(weird)
+        and not util.exists_path(link_dir .. "/dangling") and not util.exists_path(link_dir .. "/missing") and not util.exists_path(nil))
+    check("util.canonical: a link resolves to the file it names; a dangling link to its (absent) target; a new file to itself",
+        util.canonical(weird) == util.canonical(plain) and util.canonical(plain):sub(-10) == "plain file"
+        and util.canonical(link_dir .. "/dangling") == util.canonical(link_dir) .. "/nowhere"
+        and util.canonical(link_dir .. "/new.json") == util.canonical(link_dir) .. "/new.json")
+    check("util.canonical: a path through a missing directory cannot be followed (nil)", util.canonical(link_dir .. "/missing/x/y") == nil and util.canonical(nil) == nil)
+    check("util.canonical: a name that looks like an option is a path (not readlink's --version text)",
+        util.canonical("--version") == util.canonical(".") .. "/--version", util.canonical("--version"))
+    local uid_h = io.popen("id -u"); local uid = uid_h:read("*l"); uid_h:close()
+    if uid ~= "0" then
+        local ro = link_dir .. "/ro"
+        os.execute(("mkdir -p %s && chmod 0555 %s"):format(q(ro), q(ro)))
+        check("util.is_writable: a 0555 directory is not writable (as a normal user)", not util.is_writable(ro))
+        os.execute(("chmod 0755 %s"):format(q(ro)))
+    else
+        check("running as root: the read-only directory check of util.is_writable runs in CI", true)
+    end
+    local lnk_mode = util.mode(weird)
+    check("util.mode follows a link: the file's 640, not the link's own 777", util.mode(plain) == "640" and lnk_mode == "640", lnk_mode)
+    check("util.stat inode: the same for a file and a link to it", util.stat(plain, "inode") ~= nil and util.stat(weird, "inode") == util.stat(plain, "inode"))
+    local missing_mode = util.mode(link_dir .. "/missing")
+    check("util.mode of a missing path is nil", missing_mode == nil)
+    check("util.stat prints nothing on stderr for a missing path", (function()
+        local p = io.popen(("%s -e %s 2>&1"):format(q(require("eval.tests._harness").lua_bin()), q('package.path="./?.lua;./?/init.lua;"..package.path; '
+            .. 'io.write(tostring(require("luamemo.util").mode(' .. ("%q"):format(link_dir .. "/missing") .. ')))')))
+        local o = p:read("*a"); p:close(); return o == "nil"
+    end)())
+    check("util.stat refuses an unknown field", not pcall(util.stat, plain, "colour"))
+    check("util.is_writable: this directory and a file in it are; a missing path is not",
+        util.is_writable(link_dir) and util.is_writable(plain) and not util.is_writable(link_dir .. "/missing") and not util.is_writable(nil))
     os.execute(("rm -rf %q"):format(link_dir))
     local r1, r2 = util.random_hex(16), util.random_hex(16)
     check("util.random_hex: 2n hex digits, a new value each call (one helper: db id, temp names)",

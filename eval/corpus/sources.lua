@@ -100,14 +100,9 @@ function M.discover(opts)
     for _, s in ipairs(libs) do
         if s.max_files and s.max_files >= (opts.huge_files or 1500) then huge[#huge + 1] = s else rest[#rest + 1] = s end
     end
-    -- seeded shuffle (Fisher–Yates with a small LCG: reproducible, no math.random state)
-    local state = (tonumber(opts.seed) or 1) % 2147483647
-    if state == 0 then state = 1 end
-    for i = #rest, 2, -1 do
-        state = (state * 48271) % 2147483647
-        local j = (state % i) + 1
-        rest[i], rest[j] = rest[j], rest[i]
-    end
+    -- seeded shuffle (Fisher–Yates with eval/lib.lua's generator: reproducible, no math.random state)
+    local lib = require("eval.lib")
+    rest = lib.shuffle(rest, lib.rng(opts.seed))
     local out = {}
     for _, group in ipairs({ own, huge, rest }) do
         for _, s in ipairs(group) do

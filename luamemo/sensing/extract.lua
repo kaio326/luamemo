@@ -132,12 +132,16 @@ local function grounded(text, user_set)
     return n >= 2   -- shares at least two content words with the user's turns
 end
 
---- run(turns, cfg) -> list of signal events (possibly empty). Never throws.
+--- run(turns, cfg) -> list of signal events (possibly empty), and an error string when generation failed. Never throws.
 function M.run(turns, cfg)
     if not turns or #turns == 0 then return {} end
     if not generate.available(cfg) then return {} end
-    local ok, res = pcall(function()
-        local raw  = M.parse(generate.complete(M.build_prompt(turns, generate.markup(cfg)), cfg))
+    local ok, res, err = pcall(function()
+        local loaded, lerr = generate.load(cfg)
+        if not loaded then return {}, lerr end
+        local text, gerr = generate.complete(M.build_prompt(turns, generate.markup(cfg)), cfg)
+        if not text then return {}, gerr or "generation failed" end
+        local raw  = M.parse(text)
         local vocab = user_vocab(turns)
         local kept = {}
         for _, e in ipairs(raw) do
@@ -145,8 +149,8 @@ function M.run(turns, cfg)
         end
         return kept
     end)
-    if not ok then return {} end
-    return res
+    if not ok then return {}, tostring(res) end
+    return res, err
 end
 
 return M

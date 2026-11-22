@@ -67,9 +67,145 @@ LLM's.
 | `convomem_run.lua` | ConvoMem (`eval/data/convomem.json`, built from the raw batches by `build_convomem_corpus.lua`) | R@k / MRR |
 | `membench_run.lua` | MemBench (`eval/data/membench/`) | R@k / MRR per category |
 | `personalization_run.lua` | the project-personalization set (`eval/personalization/`) — questions about one project's own conventions | R@k / MRR by lexical overlap |
-| `recall_bench.lua` | a synthetic, paraphrased corpus (`helpers.lua` generates it) | `--mode ci` asserts the locked baseline |
+| `recall_bench.lua` | a synthetic, paraphrased corpus (`helpers.lua` generates it) | `--mode ci` asserts the locked baseline (the suite runs it: `test_recall_bench`) |
 | `rerank_bench.lua`, `projection_bench.lua` | the personalization set | the learned reranker / projection, cross-validated |
 | `embedder_compare.lua`, `portability_check.lua` | — | embedders side by side; the same results across environments |
+| `nn_bench.lua` | any command | a timing harness: several variants, alternating order, the median and the min–max (see below) |
+
+### Timing: `nn_bench.lua`
+
+A timing claim needs a quiet machine, several alternating rounds and the spread, and a benchmark that
+cannot report a crash as "no output". `nn_bench.lua` runs named variants (shell commands) for at least 5
+rounds, rotating which goes first, and prints the median, the min–max and the paired ratio against a
+baseline. It fails the run, naming the variant, the round, the exit code and the last lines of stderr,
+when a child exits non-zero (a segfault is 139), times out, prints nothing or prints no number. It refuses
+to start when the load average is above 1.5 (`--force` runs anyway and labels the numbers contended), and
+records the CPU, kernel, LuaJIT, compiler and git commit.
+
+```bash
+luajit eval/nn_bench.lua --rounds 7 --cpu 2 --out r.json \
+  --variant 'lua=luajit bench.lua lua' --variant 'native=luajit bench.lua so' --baseline lua
+# --metric last (default: the last number on the last line) | wall | a Lua pattern with one capture
+# --series '^(.-)%s+([%d%.]+)%s+GMAC/s'   one command that prints several named rows
+# --timeout S  seconds above 0, fractions allowed (GNU timeout, or gtimeout on macOS)
+```
+
+Exit codes: 0 done, 1 a run failed, 2 usage (bad arguments, a missing tool, an `--out` that cannot be written: found
+before any round runs), 3 refused because of load. `--out` is written once, when the run succeeds, by opening the
+path itself: a link (also a dangling one or a chain) or a descriptor (`/dev/fd/3`, `/proc/<pid>/fd/3`, `/dev/stdout`)
+is followed by the system to what it names, and an existing file is overwritten in place, its mode kept. Before the
+rounds nothing is created or changed: an existing path must be writable; a new one, or the file a dangling link names,
+needs a writable directory; a link that cannot be followed (a loop, a missing directory on the way) is refused (exit 2).
+The write is not atomic. The tests are `eval/tests/test_nn_bench.lua`.
+
+The small helpers every runner shares — the seeded random generator and shuffle, the JSON Lines reader (a corrupt
+line is an error naming it), the median, and text made safe for a terminal — are in `eval/lib.lua`, part of the
+kit `memo eval` installs. Seeded results come out the same as before they were shared for all non-zero seeds
+(modulo `2^31 - 1`; `eval/golden.lua` with `seed = 0` now maps to state `1` like the corpus runners, and
+`test_eval_lib` checks the sequences against the old copies).
+
+### The golden set: real searches, judged by a person
+
+The benchmarks above are regression guards. What matters is whether the right memory comes back in
+*your* use, so a small set is built from the searches an agent really made, with the right answers chosen
+by the owner. Two rules keep it honest. **Pooling:** the candidates a person judges are the union of the
+top results of several embedders, shuffled, with no names and no ranks, so no system's own output decides
+what counts as right. **Statistics a small set can bear:** with 50 questions a difference needs a paired
+bootstrap interval, not a bare number. The real text (queries, memory excerpts, labels) lives in
+`~/.local/share/luamemo/eval-data/golden/` (0700, files 0600) and never in the repository.
+
+```bash
+REAL=~/.local/share/luamemo/luamemo-<hash>.db    DIR=~/.local/share/luamemo/eval-data/golden
+luajit eval/golden_label.lua sample --db $REAL --scope repo:luamemo --n 50 --seed 1   # queries.jsonl
+for each system:
+  luajit eval/golden_run.lua rank --db $REAL --queries $DIR/queries.jsonl \
+      --spec SPEC --name NAME --out $DIR/ranks_NAME.json      # SPEC: hash | gguf:PATH:DIM[:auto] | spike:…
+luajit eval/golden_label.lua pool --db $REAL --k 10 $DIR/ranks_*.json                # pool.jsonl
+luajit eval/golden_label.lua label                    # your answers, saved one by one; q to stop, rerun to resume
+luajit eval/golden_run.lua report --labels $DIR/retrieval.jsonl --db $REAL --baseline hash \
+      --gate G-EMB --results RESULTS_DIR $DIR/ranks_hash.json $DIR/ranks_NAME.json    # the paired report
+```
+
+`sample` records on every query the scope and database it came from; `rank` and `pool` take the scope and
+database from `queries.jsonl` and refuse a mismatched `--db` or `--scope` (with `--scope` also supplying the
+scope for `rank` when `queries.jsonl` records none), while `report` reads and checks `scope` from the labels
+(refusing mixed-scope or mixed-db labels, with `--scope` as fallback when labels record none), so a set built
+for another project cannot be ranked, pooled or reported against the wrong scope by mistake. `rank` copies
+the memories into a fresh scratch database of its own (a 0700 directory under `eval-data/scratch/`, deleted
+when the run ends): it never writes to the real database, whatever `MEMO_DB` says, and leaves no copy of the
+memories behind. The candidate numbers on the label screen (and in proposals) depend on `pool --seed`:
+pooling again with another seed renumbers every query.
+
+**Proposals.** Judging 50 pools of about 22 memories takes hours, so the answers can be prepared by someone
+else, for example a model given exactly the blind screen (no system names, no ranks), then reviewed:
+`golden_label.lua propose ANSWERS.jsonl` imports them (`{"qhash", "best": number or 0, "also": [numbers],
+"confidence", "why"}`, numbered as in `pool.jsonl`; a malformed or repeated answer is refused and listed), and
+`golden_label.lua review` shows each query with its proposal: Enter, or typing the same answer, accepts it; a
+different answer overrides it. A proposal is never a label: every label records how it was made (`source`:
+`owner`, `accepted` or `overridden`, with the proposal kept beside it), `status` counts each, so a result can
+always be split by who decided. The screens print memory and transcript text with control characters replaced, so
+an escape sequence inside a memory cannot drive your terminal.
+
+**A second opinion.** `golden_label.lua propose --second ANSWERS.jsonl` imports a second, independent set (made on
+its own blind screen) into `proposed_second.jsonl`; a set that copies most of the first word for word (more than
+half of its answers to queries both sets answered, reason included) is refused: a copy is no second opinion, while independent sets share only a
+few short answers. Every proposal records the pool row it was made on. `golden_label.lua agree` turns every query
+where both give the same answer (the same best, the same others, or both none), on the pool row as it is now, into a
+label with source `agreed`: nobody reviewed it, and both proposals are kept beside it. The queries where the two
+differ, those missing a proposal in one set and those whose pool row changed since they were answered are left for
+`review`; a row with nothing to choose from needs the pool built again. Review shows the second proposal too
+("Second:") where both exist;
+accepting and overriding still refer to the first. `status` and `golden_run.lua report` count the agreed labels
+apart from the owner's. Two runs of the same model agree more often than two people would, so an agreed label is the
+weakest kind there is.
+
+A memory is identified by the sha256 of its title and body, so a memory edited or deleted since it was
+labelled is counted and left out of the comparison instead of being matched by a stale id. `report` prints
+R@1/3/5/10, MRR and the miss rate per system (through `eval/metrics.lua`, the definitions every runner reports),
+the paired difference against the baseline with its 95 % interval (`*` when clear of zero), how many of your
+best answers each system found in its top 10, and with `--gate` the lines of the gate in `plan.md` one by one (a
+line this tool cannot measure says so; it is never a pass; a benchmark file that cannot be compared fails its
+line). Every label is accounted for: usable, no good answer, memory changed, or not ranked by every system. A
+ranking run is a system search: it writes nothing to the usage log. The tests: `test_golden_lib`,
+`test_golden_run`, `test_golden_label`.
+
+### The golden set of turns: what you say, judged by you
+
+The same idea for the signal-strength score of plan Phase 1: up to 200 of the owner's own typed turns, each with the assistant
+turn before it, spread over strata (a rule, a correction, a command, praise, a question, a long and a short turn with
+no signal) so the common "nothing to learn here" turn does not drown the rest. `eval/golden_turns.lua` reads the
+Claude Code transcripts (`~/.claude/projects/*/*.jsonl`) of the projects whose folder name contains `--match`, keeps
+only what the owner typed (never a tool result, a hook, a system notice, a subagent's prompt or pasted content),
+scrubs the turn and the assistant turn before it whole with `util.redact_secrets` (before the context is cut to its
+last 500 characters, so a key cut by the window cannot leave a tail), drops any turn that still looks like a
+credential, and writes it under `~/.local/share/luamemo/eval-data/golden-turns/` (files 0600). Transcripts are read
+one line at a time and only user and assistant records are decoded (a few hundred MB of transcripts take about
+10 MB of memory).
+
+```bash
+luajit eval/golden_turns.lua sample --match luamemo --n 200 --seed 1     # turns.jsonl
+luajit eval/golden_turns.lua label                      # one question per turn: should luamemo keep this?  y / n
+#   answer by your own judgement; s skip, u undo, q quit; every answer is saved at once
+luajit eval/golden_turns.lua propose ANSWERS.jsonl     # optional: {"id", "keep", "confidence", "why"} prepared blind
+luajit eval/golden_turns.lua review                     # each turn with its proposal: Enter (or the same answer) accepts
+luajit eval/golden_turns.lua propose --second ANSWERS.jsonl   # optional: a second blind set
+luajit eval/golden_turns.lua agree                      # where both agree: a label with source "agreed"; the rest to review
+luajit eval/golden_turns.lua report [--generative]      # today's patterns against your labels, with Wilson intervals
+```
+
+As with searches, a proposal is never a label: each label records whether you gave it alone, accepted a proposal,
+overrode one, or two proposals agreed without you, and `report` says how often your answer matched the proposal
+(agreed labels left out of that count).
+
+The labels are a test set, never training data: one honest "keep or not" per turn is what lets a score be shown
+wrong. `report` prints the writes the patterns would make judged by you (precision and recall with 95 % Wilson
+intervals), how many of your keep and don't-keep turns any signal flags (the baseline a better score has to beat),
+each signal's share of keep turns, and the gate numbers: at least 40 judged writes, precision 0.90 or more with a
+Wilson lower bound of 0.75 or more. It says "not enough data" instead of a verdict when there are fewer.
+`--generative` also runs the in-process model (`MEMO_GEN_MODEL`, from the environment or the settings files, as
+`memo` reads them); it stops with an error when no model loads, and caches the model's answers in `gen.jsonl` per
+turn and model, so a long run can stop and resume and a different model is asked again. The test:
+`test_golden_turns`.
 
 Beside R@k and MRR, every dataset runner reports what retrieval costs the agent
 (`metrics.lua`, measured at the 10 results an agent gets by default):
@@ -182,12 +318,17 @@ truncates at its 2048-token context).
 | | EmbeddingGemma (GGUF) | 59.0 | 84.6 | 93.1 | 0.702 | 6.9 % | 4,676 / 2,220 / 11,092 | 1,169 |
 | | nomic-embed-text | 53.2 | 79.3 | 88.4 | 0.649 | 11.6 % | 4,910 / 2,223 / 12,383 | 1,228 |
 | | bge-m3 (TEI) | 58.5 | 84.6 | 92.3 | 0.699 | 7.7 % | 4,619 / 2,219 / 11,077 | 1,155 |
-| ConvoMem (2,478) | hash | 83.0 | 96.5 | 96.5 | 0.892 | 3.5 % | 2,486 / 2,211 / 4,420 | 622 |
-| | EmbeddingGemma (GGUF) | 91.8 | 96.5 | 96.5 | 0.940 | 3.5 % | 2,227 / 2,211 / 2,217 | 557 |
-| | nomic-embed-text | 91.0 | 96.5 | 96.5 | 0.935 | 3.5 % | 2,260 / 2,213 / 2,219 | 565 |
-| | bge-m3 (TEI) | 92.7 | 96.5 | 96.5 | 0.945 | 3.5 % | 2,209 / 2,210 / 2,215 | 552 |
+| ConvoMem (2,478)¹ | hash | 82.9 | 96.5 | 96.5 | 0.892 | 3.5 % | 2,489 / 2,211 / 4,420 | 622 |
+| | EmbeddingGemma (GGUF) | 91.8 | 96.5 | 96.5 | 0.940 | 3.5 % | 2,228 / 2,211 / 2,217 | 557 |
+| | nomic-embed-text | 90.9 | 96.5 | 96.5 | 0.935 | 3.5 % | 2,261 / 2,213 / 2,219 | 565 |
+| | bge-m3 (TEI) | 92.5 | 96.5 | 96.5 | 0.944 | 3.5 % | 2,213 / 2,210 / 2,215 | 553 |
 | MemBench (8,500) | hash | 42.7 | 73.0 | 83.8 | 0.560 | 16.2 % | 894 / 517 / 2,194 | 224 |
 | LongMemEval `_s` (500) | hash | 54.2 | 73.6 | 83.4 | 0.632 | 16.6 % | 5,070 / 2,250 / 13,401 | 1,267 |
+
+¹ ConvoMem was re-measured on 2026-11-22 with the unreleased code after 0.5.4, in which a question about
+a period that is still running ranks the newest memories first (CHANGELOG `[Unreleased]`). Its sessions carry no dates, so the order they
+were written in breaks some ties: R@1 moved by 0.1–0.2 points, R@5, R@10 and the miss rate not at all.
+The GPU table further down is older and was not re-measured.
 
 ### Other things the agent pays for (0.5.2, 2026-10-23)
 
@@ -279,6 +420,14 @@ store:
   `bge-reranker-v2-m3` agree point for point.
 - **`noop` reranking hurts a strong embedder** (R@1 −7.5 points on bge-m3) while
   it lifts a weaker one (+12 points R@1 on nomic).
+
+Moving to the SQLite store (0.5.0) changed the published numbers by less than 0.3
+points, with three exceptions: ConvoMem's R@1 rose by up to 0.8 points (since 0.5.2 a
+tie in the search's rank fusion is ordered the same way on every run; before, it
+depended on the process); nomic-embed-text moved on personalization (R@1 80.6 %, was
+72.2 %) and LoCoMo (R@5 79.3 %, was 77.3 %; R@10 88.4 %, was 87.7 %); and hash moved on
+LongMemEval `_s` (R@1 54.2 %, was 49.0 %). bge-m3 on `_s` has not been measured on the
+SQLite store yet.
 
 Phase-by-phase analyses and every reproduce command:
 [results/longmemeval.md](results/longmemeval.md), [results/locomo.md](results/locomo.md),

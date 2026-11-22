@@ -135,12 +135,8 @@ backends.gguf = {
 -- ── run ──────────────────────────────────────────────────────────────────────
 
 local function mean(t) local s = 0; for _, v in ipairs(t) do s = s + v end return #t > 0 and s / #t or 0 end
-local function median(t)
-    if #t == 0 then return 0 end
-    local c = {}; for i, v in ipairs(t) do c[i] = v end
-    table.sort(c)
-    return c[math.floor(#c / 2) + 1]
-end
+-- (eval/lib.lua's: the mean of the two middle values for an even count — this bench took the upper one before)
+local median = require("eval.lib").median
 
 local result = { batches = #batches, size = args.size, backends = {} }
 for _, key in ipairs({ "gguf", "ollama" }) do
@@ -162,7 +158,7 @@ for _, key in ipairs({ "gguf", "ollama" }) do
             io.stderr:write(("  %-34s batch %2d/%d  %6.1f s  %s\n"):format(be.name, i, #batches, o.secs,
                 best and "parsed" or ("NOT parsed" .. (o.err and (": " .. tostring(o.err):sub(1, 60)) or ""))))
         end
-        r.summary = { secs_mean = mean(r.secs), secs_median = median(r.secs), parsed_strict = r.strict / #batches,
+        r.summary = { secs_mean = mean(r.secs), secs_median = median(r.secs) or 0, parsed_strict = r.strict / #batches,
                       parsed_lenient = r.lenient / #batches, coverage = mean(r.cov), invented = mean(r.inv), ratio = mean(r.ratio),
                       errors = r.errors }
         result.backends[key] = r

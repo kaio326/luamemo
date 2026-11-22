@@ -7,6 +7,20 @@
 
 ---
 
+## How a search ranks
+
+The candidates are the exact vector top-N **plus** the full-text top-N (N = the larger
+of 50 and the limit). Text is ranked by cover density — how closely the query's words
+occur together (the method of PostgreSQL's `ts_rank_cd`, reimplemented as an FTS5
+function in [luamemo/fts.lua](luamemo/fts.lua); BM25 measured worse here). The two
+scores are normalised and blended (`MEMO_HYBRID_WEIGHTS`, 0.7 / 0.3), boosted for quoted
+phrases, names and time expressions, and weighted by `√importance × e^(−decay_rate ×
+days)` (`MEMO_IMPORTANCE_CURVE`) and the tier (so across several scopes an org directive
+outranks a working note); then the optional reranker and the limit. A question that
+names a time adds a third list, by date (see *Priority 3 — time filters* below).
+
+---
+
 ## Why this matters: prompt size is dominated by K
 
 Every memory-backed turn looks roughly like:
@@ -76,7 +90,9 @@ memo search "decisions" --scope repo:my-app --since 2026-10-01
 
 Over MCP: `memory_search` with `since` / `until` (ISO 8601 or Unix seconds). A
 query that merely *mentions* a time ("last week", "in June") already favours
-memories from then (`MEMO_TEMPORAL_ALPHA` sets how strongly).
+memories from then (`MEMO_TEMPORAL_ALPHA` sets how strongly): for a period that is
+over, the ones nearest its middle; for any period that includes now ("today",
+"this month", "recently", "the last 30 days"), the newest.
 
 ---
 
@@ -142,7 +158,7 @@ second pass that re-scores the hybrid top N against the query.
 | Adapter | Cost | Notes |
 |---|---|---|
 | `noop` | ~zero, in-process | Word overlap between query and memory. A surprisingly strong baseline |
-| `learned` | ~zero, in-process | Trained per scope on how memories were used ([README → Learning from use](README.md#learning-from-use)); `memo learn` promotes it only when it beats the current one and finds at least as many memories first by their own titles. Needs `MEMO_FEEDBACK_ENABLED=true` (off by default); until a model is promoted the order is unchanged |
+| `learned` | ~zero, in-process | Trained per scope on how memories were used ([LEARNING.md](LEARNING.md)); `memo learn` promotes it only when it beats the current one and finds at least as many memories first by their own titles. Needs `MEMO_FEEDBACK_ENABLED=true` (off by default); until a model is promoted the order is unchanged |
 | `ollama` | a local LLM call | Ollama with JSON output (`MEMO_RERANK_MODEL`, default `llama3.2`) |
 | `openai` | a hosted LLM call | OpenAI chat completions with JSON output; the key as `{secret:NAME}` in `MEMO_RERANK_HEADERS` |
 | `cross_encoder` | a sidecar call | A TEI / Cohere / Jina `/rerank` endpoint |

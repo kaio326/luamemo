@@ -44,19 +44,8 @@ do
 end
 args.out = args.out or ("eval/results/personalization_" .. args.embedder .. ".json")
 
--- --- jsonl loader --------------------------------------------------------
-local function load_jsonl(path)
-    local f = assert(io.open(path, "r"), "cannot open " .. path)
-    local rows = {}
-    for line in f:lines() do
-        if line:match("%S") then
-            local obj = cjson.decode(line)
-            if obj then rows[#rows + 1] = obj end
-        end
-    end
-    f:close()
-    return rows
-end
+-- --- jsonl loader (eval/lib.lua: a missing file or a corrupt line is an error) ---------
+local load_jsonl = require("eval.lib").read_jsonl
 
 local corpus  = load_jsonl(args.corpus)
 local queries = load_jsonl(args.queries)
