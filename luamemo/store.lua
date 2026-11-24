@@ -1736,9 +1736,8 @@ end
 
 -- WHERE fragments + parameters for the filters every search leg shares. `scope` may
 -- be a string or a scope SET (hierarchical multi-scope search). `p` prefixes the
--- columns ("m." in the FTS join). Tier already factors into the candidate weight,
--- so a higher-tier memory (e.g. an org directive) outranks a lower-tier one across
--- the union automatically.
+-- columns ("m." in the FTS join). How a scope set ranks (relevance; a relevant core
+-- memory, e.g. an org directive, first): _core_first.
 local function _filters(f, p, with_time)
     p = p or ""
     local conds, params = {}, {}
@@ -1778,23 +1777,95 @@ local function _filters(f, p, with_time)
     return conds, params
 end
 
--- How importance weighs in a result's score (MEMO_IMPORTANCE_CURVE, sqrt unless set). linear is the importance
--- itself: with importances from 0.2 to 6 it decides the order and similarity only breaks ties; sqrt and log2(1+x)
--- compress that so a clearly better match can beat a more important memory (measured: eval/README.md). All three
--- are 1 at importance 1 and 0 at 0.
+-- How importance counts in a result's score (MEMO_IMPORTANCE_CURVE): each curve's `factor(importance, β)` multiplies
+-- the score inside both search legs, and `core_first` says whether a relevant core memory then moves to the front.
+-- `bonus`, the default: 1 + β·log(1+importance)/log 11 (β = MEMO_IMPORTANCE_BONUS), so importance lifts a score by at
+-- most β — a near-tie goes to the more important memory. It is a factor inside the legs, so it only orders each leg:
+-- a question that names a time then fuses the legs by rank, and the fused scores (~0.02) never see an amount an added
+-- bonus would have swamped them with. linear, sqrt and log2(1+x) multiply by the importance itself (the order until
+-- November 2026; 1 at importance 1 and 0 at 0): with a dense embedder, whose similarities lie close together, the most
+-- important memories then come first for unrelated questions (measured on real searches: RETRIEVAL_TUNING.md).
 local IMPORTANCE_CURVES = {
-    linear = function(x) return x end,
-    sqrt   = function(x) return math.sqrt(x) end,
-    log    = function(x) return math.log(1 + x) / math.log(2) end,
+    bonus  = { factor = function(x, beta) return 1 + beta * math.log(1 + x) / math.log(11) end, core_first = true },
+    linear = { factor = function(x) return x end },
+    sqrt   = { factor = function(x) return math.sqrt(x) end },
+    log    = { factor = function(x) return math.log(1 + x) / math.log(2) end },
 }
 M.IMPORTANCE_CURVES = IMPORTANCE_CURVES
 
-local function _weight(r, ignore_decay, now_us)
+local function _curve()
+    return IMPORTANCE_CURVES[settings.value(cfg, "importance_curve")]
+        or IMPORTANCE_CURVES[settings.get("MEMO_IMPORTANCE_CURVE").default]
+end
+
+-- A row's age decay, e^(−decay_rate × days since it was updated) (1 when decay is ignored).
+local function _decay(r, ignore_decay, now_us)
     if ignore_decay then return 1.0 end
     local age_days = math.max(0, (now_us - (tonumber(r.updated_at) or now_us)) / US_PER_DAY)
-    local curve = IMPORTANCE_CURVES[settings.value(cfg, "importance_curve")] or IMPORTANCE_CURVES[settings.get("MEMO_IMPORTANCE_CURVE").default]
-    return curve(math.max(0, tonumber(r.importance) or 1.0)) * math.exp(-(tonumber(r.decay_rate) or 0) * age_days)
+    return math.exp(-(tonumber(r.decay_rate) or 0) * age_days)
 end
+
+-- Score one row of a search leg from `base`, the leg's own match (the vector/text blend, or the date closeness):
+-- weight = importance factor × decay, score = base × weight (the product order the old curves always had). Ignoring
+-- decay ranks by similarity only: weight 1. → the row's decay
+local function _score_row(r, base, ignore_decay, now_us)
+    local decay = _decay(r, ignore_decay, now_us)
+    local factor = ignore_decay and 1.0
+        or _curve().factor(math.max(0, tonumber(r.importance) or 1.0), settings.value(cfg, "importance_bonus"))
+    r.weight = factor * decay
+    r.score  = base * r.weight
+    return decay
+end
+
+-- A relevant core memory first (a curve with core_first: `bonus`). Core is tier 3: an org directive, a mistake the
+-- digest escalated, a memory written with importance 9 or more. Such a row among the CORE_TOP_K most relevant moves to
+-- the front, in its order, when its relevance (what the question matches: the blend × decay, before importance and
+-- boosts) stands at least CORE_MARGIN of the way from the floor to the best. Both the top and the floor are read over
+-- the hybrid leg's candidates (its vector and text top-N), before the limit cuts them, so a small limit never drops a
+-- lifted row. The floor is their median relevance: the level a dense embedder gives every unrelated memory, about half
+-- the best. With fewer than CORE_MIN_CANDIDATES candidates there is no floor to read and it is 0. A row only the date
+-- leg found has no relevance and is neither lifted nor counted. An off-topic core memory stays where relevance put it.
+-- Measured on directive / question pairs (plan Phase 15.2): related ones rank 1–3, off-topic ones 3 or lower and below
+-- the margin. Fixed numbers, not settings (owner, 2026-11-22).
+local CORE_TOP_K, CORE_MARGIN, CORE_MIN_CANDIDATES = 3, 0.2, 10
+
+-- The hybrid leg's candidates (all of them, before the limit) → the ids to put first ({ [tostring(id)] = true }), or
+-- nil when none qualifies. Without a core memory among the candidates (most searches) nothing is sorted.
+local function _core_lift(rows)
+    local core = false
+    for _, r in ipairs(rows) do
+        if r.relevance and (tonumber(r.tier) or 1) >= 3 then core = true; break end
+    end
+    if not core then return nil end
+    local ranked = {}
+    for _, r in ipairs(rows) do if r.relevance then ranked[#ranked + 1] = r end end
+    table.sort(ranked, function(a, b) return a.relevance > b.relevance end)
+    local n = #ranked
+    local best = ranked[1].relevance
+    local floor = (n >= CORE_MIN_CANDIDATES) and ranked[n - math.ceil(n / 2) + 1].relevance or 0   -- the median
+    if best <= floor then return nil end
+    local lift
+    for i = 1, math.min(CORE_TOP_K, n) do
+        local r = ranked[i]
+        if (tonumber(r.tier) or 1) >= 3 and (r.relevance - floor) / (best - floor) >= CORE_MARGIN then
+            lift = lift or {}
+            lift[tostring(r.id)] = true
+        end
+    end
+    return lift
+end
+M._core_lift = _core_lift   -- (tests)
+
+-- rows, the ids _core_lift chose (or nil) → rows with those first, each part in its order. By id: the time-phrase
+-- fusion (temporal.rrf_merge) hands back copies of the rows.
+local function _core_first(rows, lift)
+    if not lift then return rows end
+    local out = {}
+    for _, r in ipairs(rows) do if lift[tostring(r.id)] then out[#out + 1] = r end end
+    for _, r in ipairs(rows) do if not lift[tostring(r.id)] then out[#out + 1] = r end end
+    return out
+end
+M._core_first = _core_first   -- (tests)
 
 -- The FTS leg's query, `where` = the filters (" AND m.…"); parameters: the MATCH string,
 -- the filters', the limit. (A function so the test can check its plan.)
@@ -1806,8 +1877,9 @@ end
 
 -- The hybrid leg: the exact vector top N ∪ the FTS top N (N = max(50, limit)), each
 -- candidate scored on both signals, normalised by the candidates' maximum, blended
--- wv·vec + wf·fts, times importance × decay.
-local function _search_hybrid(q, qvec, f, limit, wv, wf, ignore_decay)
+-- wv·vec + wf·fts, times importance × decay. core_rule: the curve lifts relevant core memories
+-- (_core_lift). → rows, nil, the lifted ids (or nil) | nil, err
+local function _search_hybrid(q, qvec, f, limit, wv, wf, ignore_decay, core_rule)
     local N = math.max(50, math.floor(tonumber(limit) or 10))
     local conds, params = _filters(f, "", true)
 
@@ -1893,11 +1965,13 @@ local function _search_hybrid(q, qvec, f, limit, wv, wf, ignore_decay)
     for _, r in ipairs(rows) do
         local vec_n = (max_vec > 0) and (r.vec_score / max_vec) or 0
         local fts_n = (max_fts > 0) and (r.fts_score / max_fts) or 0
-        r.weight = _weight(r, ignore_decay, now_us)
-        r.score  = (wv * vec_n + wf * fts_n) * r.weight
+        local blend = wv * vec_n + wf * fts_n
+        r.relevance = blend * _score_row(r, blend, ignore_decay, now_us)   -- what the question matches (_core_lift)
     end
     table.sort(rows, function(a, b) return (a.score or 0) > (b.score or 0) end)
-    return _trim(rows, limit)
+    -- the core rule reads every candidate, before the limit cuts them; the rows it lifts are kept whatever the limit
+    local lift = core_rule and _core_lift(rows) or nil
+    return _trim(_core_first(rows, lift), limit), nil, lift
 end
 
 -- The temporal leg's rows for filter `f`: the `limit` nearest the window's focus, ordered and limited by
@@ -1962,8 +2036,7 @@ local function _search_temporal(f, window, fetch_limit, ignore_decay)
         local ts = temporal.closeness(r.created_at / 1000000, window)
         r.vec_score, r.fts_score = 0, 0
         r.temporal_score = ts
-        r.weight = _weight(r, ignore_decay, now_us)
-        r.score = ts * r.weight
+        _score_row(r, ts, ignore_decay, now_us)                 -- (no relevance: a date is not what the question matches)
     end
     return rows
 end
@@ -1971,8 +2044,8 @@ M._search_temporal = _search_temporal   -- (tests: the order of the temporal leg
 
 -- Resolve an effective scope SET from context parts, highest-authority first
 -- (org directives → project → personal → global). Nils/blanks skipped, duplicates
--- removed. Ranking across the set is by tier/importance (not this order), so the
--- order is only for readability. This is the seam Phase 12 (federation) plugs a
+-- removed. Ranking across the set is by relevance, a relevant core memory first
+-- (not this order), so the order is only for readability. This is the seam Phase 12 (federation) plugs a
 -- git/identity-derived context into; today callers pass the parts explicitly.
 -- Pass the result as `search{ scopes = store.resolve_scopes{...}, query = ... }`.
 function M.resolve_scopes(ctx)
@@ -1996,9 +2069,9 @@ function M.search(args)
     assert(args and args.query, "search: query is required")
     local q     = args.query
     local scope = args.scope
-    -- Hierarchical multi-scope: `args.scopes` (a set) searches the UNION of scopes
-    -- with tier-priority (higher-tier memories surface first via the existing
-    -- weight); `args.scope` (single) is unchanged. `scope_arg` feeds the search
+    -- Hierarchical multi-scope: `args.scopes` (a set) searches the UNION of scopes,
+    -- ranked as one (a relevant core memory, e.g. an org directive, first: _core_first);
+    -- `args.scope` (single) is unchanged. `scope_arg` feeds the search
     -- legs; `scope` stays the PRIMARY scope for feedback logging / callers.
     local scope_arg = scope
     if type(args.scopes) == "table" and #args.scopes > 0 then
@@ -2071,8 +2144,10 @@ function M.search(args)
     -- Over-fetch for RRF when temporal leg is active.
     local rrf_fetch = twindow and math.min(fetch_limit * 2, 100) or fetch_limit
 
-    local rows
-    rows, err = _search_hybrid(q, qvec, f, rrf_fetch, wv, wf, ignore_decay)
+    -- A relevant core memory first: only a curve with core_first (`bonus`), never when ranking by similarity only
+    local rows, lift
+    rows, err, lift = _search_hybrid(q, qvec, f, rrf_fetch, wv, wf, ignore_decay,
+                                     not ignore_decay and _curve().core_first)
     if not rows then return nil, err end
 
     -- When a temporal window was detected, run the temporal leg and fuse
@@ -2137,6 +2212,10 @@ function M.search(args)
             end
         end
     end
+
+    -- The core memories the hybrid leg chose go first, after every boost (a reranker, when on, still reorders what this
+    -- gives it). The old curves and ranking by similarity only choose none: the order they always gave.
+    rows = _core_first(rows, lift)
 
     -- Trim to fetch_limit before reranking.
     rows = _trim(rows, fetch_limit)

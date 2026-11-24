@@ -137,6 +137,45 @@ section("rank: its own scratch database, the real one untouched, nothing left be
         and #G.read_json(k3).rankings[G.query_hash(QUERIES[1])] == 3)
     os.remove(k3)
     check("--k 0 is a usage error", exit_of(rank_cmd(("--queries %s --spec hash --name h --out %s --k 0"):format(q(queries_file), q(k3)))) == 2)
+
+    -- --set: the run configures luamemo itself, so a setting reaches it only this way
+    local o = R.parse_args({ "rank", "--db", "x.db", "--queries", "q", "--spec", "hash", "--name", "n", "--out", "o",
+        "--set", "MEMO_IMPORTANCE_CURVE=sqrt", "--set", "importance_bonus=0.2" })
+    check("--set MEMO_NAME=VALUE (or the bare name) becomes the run's setting, parsed by its type",
+        o and o.setup.importance_curve == "sqrt" and o.setup.importance_bonus == 0.2 and #o.set == 2)
+    check("--set with an unknown name, a value the setting refuses, or no '=' is a usage error",
+        R.parse_args({ "rank", "--set", "MEMO_NO_SUCH=1" }) == nil and R.parse_args({ "rank", "--set", "MEMO_IMPORTANCE_CURVE=wrong" }) == nil
+        and R.parse_args({ "rank", "--set", "MEMO_IMPORTANCE_CURVE" }) == nil)
+    check("--set belongs to rank only", R.parse_args({ "report", "--set", "MEMO_IMPORTANCE_CURVE=sqrt" }) == nil)
+    -- only search settings: never where data lives or what is loaded (MEMO_DB once sent the corpus into a real database)
+    local _, dberr = R.parse_args({ "rank", "--set", "MEMO_DB=/tmp/elsewhere.db" })
+    check("--set MEMO_DB is refused: not a search setting", dberr and dberr:find("search setting", 1, true), dberr)
+    local ok_mcp, mcp_o, mcp_err = pcall(R.parse_args, { "rank", "--set", "MEMO_MCP_TOOLS=core" })
+    check("a setting with no config key is a usage error, not a crash", ok_mcp and mcp_o == nil and mcp_err ~= nil, tostring(mcp_err))
+    local _, crerr = R.parse_args({ "rank", "--set", 'MEMO_RERANK_HEADERS={"Authorization":"Bearer sk-plain"}' })
+    check("a header holding a plain credential is refused, as memo config set refuses it",
+        crerr and crerr:find("plain text", 1, true), crerr)
+    local _, mkerr = R.parse_args({ "rank", "--set", "MEMO_MASTER_KEY=abc" })
+    check("the master key is refused", mkerr ~= nil, mkerr)
+    local set_file = path("set.json")
+    check("the rankings file records the settings it ran with",
+        exit_of(rank_cmd(("--queries %s --spec hash --name h --out %s --set MEMO_IMPORTANCE_CURVE=sqrt"):format(q(queries_file), q(set_file)))) == 0
+        and (G.read_json(set_file).settings or {})[1] == "MEMO_IMPORTANCE_CURVE=sqrt")
+    os.remove(set_file)
+    -- the setting is in force during the run, and the run's own database and embedder still win: --set takes search
+    -- settings only, so an in-process caller's setup names the colliding keys itself
+    local ro = assert(R.parse_args({ "rank", "--db", real_db, "--queries", queries_file, "--spec", "hash", "--name", "s",
+        "--out", set_file, "--set", "MEMO_IMPORTANCE_CURVE=linear" }))
+    ro.setup.db, ro.setup.embedder_local, ro.setup.embed_dim = real_db, "nonsense", 7
+    local res = R.rank(ro)
+    local cfg = require("luamemo").config
+    check("in force during the run: the search config holds the curve --set gave",
+        res and require("luamemo.settings").value(cfg, "importance_curve") == "linear")
+    check("…and the run's own scratch database and hash embedder win over the caller's setup; no copy in --db",
+        res and cfg.db ~= real_db and cfg.embedder_local == "hash" and cfg.embed_dim == 384 and golden_rows(real_db) == 0,
+        tostring(cfg.embedder_local) .. " " .. tostring(cfg.embed_dim))
+    require("luamemo").setup({ importance_curve = require("luamemo.settings").defaults().importance_curve })
+    os.remove(set_file)
 end)
 
 section("rank: the scope and database come from the queries", function()
@@ -220,17 +259,27 @@ return M
 end)
 
 section("rank: a ranking run leaves no trace in the usage log", function()
-    -- With the usage log ON (the owner's setup), the run's searches are system searches: nothing is logged.
+    -- With the usage log ON (the owner's setup), the run's searches are system searches: nothing is logged. One memory
+    -- is made core for the run (tier 3, importance 1.0, like a directive): each memory keeps its tier in the copy, so
+    -- the core rule is measured on the tiers real searches see.
+    local src = require("luamemo.db").open(real_db)
+    assert(src.run("UPDATE lm_memories SET tier = 3, importance = 1.0 WHERE scope = 'repo:fx' AND title = ?", TOPICS[1][1]))
+    src.close()
     local rr = R.rank({ db = real_db, queries = queries_file, spec = "hash", name = "t", out = path("t.json"),
         setup = { feedback_enabled = true }, keep_scratch = true })
+    src = require("luamemo.db").open(real_db)
+    src.run("UPDATE lm_memories SET tier = 1, importance = 2 WHERE scope = 'repo:fx' AND title = ?", TOPICS[1][1])
+    src.close()
     check("in-process rank with the usage log on succeeds and keeps its scratch database when asked", rr ~= nil and rr.scratch ~= nil)
     if rr and rr.scratch then
         local h = require("luamemo.db").open(rr.scratch, { readonly = true })
         local logged = h.first("SELECT count(*) AS n FROM lm_retrieval_feedback")
         local copied = h.first("SELECT count(*) AS n FROM lm_memories WHERE scope = 'golden'")
+        local tier = h.first("SELECT tier FROM lm_memories WHERE scope = 'golden' AND title = ?", TOPICS[1][1])
         h.close()
         check("the scratch database held the 12 copied memories", tonumber(copied.n) == 12, copied.n)
         check("a system search logs no feedback (skip_feedback)", tonumber(logged.n) == 0, logged.n)
+        check("a tier-3 memory with importance 1.0 is still tier 3 in the scratch copy", tier and tonumber(tier.tier) == 3, tier and tier.tier)
         os.execute("rm -rf " .. q(rr.scratch:match("^(.*)/[^/]+$")))
     end
     os.remove(path("t.json"))

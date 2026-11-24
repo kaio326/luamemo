@@ -65,7 +65,7 @@ end
 
 local setup = assert(require("corpus.build").embedder_from_meta(args.db, { gguf_model = args.gguf_model }))
 setup.db, setup.skip_embed_probe = db_path, true
--- (to compare how importance weighs in ranking: MEMO_IMPORTANCE_CURVE=linear|sqrt|log luajit eval/corpus_run.lua …)
+-- (to compare how importance weighs in ranking: MEMO_IMPORTANCE_CURVE=bonus|linear|sqrt|log luajit eval/corpus_run.lua …)
 setup.importance_curve = require("luamemo.util").env("MEMO_IMPORTANCE_CURVE")
 local memory = require("luamemo")
 memory.setup(setup)

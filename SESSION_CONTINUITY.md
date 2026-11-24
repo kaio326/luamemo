@@ -45,7 +45,7 @@ to the session scope `user:<id>:session:<sid>`; decisions go straight to
   `tool: <name>\nsuccess: <true|false>\nargs: <args>\nresult: <result>` (args and
   result cut at 400 characters), which embeds well while the metadata keeps the
   full structured call.
-- Decisions get `--importance 3` (they outrank chat in later searches) and no decay.
+- Decisions get `--importance 3` (they win near-ties against chat in later searches) and no decay.
 - `append` for chat: the same words twice can mean different things. `update` for
   tool calls and decisions: repeating one merges into the existing memory instead
   of piling up copies.

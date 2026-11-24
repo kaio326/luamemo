@@ -34,15 +34,9 @@ downloaded with the project, edited by hand).
 local die = require("luamemo.cli._common").die_for("config")
 
 local function entry_of(name)
-    local e = settings.get(name)
-    if e then return e end
-    local up = name:upper()
-    local full = up:match("^MEMO_") and up or ("MEMO_" .. up)
-    if settings.OTHER_VARS[full] then
-        die(full .. " is read from the environment where it is used — not a setting memo config manages")
-    end
-    local u = settings.unknown({ full })[1]
-    die(u and settings.unknown_message(u) or ("unknown setting: " .. name))
+    local e, why = settings.entry_for(name)
+    if not e then die(why) end
+    return e
 end
 
 -- The config in force (defaults + the environment memo built from the .luamemorc files),
@@ -207,20 +201,8 @@ local function vault_names(cfg)
 end
 
 local function cmd_set(name, text, user)
-    local e = entry_of(name)
-    if e.secret then
-        die("memo config doesn't write the master key — keep it in a file (MEMO_MASTER_KEY_PATH) "
-            .. "or name the variable holding it (MEMO_MASTER_KEY_ENV)")
-    end
-    local v, err = settings.parse(e, text)
-    if v == nil then die(err) end
-    local plain = settings.plain_credentials(e, v)
-    if #plain > 0 then
-        die(("%s: header %s holds a credential in plain text — store it in the vault and refer to it:\n"
-            .. "  memo secret-store NAME            (paste the key; it is kept encrypted)\n"
-            .. "  memo config set %s '{\"%s\": \"Bearer {secret:NAME}\"}'")
-            :format(e.env, table.concat(plain, ", "), e.env, plain[1]))
-    end
+    local e, v = settings.check_assignment(name, text)
+    if not e then die(v) end
     local cfg = current()
     local files = settings.files()
     local before

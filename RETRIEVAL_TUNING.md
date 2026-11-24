@@ -13,11 +13,37 @@ The candidates are the exact vector top-N **plus** the full-text top-N (N = the 
 of 50 and the limit). Text is ranked by cover density — how closely the query's words
 occur together (the method of PostgreSQL's `ts_rank_cd`, reimplemented as an FTS5
 function in [luamemo/fts.lua](luamemo/fts.lua); BM25 measured worse here). The two
-scores are normalised and blended (`MEMO_HYBRID_WEIGHTS`, 0.7 / 0.3), boosted for quoted
-phrases, names and time expressions, and weighted by `√importance × e^(−decay_rate ×
-days)` (`MEMO_IMPORTANCE_CURVE`) and the tier (so across several scopes an org directive
-outranks a working note); then the optional reranker and the limit. A question that
-names a time adds a third list, by date (see *Priority 3 — time filters* below).
+scores are normalised and blended (`MEMO_HYBRID_WEIGHTS`, 0.7 / 0.3), multiplied by the age
+decay `e^(−decay_rate × days)` and by an importance factor, then boosted for quoted phrases,
+names and time expressions. A question that names a time adds a third list, by date, fused
+with the others by rank (see *Priority 3 — time filters* below). Last, a relevant core
+memory moves to the front; then the optional reranker (which may reorder again) and the limit.
+
+**Importance breaks near-ties; it does not decide.** The factor is `1 + β·log(1+importance)/
+log 11` with β = `MEMO_IMPORTANCE_BONUS` (0.10): an importance-10 memory gets at most 10 %
+more than an importance-0 one, so a near-tie goes to the memory proven by use, and a clearly
+better match wins over anything but a relevant core memory (below). It is a factor inside each
+list, not an amount added at the end, because a question that names a time fuses the lists by
+rank, with scores near 0.02 that any added amount would swamp.
+
+**A relevant core memory comes first.** Core is tier 3: an org directive, a mistake the digest
+escalated, a memory written with importance 9 or more. Such a memory moves to the front when it
+is among the three most relevant of the vector and text candidates (their top 50 or more,
+before the limit cuts them, so it comes first at any limit) and its relevance (what the
+question matches: the blend and the decay, before importance and boosts) stands at least 0.2
+of the way from the floor to the best. The floor is the median relevance of the same
+candidates: the level a dense embedder gives every unrelated memory, about half the best.
+Measuring from it keeps an off-topic core memory where relevance put it. With fewer than 10 candidates there is no floor to read and it is 0; a memory found
+only by its date has no relevance and is neither lifted nor counted. The three numbers are
+fixed, measured on directive–question pairs.
+
+**Why not weight by importance itself.** Until November 2026 the score was multiplied by
+`√importance` (`MEMO_IMPORTANCE_CURVE=sqrt`, still selectable, as are `log` and `linear`).
+On a golden set of 50 real searches with EmbeddingGemma 2, the scope's two most important
+memories came first for unrelated questions: MRR 0.612, against 0.802 with the bonus. On the
+100,000-entry corpus it buried commit and dependency questions (R@1 1.1 % and 31.9 %, against
+56.8 % and 77.4 %). The public benchmarks, where every memory has importance 1, rank every
+question the same either way. Details: [eval/README.md](eval/README.md#how-importance-weighs-in-ranking-memo_importance_curve).
 
 ---
 
@@ -69,8 +95,8 @@ fill the top K with rows that can't answer.
   `user:me`, `session:<id>` — not one for everything.
 - Prefer narrow scopes; search several at once when an answer could be in any
   of them (`memory_search` with `scopes = ["repo:my-app", "user:me"]`, or
-  `memo search --scopes repo:my-app,user:me`). Higher-tier memories rank first
-  across the set.
+  `memo search --scopes repo:my-app,user:me`). The set ranks as one, a relevant core
+  memory (e.g. an org directive) first.
 - If you keep adding `kind` or `metadata_filter` filters at search time, the
   scope is probably too wide.
 

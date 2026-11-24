@@ -2,8 +2,10 @@
 -- statistics a small set can bear (plan Phase 2.5). Library: eval/golden.lua. Labelling: eval/golden_label.lua.
 --
 --   luajit eval/golden_run.lua rank --db REAL.db --queries FILE --spec SPEC --name NAME --out FILE [--k 20]
---                                   [--scope S] [--spike-dir DIR]
---       Copies the memories of the scope the queries were sampled from (read-only; --scope checks it, or supplies it
+--                                   [--scope S] [--spike-dir DIR] [--set MEMO_NAME=VALUE …]
+--       --set gives the run one SEARCH setting (repeatable; checked as `memo config set` checks it, and recorded in
+--       the rankings file, credentials masked; the run's own database and embedder always win): the run configures
+--       luamemo itself, so settings in the environment or a .luamemorc do NOT reach it. Copies the memories (with their importance and tier) of the scope the queries were sampled from (read-only; --scope checks it, or supplies it
 --       when queries record none) into a fresh scratch database of its own (in a 0700 directory under the data
 --       directory, deleted when the run ends, so the real database is never written to and no copy of the memories is
 --       left behind), with the embedder named by SPEC. Every query then goes through luamemo's real search
@@ -98,7 +100,7 @@ local function remove_scratch(dir, db_path)
 end
 
 --- opts: db, queries, spec, name, out, k, scope (checks recorded scope, or supplies it when none is recorded),
---- spike_dir; setup (tests: extra luamemo settings);
+--- spike_dir; setup (search settings for the run, from --set: applied before the run's own database and embedder);
 --- keep_scratch (tests: keep the scratch database and return its path as .scratch).
 --- → the rankings table | nil, exit code, why
 function M.rank(opts)
@@ -114,7 +116,10 @@ function M.rank(opts)
 
     local dir = scratch_dir()
     local scratch = dir .. "/scratch.db"
-    local setup = { db = scratch, skip_embed_probe = true, embed_prompts = "none" }
+    -- the run's settings (--set) first, then the run's own: its scratch database and the SPEC's embedder always win
+    local setup = {}
+    for k, v in pairs(opts.setup or {}) do setup[k] = v end
+    setup.db, setup.skip_embed_probe, setup.embed_prompts = scratch, true, "none"
     if parsed.kind == "hash" then setup.embedder_local = "hash"; setup.embed_dim = 384
     elseif parsed.kind == "gguf" then
         setup.embedder_local = "gguf_ffi"; setup.embed_dim = parsed.dim; setup.embedder_model = parsed.path
@@ -124,7 +129,6 @@ function M.rank(opts)
         if not dim then remove_scratch(dir, scratch); return nil, FAIL, err end
         setup.embedder_local = "gguf_ffi"; setup.embed_dim = dim; setup.embedder_model = "unused"
     end
-    for k, v in pairs(opts.setup or {}) do setup[k] = v end
 
     local k = opts.k or 20
     local ok, out, why = pcall(function()
@@ -132,7 +136,7 @@ function M.rank(opts)
         memory.setup(setup)
         local batch = {}
         for _, m in ipairs(corpus) do
-            batch[#batch + 1] = { scope = "golden", kind = m.kind, title = m.title, body = m.body, importance = m.importance,
+            batch[#batch + 1] = { scope = "golden", kind = m.kind, title = m.title, body = m.body, importance = m.importance, tier = m.tier,
                 metadata = { item_sha = m.sha } }
         end
         local t0 = os.clock()
@@ -157,7 +161,7 @@ function M.rank(opts)
             rankings[q.qhash or G.query_hash(q.query)] = ranked
         end
         return { system = opts.name, spec = opts.spec, scope = scope, k = k, corpus = #corpus, queries = #queries,
-            prompts = setup.embed_prompts, corpus_cpu_seconds = embed_s, rankings = rankings }
+            prompts = setup.embed_prompts, settings = opts.set, corpus_cpu_seconds = embed_s, rankings = rankings }
     end)
     if opts.keep_scratch then
         pcall(function() require("luamemo.db").reset() end)
@@ -283,6 +287,22 @@ end
 -- ---------------------------------------------------------------------------
 -- Command line
 -- ---------------------------------------------------------------------------
+-- One --set MEMO_NAME=VALUE: a SEARCH setting (the ranking run configures luamemo itself, so a setting in the
+-- environment or a .luamemorc never reaches it; only how search ranks may change — never where data lives or what is
+-- loaded), checked as `memo config set` checks it → config key, value, the text recorded (credentials masked) |
+-- nil, why
+local function parse_set(pair)
+    local settings = require("luamemo.settings")
+    local name, text = pair:match("^([%w_]+)=(.*)$")
+    if not name then return nil, "--set wants MEMO_NAME=VALUE, not " .. pair end
+    local e, v = settings.check_assignment(name, text)
+    if not e then return nil, "--set: " .. tostring(v) end
+    if e.group ~= "search" or not e.key then
+        return nil, ("--set takes a search setting (memo config list shows the group); %s is not one"):format(e.env)
+    end
+    return e.key, v, e.env .. "=" .. tostring(settings.show(e, v))
+end
+
 function M.parse_args(argv)
     local cmd = argv[1]
     if cmd ~= "rank" and cmd ~= "report" then return nil, "the first argument is rank or report" end
@@ -306,6 +326,13 @@ function M.parse_args(argv)
         elseif a == "--gate" then o.gate = value()
         elseif a == "--resamples" then o.resamples = tonumber(value() or "")
         elseif a == "--seed" then o.seed = tonumber(value() or "")
+        elseif a == "--set" and cmd == "rank" then
+            local key, v, shown = parse_set(value() or "")
+            if not key then return nil, v end
+            o.setup = o.setup or {}
+            o.setup[key] = v
+            o.set = o.set or {}
+            o.set[#o.set + 1] = shown
         elseif a:sub(1, 2) == "--" then return nil, "unknown argument: " .. a
         else o.files[#o.files + 1] = a end
         i = i + 1

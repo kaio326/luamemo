@@ -117,7 +117,7 @@ Unless the luamemo brief (`=== LUAMEMO ===`) is already in your context, call
   personal preferences that follow you across projects; `global` for universal facts.
 - Search before writing: `memory_search` with the current task may surface an
   existing answer you already stored. To search a hierarchy at once, pass
-  `scopes=["repo:x","user:me","global"]` — higher-tier memories surface first.
+  `scopes=["repo:x","user:me","global"]` — ranked as one; a relevant core memory (e.g. an org directive) comes first.
 - `memory_search` results may include `facts`: the current value of something
   that changes over time (a rule, a version, who leads a team), with when it
   changed and the previous value. When present they are authoritative for what

@@ -128,9 +128,11 @@ S{ env = "MEMO_PATTERNS_MAX_BODY_CHARS", key = "patterns_max_body_chars", type =
 -- ── search ──────────────────────────────────────────────────────────────────
 S{ env = "MEMO_HYBRID_WEIGHTS", key = "hybrid_weights", type = "json", default = { vector = 0.7, fts = 0.3 },
    group = "search", doc = "Blend of the vector and text scores: {\"vector\": …, \"fts\": …}." }
-S{ env = "MEMO_IMPORTANCE_CURVE", key = "importance_curve", type = "string", default = "sqrt",
-   values = { "linear", "sqrt", "log" }, group = "search",
-   doc = "How much a memory's importance weighs against its similarity in ranking: sqrt (the square root: 0.2 to 6 is a 5.5x spread — a clearly better match can beat a more important memory), linear (the importance itself: a 30x spread, importance decides the order), log2(1+importance) (11x). All are 1 at importance 1." }
+S{ env = "MEMO_IMPORTANCE_CURVE", key = "importance_curve", type = "string", default = "bonus",
+   values = { "bonus", "linear", "sqrt", "log" }, group = "search",
+   doc = "How a memory's importance counts in ranking. bonus: relevance ranks, importance lifts a score by at most MEMO_IMPORTANCE_BONUS (a near-tie goes to the more important memory), and a relevant core memory — tier 3: an org directive, an escalated mistake, importance 9 or more — comes first (RETRIEVAL_TUNING.md). sqrt, log (log2(1+importance)) and linear multiply the relevance by the importance itself — the order until November 2026, kept for comparison: with a dense embedder the most important memories then come first for unrelated questions." }
+S{ env = "MEMO_IMPORTANCE_BONUS", key = "importance_bonus", type = "number", default = 0.10, min = 0, max = 1, group = "search",
+   doc = "With MEMO_IMPORTANCE_CURVE=bonus: the largest share importance can add to a score — × (1 + this × log(1+importance)/log 11): importance 10 adds all of it, importance 1 about a third, 0 nothing." }
 S{ env = "MEMO_OBS_MAX_SLOTS", key = "obs_max_slots", type = "integer", default = 3, min = 0, group = "search",
    doc = "Observations listed after the memories of a search (0: none)." }
 S{ env = "MEMO_PERSON_NAME_BOOST", key = "person_name_boost", type = "number", default = 0.15, min = 0,
@@ -608,6 +610,43 @@ function M.unknown_message(u)
     end
     return ("%s is not a luamemo setting%s"):format(u.name,
         u.suggestion and (" — did you mean " .. u.suggestion .. "?") or " (memo config list shows them all)")
+end
+
+--- The setting a name on a command line means (MEMO_X, X or the config key) → entry | nil, why (an unknown or
+--- retired name, with a suggestion; a variable read only where it is used).
+function M.entry_for(name)
+    local e = M.get(name)
+    if e then return e end
+    local up = tostring(name):upper()
+    local full = up:match("^MEMO_") and up or ("MEMO_" .. up)
+    if M.OTHER_VARS[full] then
+        return nil, full .. " is read from the environment where it is used — not a setting memo config manages"
+    end
+    local u = M.unknown({ full })[1]
+    return nil, u and M.unknown_message(u) or ("unknown setting: " .. tostring(name))
+end
+
+--- A setting assigned from a command line (`memo config set`, `golden_run.lua rank --set`): NAME (MEMO_X, X or
+--- the config key) and the value's text, checked the way every writer must — an unknown or retired name, a variable
+--- read only where it is used, the master key, a value the setting refuses, a header holding a credential in plain
+--- text. → entry, value | nil, why
+function M.check_assignment(name, text)
+    local e, why = M.entry_for(name)
+    if not e then return nil, why end
+    if e.secret then
+        return nil, "memo config doesn't write the master key — keep it in a file (MEMO_MASTER_KEY_PATH) "
+            .. "or name the variable holding it (MEMO_MASTER_KEY_ENV)"
+    end
+    local v, err = M.parse(e, text)
+    if v == nil then return nil, err end
+    local plain = M.plain_credentials(e, v)
+    if #plain > 0 then
+        return nil, ("%s: header %s holds a credential in plain text — store it in the vault and refer to it:\n"
+            .. "  memo secret-store NAME            (paste the key; it is kept encrypted)\n"
+            .. "  memo config set %s '{\"%s\": \"Bearer {secret:NAME}\"}'")
+            :format(e.env, table.concat(plain, ", "), e.env, plain[1])
+    end
+    return e, v
 end
 
 --- The names of the MEMO_ variables set in this process.

@@ -139,17 +139,17 @@ end
 -- ---------------------------------------------------------------------------
 -- The real corpus and the real searches (read-only)
 -- ---------------------------------------------------------------------------
---- The memories a search would see (tier >= 1) → list of { id, kind, title, body, importance, sha }.
+--- The memories a search would see (tier >= 1) → list of { id, kind, title, body, importance, tier, sha }.
 function M.load_corpus(db_path, scope)
     local dbm = require("luamemo.db")
     local src = assert(dbm.open(db_path, { readonly = true }))
     local rows = assert(src.query(
-        "SELECT id, kind, title, body, importance FROM lm_memories WHERE scope = ? AND tier >= 1 ORDER BY id", scope))
+        "SELECT id, kind, title, body, importance, tier FROM lm_memories WHERE scope = ? AND tier >= 1 ORDER BY id", scope))
     src.close()
     local corpus = {}
     for _, r in ipairs(rows) do
         corpus[#corpus + 1] = { id = tonumber(r.id), kind = r.kind, title = r.title or "", body = r.body or "",
-            importance = tonumber(r.importance) or 1, sha = M.memory_sha(r.title, r.body) }
+            importance = tonumber(r.importance) or 1, tier = tonumber(r.tier), sha = M.memory_sha(r.title, r.body) }
     end
     return corpus
 end

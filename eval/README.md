@@ -120,6 +120,7 @@ luajit eval/golden_label.lua sample --db $REAL --scope repo:luamemo --n 50 --see
 for each system:
   luajit eval/golden_run.lua rank --db $REAL --queries $DIR/queries.jsonl \
       --spec SPEC --name NAME --out $DIR/ranks_NAME.json      # SPEC: hash | gguf:PATH:DIM[:auto] | spike:…
+      [--set MEMO_IMPORTANCE_CURVE=sqrt …]                    # a search setting for this run (repeatable)
 luajit eval/golden_label.lua pool --db $REAL --k 10 $DIR/ranks_*.json                # pool.jsonl
 luajit eval/golden_label.lua label                    # your answers, saved one by one; q to stop, rerun to resume
 luajit eval/golden_run.lua report --labels $DIR/retrieval.jsonl --db $REAL --baseline hash \
@@ -133,7 +134,9 @@ scope for `rank` when `queries.jsonl` records none), while `report` reads and ch
 for another project cannot be ranked, pooled or reported against the wrong scope by mistake. `rank` copies
 the memories into a fresh scratch database of its own (a 0700 directory under `eval-data/scratch/`, deleted
 when the run ends): it never writes to the real database, whatever `MEMO_DB` says, and leaves no copy of the
-memories behind. The candidate numbers on the label screen (and in proposals) depend on `pool --seed`:
+memories behind. The run configures luamemo itself, so a setting reaches it only through `--set` — never the
+environment or a `.luamemorc` — and only a search setting (how ranking works, never where data lives or what is
+loaded), checked as `memo config set` checks it and recorded in the rankings file. The candidate numbers on the label screen (and in proposals) depend on `pool --seed`:
 pooling again with another seed renumbers every query.
 
 **Proposals.** Judging 50 pools of about 22 memories takes hours, so the answers can be prepared by someone
@@ -548,9 +551,31 @@ the original is archived and reviewed before it is deleted.
 
 ### How importance weighs in ranking (`MEMO_IMPORTANCE_CURVE`)
 
+**Since November 2026 the default is `bonus`:** relevance ranks, importance multiplies a score by at most
+1 + `MEMO_IMPORTANCE_BONUS` (0.10), and a relevant core memory (e.g. an org directive) comes first
+(RETRIEVAL_TUNING.md, *How a search ranks*). It was measured against the old curves on real searches (plan Phase 15), the gate written before the
+numbers: the golden set of 50 searches of this repository (`golden_run.lua`, 46 usable; MRR, 95 % paired
+intervals), the corpus below (R@1), and LoCoMo, ConvoMem and LongMemEval with hash (every question compared):
+
+| | `sqrt` (the old default) | no importance at all | `bonus`, β 0.10 |
+|---|---|---|---|
+| golden set, EmbeddingGemma 2 | 0.612 | 0.790 | 0.802 (+0.191 [+0.094, +0.295]) |
+| golden set, hash | 0.718 | 0.722 | 0.741 |
+| corpus scale (commits · who-requires · note headings) | 65.6 (1.1 · 31.9 · 11.0) | 73.6 (56.8 · 78.1 · 34.1) | 74.1 (56.8 · 77.4 · 33.8) |
+| corpus, 8 scopes · code map task | 62.4 · 74.3 | 72.0 · 77.7 | 72.4 · 79.3 |
+| public benchmarks | — | every question ranked the same | every question ranked the same |
+
+`sqrt` multiplied by the importance itself: a dense embedder's similarities lie close together, so the scope's
+most important memories came first for unrelated questions. `bonus` is a factor and not an amount added,
+because a question that names a time fuses the result lists by rank (scores near 0.02) and any added amount would
+outweigh them. β was chosen on the corpus (0.05, 0.10 and 0.20 tried), then checked on the golden set. To
+compare a curve on the golden set, pass it to the ranking run — `golden_run.lua rank … --set
+MEMO_IMPORTANCE_CURVE=sqrt` (a ranking run never reads the environment); `corpus_run.lua` reads
+`MEMO_IMPORTANCE_CURVE` from the environment. The measurement that first chose `sqrt`, kept for its history:
+
 The same benchmarks under each curve (`MEMO_IMPORTANCE_CURVE=sqrt luajit eval/corpus_run.lua --suite scale …`),
 same database, same questions. `linear` is the importance itself: 0.2 to 6 is a 30x spread; `sqrt`, the default
-since this measurement, is 5.5x, and `log` (log2(1+x)) 11x:
+from this measurement until November 2026, is 5.5x, and `log` (log2(1+x)) 11x:
 
 | | linear | sqrt | log |
 |---|---|---|---|

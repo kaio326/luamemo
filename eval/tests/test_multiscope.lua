@@ -1,10 +1,10 @@
 -- eval/tests/test_multiscope.lua
 -- Phase 10 — hierarchical / multi-scope search. store.search accepts a scope SET
--- (args.scopes) and returns the UNION with tier-priority: a higher-importance/tier
--- memory (e.g. an org directive) outranks lower-tier content across the union,
--- via the existing weight — no new ranking logic. Single-scope stays unchanged.
+-- (args.scopes) and returns the UNION, ranked as one: a relevant org directive
+-- (tier 3) comes first even against notes with more importance (store._directives_first;
+-- the jobs in detail: test_importance_curve). Single-scope stays unchanged.
 --   Section 1: search over a scope set returns the union
---   Section 2: tier/importance priority — the org directive ranks first
+--   Section 2: the relevant org directive ranks first, with the importances real writes give
 --   Section 3: single-scope search is unchanged (only that scope's rows)
 --   Section 4: resolve_scopes composes a deduped, nil-skipping set
 --
@@ -34,10 +34,11 @@ local function wipe()
 end
 wipe()
 
--- Same topic across three scopes; the org directive carries the highest importance/tier.
+-- Same topic across three scopes, with the importances real writes give: a directive is written with importance 1.0
+-- (federation/directives.lua), calibrate's notes with 2 to 4 — so only its tier can put the directive first.
 local o = memory.write({ scope = ORG,  title = "deploy rule", body = "Deployment must go through the release pipeline.", importance = 1.0, tier = 3 })
-local r = memory.write({ scope = REPO, title = "deploy note", body = "Deployment uses the staging server first.",       importance = 0.3, tier = 1 })
-local u = memory.write({ scope = USER, title = "deploy pref", body = "Deployment I like to watch the logs live.",        importance = 0.3, tier = 1 })
+local r = memory.write({ scope = REPO, title = "deploy note", body = "Deployment uses the staging server first.",       importance = 3, tier = 1 })
+local u = memory.write({ scope = USER, title = "deploy pref", body = "Deployment I like to watch the logs live.",        importance = 2, tier = 1 })
 
 -- =========================================================================
 header("Section 1 — search over a scope SET returns the union")
@@ -48,8 +49,8 @@ check("results span all three scopes", seen[ORG] and seen[REPO] and seen[USER],
     table.concat({ tostring(seen[ORG]), tostring(seen[REPO]), tostring(seen[USER]) }, ","))
 
 -- =========================================================================
-header("Section 2 — tier/importance priority across the union")
-check("the org directive (tier 3) ranks first", rows and rows[1] and rows[1].scope == ORG,
+header("Section 2 — the relevant org directive first across the union")
+check("the org directive (tier 3, importance 1.0) ranks above notes with importance 3 and 2", rows and rows[1] and rows[1].scope == ORG,
     rows and rows[1] and rows[1].scope or "none")
 
 -- =========================================================================

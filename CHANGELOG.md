@@ -2,8 +2,29 @@
 
 ## [Unreleased]
 
-One change to search (the first entry), the README rewritten as a short landing page (the second); the rest is
-development tooling.
+Two changes to search (the first and the third entries), the README rewritten as a short landing page (the
+second); the rest is development tooling.
+
+- **Changed: importance breaks near-ties instead of deciding the order, and a relevant core memory comes first.**
+  Search multiplied a memory's score by `√importance` (`MEMO_IMPORTANCE_CURVE=sqrt`). With a dense embedder, whose
+  similarities lie close together, that let a scope's most important memories come first for unrelated questions:
+  on a golden set of 50 real searches with EmbeddingGemma 2, MRR 0.612. The new default `MEMO_IMPORTANCE_CURVE=bonus`
+  multiplies by `1 + β·log(1+importance)/log 11` with β = `MEMO_IMPORTANCE_BONUS` (0.10), so importance lifts a
+  score by at most 10 %: MRR 0.802 (+0.191, 95 % interval +0.094 to +0.295); with hash 0.718 → 0.741. On the
+  100,000-entry corpus R@1 rose from 65.6 % to 74.1 % (commit questions 1.1 % → 56.8 %, "who requires X" 31.9 % →
+  77.4 %; across 8 scopes 62.4 % → 72.4 %). LoCoMo, ConvoMem and LongMemEval rank every question as before (every
+  memory there has importance 1). Tier never counted in ranking, so an org directive (written with importance 1.0)
+  lost to any note with more importance, although FEDERATION.md and `memory_search` promised directives first: now
+  a core memory (tier 3: an org directive, a mistake the digest escalated, a memory written with importance 9 or
+  more) among the three most relevant candidates (at any limit) moves to the front when it stands clearly above the unrelated ones —
+  0.2 of the way from the floor to the best relevance, the floor being the median relevance of the vector and text
+  candidates (0 with fewer than 10 of them); an off-topic one does not, and a reranker, when on, may still reorder.
+  `sqrt`, `log` and `linear` stay selectable and give the old order exactly. `golden_run.lua rank` takes `--set
+  MEMO_NAME=VALUE` for a search setting (a ranking run configures luamemo itself, so a setting in the environment
+  never reached it), checked as `memo config set` checks it — the two now share `settings.check_assignment` — and
+  recorded masked; it copies each memory's tier. Tests: `test_importance_curve` (J1–J4 of plan Phase 15, with a time
+  phrase and with real importances across scopes; the rule's fixed numbers at their boundaries), `test_multiscope`
+  with the importances real writes give, `test_golden_run` (`--set` refusals, in force during the run, the tier copy).
 
 - **Changed: the README is a short landing page; the detail moved to its own documents.** The README keeps what
   luamemo is, the quick start, install, connecting a client, a guide to the documents, a benchmark summary and how

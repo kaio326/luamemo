@@ -25,7 +25,9 @@ memo calibrate --role solo                       # leave the org
 ```
 
 Then search the org with the project: `memory_search` with `scopes =
-["repo:my-app", "org:acme"]` (and `project = "my-app"`) — directives rank first.
+["repo:my-app", "org:acme"]` (and `project = "my-app"`) — a directive that answers the question comes first
+(one among the three most relevant candidates, at any limit, that stands clearly above the unrelated ones; an off-topic directive
+stays where relevance puts it; a reranker, when on, may still reorder: RETRIEVAL_TUNING.md).
 
 ## Local network only — we hold no servers
 

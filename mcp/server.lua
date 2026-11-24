@@ -337,7 +337,7 @@ Tools.memory_search = {
             scopes = {
                 type = "array",
                 description = "Several scopes as one (e.g. repo + user + the brief's org: replica); "
-                    .. "higher tiers first. Instead of scope.",
+                    .. "relevant core memories first. Instead of scope.",
                 items = { type = "string" },
             },
             kind  = { type = "string" },

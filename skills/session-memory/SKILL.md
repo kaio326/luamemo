@@ -106,7 +106,7 @@ Several memories at once: `memory_write({ items = [ {…}, {…} ] })` (up to 10
 
 **Searching a hierarchy.** `memory_search` accepts `scopes` (a list) as well as a
 single `scope`: pass `scopes=["repo:x","user:me","global"]` to search them as one
-union — higher-tier memories (e.g. standing rules) surface first. Use this when
+union, ranked by relevance — a relevant core memory (e.g. an org directive) comes first. Use this when
 what you need could live in the project, your personal notes, or global facts.
 If the session brief shows an `org:` line, add that scope (e.g.
 `scopes=["repo:x","org:acme"]`) so the org's directives apply to your work;

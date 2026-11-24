@@ -129,7 +129,8 @@ for the few settings marked below where a mistake must stop luamemo instead.
 | Setting | Accepts | Default | Meaning |
 |---|---|---|---|
 | `MEMO_HYBRID_WEIGHTS` | JSON object | `{"fts":0.3,"vector":0.7}` | Blend of the vector and text scores: {"vector": …, "fts": …}. |
-| `MEMO_IMPORTANCE_CURVE` | `linear` · `sqrt` · `log` | `sqrt` | How much a memory's importance weighs against its similarity in ranking: sqrt (the square root: 0.2 to 6 is a 5.5x spread — a clearly better match can beat a more important memory), linear (the importance itself: a 30x spread, importance decides the order), log2(1+importance) (11x). All are 1 at importance 1. |
+| `MEMO_IMPORTANCE_CURVE` | `bonus` · `linear` · `sqrt` · `log` | `bonus` | How a memory's importance counts in ranking. bonus: relevance ranks, importance lifts a score by at most MEMO_IMPORTANCE_BONUS (a near-tie goes to the more important memory), and a relevant core memory — tier 3: an org directive, an escalated mistake, importance 9 or more — comes first (RETRIEVAL_TUNING.md). sqrt, log (log2(1+importance)) and linear multiply the relevance by the importance itself — the order until November 2026, kept for comparison: with a dense embedder the most important memories then come first for unrelated questions. |
+| `MEMO_IMPORTANCE_BONUS` | number, 0–1 | `0.1` | With MEMO_IMPORTANCE_CURVE=bonus: the largest share importance can add to a score — × (1 + this × log(1+importance)/log 11): importance 10 adds all of it, importance 1 about a third, 0 nothing. |
 | `MEMO_OBS_MAX_SLOTS` | whole number ≥ 0 | `3` | Observations listed after the memories of a search (0: none). |
 | `MEMO_PERSON_NAME_BOOST` | number ≥ 0 | `0.15` | Score boost for a memory naming a capitalised name from the query. |
 | `MEMO_PERSON_NAME_BOOST_ENABLED` | true / false | `true` | Apply the name boost. |
