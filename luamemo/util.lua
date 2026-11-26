@@ -410,15 +410,22 @@ function M.readlink(p)
     return ffi.string(buf, n)
 end
 
---- A directory's absolute, symlink-free path (as `pwd -P` gives it), or nil. (realpath(3):
+--- A directory's absolute, symlink-free path (as `pwd -P` gives it), or nil — never a file's. (realpath(3):
 --- it forked a shell per call — three per secret_execute upload, one per settings check.)
+local ENOTDIR = 20   -- (Linux, macOS and the BSDs alike)
 function M.real_dir(dir)
     if type(dir) ~= "string" or dir == "" then return nil end
-    local p = M.realpath((dir:gsub("/+$", "")) .. "/.")   -- (".../." resolves for a directory only)
+    local p = M.realpath((dir:gsub("/+$", "")) .. "/.")   -- (Linux: ".../." resolves for a directory only)
     if p == false then
         local out = M.sh("cd " .. M.shell_quote(dir) .. " && pwd -P")
         return out ~= "" and out or nil
     end
+    if p == nil then return nil end
+    -- macOS's realpath answers "file/." with the file's path: opendir(3) tells a file (ENOTDIR) from a directory, also
+    -- one this user may not list (EACCES: still a directory). (realpath answered, so the FFI and libc are there.)
+    local ffi, C = require("luamemo.native.loader").ffi, libc()
+    local d = C.opendir(p)
+    if d ~= nil then C.closedir(d) elseif ffi.errno() == ENOTDIR then return nil end
     return p
 end
 
@@ -532,8 +539,9 @@ function M.canonical(p)
     return out
 end
 
--- libc, when LuaJIT's FFI is available (mkdir / chmod / umask / readlink), declared once. nil otherwise: the callers
--- of mkdir / chmod / umask below fall back to shelling out; M.readlink (above) answers nil.
+-- libc, when LuaJIT's FFI is available (mkdir / chmod / umask / readlink / opendir), declared once. nil otherwise: the
+-- callers of mkdir / chmod / umask below fall back to shelling out; M.readlink (above) answers nil. (M.real_dir reaches
+-- it only after realpath(3) through the same FFI, so it always has it.)
 local _libc
 function libc()   -- (the local declared above M.readlink)
     if _libc == nil then
@@ -545,6 +553,8 @@ function libc()   -- (the local declared above M.readlink)
             pcall(ffi.cdef, "int chmod(const char *path, unsigned int mode);")
             pcall(ffi.cdef, "unsigned int umask(unsigned int mask);")
             pcall(ffi.cdef, "long readlink(const char *path, char *buf, size_t size);")
+            pcall(ffi.cdef, "void *opendir(const char *name);")
+            pcall(ffi.cdef, "int closedir(void *dir);")
             _libc = ffi.C
         end
     end

@@ -614,6 +614,27 @@ do
     check("util.canonical: a path through a missing directory cannot be followed (nil)", util.canonical(link_dir .. "/missing/x/y") == nil and util.canonical(nil) == nil)
     check("util.canonical: …nor through a file, or a link to one (the kernel's ENOTDIR)",
         util.canonical(plain .. "/x") == nil and util.canonical(weird .. "/x") == nil)
+    check("util.real_dir: a directory's real path; a file, a link to one and a missing path are nil",
+        util.real_dir(link_dir) == util.canonical(link_dir) and util.real_dir(plain) == nil
+        and util.real_dir(weird) == nil and util.real_dir(link_dir .. "/missing") == nil)
+    -- macOS's realpath answers "file/." with the file's own path; real_dir must still say "not a directory"
+    local real_realpath = util.realpath
+    util.realpath = function(p) return real_realpath((p:gsub("/%.$", ""))) end
+    local as_mac = util.real_dir(plain)
+    local dir_as_mac = util.real_dir(link_dir)
+    util.realpath = real_realpath
+    check("util.real_dir: a file is not a directory even where realpath answers \"file/.\" (as on macOS)",
+        as_mac == nil and dir_as_mac == util.canonical(link_dir), tostring(as_mac))
+    -- a directory this user may enter but not list (0311) is still a directory (root lists everything: as a normal user)
+    local is_root = util.sh("id -u") == "0"   -- (also for the unwritable-directory check below)
+    if not is_root then
+        local unlisted = link_dir .. "/unlisted"
+        os.execute(("mkdir -p %s && chmod 0311 %s"):format(q(unlisted), q(unlisted)))
+        check("util.real_dir: a directory this user cannot list is still a directory", util.real_dir(unlisted) ~= nil)
+        os.execute(("chmod 0755 %s"):format(q(unlisted)))
+    else
+        check("running as root (lists everything): the unlisted-directory check runs in CI, as a normal user", true)
+    end
     -- a final "/" names a directory: the path's own, or the target's of the link that ends it
     os.execute(("ln -s %s %s; ln -s nodir/ %s"):format(q("plain file/"), q(link_dir .. "/to_file_slash"), q(link_dir .. "/to_nodir")))
     check("util.canonical: a final / on a file, on a missing name, or in a link's target is nil; on a directory it resolves",
@@ -670,8 +691,7 @@ do
                 tostring(limit and util.canonical(dir .. "/c" .. limit)), tostring(limit and limit + 1),
                 tostring(limit and util.canonical(dir .. "/c" .. (limit + 1)))))
     end
-    local uid_h = io.popen("id -u"); local uid = uid_h:read("*l"); uid_h:close()
-    if uid ~= "0" then
+    if not is_root then
         local ro = link_dir .. "/ro"
         os.execute(("mkdir -p %s && chmod 0555 %s"):format(q(ro), q(ro)))
         check("util.is_writable: a 0555 directory is not writable (as a normal user)", not util.is_writable(ro))
