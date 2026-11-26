@@ -82,13 +82,16 @@ local _warned = false
 --- to start with it. Once per process, any other value that doesn't parse and a MEMO_
 --- variable luamemo doesn't read are reported (opts.warn: a function taking the line,
 --- or false for none); a process `memo` started after checking them
---- (MEMO__SETTINGS_CHECKED) stays quiet.
+--- (MEMO__SETTINGS_CHECKED) stays quiet. opts.getenv: where the settings are read (os.getenv's contract; default the
+--- environment) — `memo config unset` asks what a later run will see; the names luamemo doesn't read are always the
+--- process environment's. → cfg, the problems (values ignored), the fatal ones (also cfg.settings_errors)
 function M.config_from_env(opts)
     opts = opts or {}
     local settings = require("luamemo.settings")
-    local cfg, problems, fatal = settings.from_env(env)
+    local getenv = opts.getenv or os.getenv
+    local cfg, problems, fatal = settings.from_env(getenv)   -- (an empty value counts as unset there)
     embedder(cfg)
-    local mke = os.getenv("MEMO_MASTER_KEY_ENV")
+    local mke = getenv("MEMO_MASTER_KEY_ENV")
     if mke then cfg.master_key_env = mke end
     if #fatal > 0 then cfg.settings_errors = fatal end
 
@@ -99,7 +102,7 @@ function M.config_from_env(opts)
         for _, p in ipairs(problems) do warn(p) end
         for _, u in ipairs(settings.unknown(settings.env_names())) do warn(settings.unknown_message(u)) end
     end
-    return cfg
+    return cfg, problems, fatal
 end
 
 --- Project config file (.luamemorc, KEY=value lines): set / replace a key, or
@@ -135,7 +138,7 @@ function M.rc_set(path, key, value)
     local f = io.open(path, "r")
     if f then
         for line in f:lines() do
-            if line:match("^" .. key .. "=") then
+            if settings.rc_line(line) == key then   -- as read_file reads it
                 if entry and not found then lines[#lines + 1] = entry end
                 found = true
             else

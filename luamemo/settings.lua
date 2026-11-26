@@ -567,6 +567,20 @@ function M.from_env(get)
     return cfg, problems, fatal
 end
 
+--- The environment memo was started with, before cli/memo exported the settings files over it → a get(name) for
+--- from_env / effective. cli/memo lists every key a file exported in MEMO__RC_KEYS and keeps a value such a key hid
+--- in MEMO__ENV_<KEY> (_rc_export). Outside cli/memo neither is set and this is the environment itself.
+function M.started_env(getenv)
+    getenv = getenv or os.getenv
+    local from_files = getenv("MEMO__RC_KEYS") or ""
+    return function(name)
+        local kept = getenv("MEMO__ENV_" .. name)
+        if kept ~= nil then return kept end
+        if from_files:find(" " .. name .. " ", 1, true) then return nil end
+        return getenv(name)
+    end
+end
+
 -- Edit distance, for "did you mean".
 local function distance(a, b)
     local prev = {}
@@ -677,6 +691,16 @@ local function expand(v)
     return (v:gsub("%${?([%a_][%w_]*)}?", function(n) return os.getenv(n) or "" end))
 end
 
+--- One line of a .luamemorc → its key and its value as written (quotes and all), or nil: `KEY=value` or
+--- `export KEY=value`. Every reader and writer of the files goes through this (read_file, _common.rc_set; cli/memo's
+--- _load_rc is the shell's twin). luamemo's internal names (MEMO__…: the path memo runs for background work, the
+--- environment it was started with) are never taken from a file.
+function M.rc_line(line)
+    local k, v = line:match("^%s*export%s+(MEMO_[%w_]+)=(.*)$")
+    if not k then k, v = line:match("^%s*(MEMO_[%w_]+)=(.*)$") end
+    if k and not k:match("^MEMO__") then return k, v end
+end
+
 --- A .luamemorc's KEY=value lines → { MEMO_NAME = text }. Values are read as `memo`
 --- (the shell) reads them: 'single-quoted' literally ('\'' for a quote), "double-quoted"
 --- or bare with $VAR expanded; a bare value ends at " #".
@@ -685,8 +709,7 @@ function M.read_file(path)
     local f = path and io.open(path, "r")
     if not f then return out end
     for line in f:lines() do
-        local k, v = line:match("^%s*export%s+(MEMO_[%w_]+)=(.*)$")
-        if not k then k, v = line:match("^%s*(MEMO_[%w_]+)=(.*)$") end
+        local k, v = M.rc_line(line)
         if k then
             if v:sub(1, 1) == "'" then
                 v = (v:match("^'(.*)'%s*$") or v:sub(2)):gsub("'\\''", "'")

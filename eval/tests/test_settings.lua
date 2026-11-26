@@ -309,8 +309,115 @@ check("list --json: every setting, its value and its source", #(list.settings or
     and (by.MEMO_DEDUP_THRESHOLD or {}).source == "project" and (by.MEMO_RERANK_TOP_N or {}).source == "user"
     and (by.MEMO_DEDUP_STRATEGY or {}).source == "default" and (by.MEMO_DEDUP_STRATEGY or {}).value == "update")
 local o8 = memo("config unset dedup_threshold")
-check("unset: gone from the project's file — the user's value applies", o8:find("~/.luamemorc sets 0.8", 1, true) ~= nil
+check("unset: gone from the project's file — the user's value applies, with the command that removes it there",
+    o8:find("MEMO_DEDUP_THRESHOLD removed from .luamemorc. In force: 0.8, from ~/.luamemorc (memo config unset "
+        .. "MEMO_DEDUP_THRESHOLD --user removes it there).", 1, true) ~= nil
     and (memo("config get dedup_threshold")) == "0.8", o8)
+-- unset of a key the file does not hold: nothing removed, and what is in force instead, from where
+local n1 = memo("config unset dedup_threshold")
+check("unset again: nothing removed; the user's file holds it, with the command that removes it there",
+    n1 == "MEMO_DEDUP_THRESHOLD: nothing removed — .luamemorc does not set it. In force: 0.8, from ~/.luamemorc "
+        .. "(memo config unset MEMO_DEDUP_THRESHOLD --user removes it there).", n1)
+local n2 = memo("config unset dedup_strategy")
+check("… a key no file sets: the default", n2 == "MEMO_DEDUP_STRATEGY: nothing removed — .luamemorc does not set it. "
+    .. "In force: update (the default).", n2)
+local n3 = memo("config unset MEMO_AUTO_DIGEST_ENABLED --user")
+check("… --user, the project's file holds it: that file and the command without --user",
+    n3 == "MEMO_AUTO_DIGEST_ENABLED: nothing removed — ~/.luamemorc does not set it. In force: false, from .luamemorc "
+        .. "(memo config unset MEMO_AUTO_DIGEST_ENABLED removes it there).", n3)
+local n4 = H.memo_in(ENV .. " MEMO_DEDUP_STRATEGY=skip", proj, "config unset dedup_strategy")
+check("… set in the environment only: the environment", n4 == "MEMO_DEDUP_STRATEGY: nothing removed — .luamemorc does not "
+    .. "set it. In force: skip, from the environment (MEMO_DEDUP_STRATEGY).", n4)
+local n5 = memo("config unset MEMO_ORG_URL")
+check("… a key with no default and no value: nothing in force", n5 == "MEMO_ORG_URL: nothing removed — .luamemorc does not "
+    .. "set it. In force: nothing (no default).", n5)
+-- After a removal, what applies is what the next run of memo sees: the environment memo was started with (memo
+-- exported the file over it), and the other file under any of the setting's names
+memo("config set dedup_strategy append")
+local r1 = H.memo_in(ENV .. " MEMO_DEDUP_STRATEGY=skip", proj, "config unset dedup_strategy")
+check("removed while the environment also sets it: the environment's value applies, not the default",
+    r1:find("MEMO_DEDUP_STRATEGY removed from .luamemorc. In force: skip, from the environment (MEMO_DEDUP_STRATEGY).",
+        1, true) ~= nil and (H.memo_in(ENV .. " MEMO_DEDUP_STRATEGY=skip", proj, "config get dedup_strategy")) == "skip", r1)
+local uf = assert(io.open(home .. "/.luamemorc", "a")); uf:write("MEMO_AUTO_DIGEST='true'\n"); uf:close()   -- the older name
+local r2 = memo("config unset auto_digest_enabled")
+check("removed while the other file sets it under an older name: that file", r2:find("MEMO_AUTO_DIGEST_ENABLED removed "
+    .. "from .luamemorc. In force: true, from ~/.luamemorc (memo config unset MEMO_AUTO_DIGEST_ENABLED --user removes it "
+    .. "there).", 1, true) ~= nil, r2)
+memo("config unset auto_digest_enabled --user")
+check("… and unset --user removes the older name", H.rc_get(slurp(home .. "/.luamemorc"), "MEMO_AUTO_DIGEST") == nil)
+-- unset reads the file as written: a project file edited by hand is not read until trusted, and is left alone
+local ef = assert(io.open(proj .. "/.luamemorc", "a")); ef:write("MEMO_DEDUP_STRATEGY='skip'\n"); ef:close()
+local t1, tc = memo("config unset dedup_strategy")
+check("a project file not trusted: refused (exit 1), the line kept, how to trust it — never \"does not set it\"",
+    tc == 1 and t1:find("left alone", 1, true) ~= nil and t1:find("memo config trust", 1, true) ~= nil
+    and not t1:find("does not set it", 1, true) and rc("MEMO_DEDUP_STRATEGY") == "skip", t1)
+ef = assert(io.open(proj .. "/.luamemorc", "a")); ef:write("export MEMO_DEDUP_STRATEGY=skip\nMEMO_GGUF_SHIM='/x/shim.so'\n")
+ef:close()
+H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
+local t2 = memo("config unset dedup_strategy")
+local t3 = memo("config unset MEMO_GGUF_SHIM")
+local after = slurp(proj .. "/.luamemorc") or ""
+-- (two lines of one file: the second must not count as "the environment memo was started with")
+check("trusted: every line of the setting removed, an `export` one too; then the default applies",
+    t2:find("MEMO_DEDUP_STRATEGY removed from .luamemorc. In force: update (the default).", 1, true) ~= nil
+    and not after:find("MEMO_DEDUP_STRATEGY", 1, true), t2 .. " | " .. after)
+check("a name a project's file may not set (it is ignored there) is still removed from it",
+    t3:find("MEMO_GGUF_SHIM removed from .luamemorc", 1, true) ~= nil and not after:find("MEMO_GGUF_SHIM", 1, true), t3)
+-- a credential in the value in force is shown masked, as memo config list shows it
+uf = assert(io.open(home .. "/.luamemorc", "a")); uf:write("MEMO_EMBEDDER_URL='https://u:pw@emb.example/v1'\n"); uf:close()
+local c1 = memo("config unset embedder_url")
+check("In force names the other file but never shows the password it holds", c1:find("from ~/.luamemorc", 1, true) ~= nil
+    and not c1:find("pw@", 1, true), c1)
+memo("config unset embedder_url --user")
+-- In force is the config as get and list build it, embedder rules included: a model without a URL is dropped
+uf = assert(io.open(home .. "/.luamemorc", "a")); uf:write("MEMO_EMBEDDER_MODEL='nomic'\n"); uf:close()
+local g1, gc1 = memo("config get embedder_model")
+local m1 = memo("config unset embedder_model")
+check("an embedder model without a URL: get shows none, and unset agrees (not \"nomic, from ~/.luamemorc\")",
+    gc1 == 1 and g1 == "" and m1:find("In force: nothing (no default).", 1, true) ~= nil, g1 .. " | " .. m1)
+memo("config unset embedder_model --user")
+-- memo's internal MEMO__ names are never read from a settings file: a project's would otherwise name the program
+-- memo runs for background work (MEMO__BIN), or fake the environment unset reports (MEMO__ENV_*)
+local marker = BASE .. "-ran"
+local script = BASE .. "-bin.sh"
+local sf = assert(io.open(script, "w")); sf:write(("#!/bin/sh\necho ran >> %q\n"):format(marker)); sf:close()
+os.execute(("chmod +x %q"):format(script))
+ef = assert(io.open(proj .. "/.luamemorc", "a"))
+ef:write(("MEMO__BIN=%q\nexport MEMO__ENV_MEMO_DEDUP_STRATEGY='skip'\nMEMO_DEDUP_STRATEGY='append'\n"):format(script)); ef:close()
+H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
+local i1 = memo("config unset dedup_strategy")
+check("a MEMO__ line in a settings file: ignored, with a warning naming it",
+    i1:find("ignoring MEMO__BIN", 1, true) ~= nil and i1:find("ignoring MEMO__ENV_MEMO_DEDUP_STRATEGY", 1, true) ~= nil, i1)
+check("… so it cannot fake what unset reports (the default, not \"skip, from the environment\")",
+    i1:find("MEMO_DEDUP_STRATEGY removed from .luamemorc. In force: update (the default).", 1, true) ~= nil, i1)
+-- (the runner turns background maintenance off for every test: on for these writes, which must try to start it)
+local wenv = "env -u MEMO_NO_MAINTENANCE " .. ENV .. (" MEMO_DB=%q MEMO_EMBEDDER=hash MEMO_SKIP_EMBED_PROBE=1")
+    :format(BASE .. "-bin.db")
+-- a write starts background maintenance with MEMO__BIN (luamemo.maintenance), detached. The run memo itself starts
+-- logs `"run":"maintain"` next to the database; the file's script would write the marker instead. Wait (bounded) for
+-- either, so the check cannot pass because nothing was started.
+local wrote = true
+for i = 1, 3 do
+    local _, wc = H.memo_in(wenv, proj, ("write --scope s --title t%d --body 'b %d'"):format(i, i))
+    wrote = wrote and wc == 0
+end
+local mlog = BASE .. "-bin.db.maintenance.log"
+local function started() return (slurp(mlog) or ""):find('"run":"maintain"', 1, true) ~= nil or slurp(marker) ~= nil end
+for _ = 1, 100 do if started() then break end; os.execute("sleep 0.1") end
+check("… the writes succeeded and started background maintenance (memo's own run logged it)",
+    wrote and (slurp(mlog) or ""):find('"run":"maintain"', 1, true) ~= nil, tostring(wrote) .. " | " .. (slurp(mlog) or "no log"))
+check("… and a project file's MEMO__BIN is never run (the writes start memo itself for maintenance)",
+    slurp(marker) == nil, slurp(marker))
+local readback = settings.read_file(proj .. "/.luamemorc")
+check("settings.read_file (the MCP server's reader) drops them too",
+    readback.MEMO__BIN == nil and readback.MEMO__ENV_MEMO_DEDUP_STRATEGY == nil)
+local kept = {}
+for line in (slurp(proj .. "/.luamemorc") or ""):gmatch("[^\n]+") do
+    if not line:find("MEMO__", 1, true) then kept[#kept + 1] = line end
+end
+ef = assert(io.open(proj .. "/.luamemorc", "w")); ef:write(table.concat(kept, "\n") .. "\n"); ef:close()
+H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
+os.execute(("rm -f %q %q %q*"):format(marker, script, BASE .. "-bin.db"))
 -- A name 0.4 read (MEMO_DB_URL, in every upgraded project's file): the warning names the
 -- command, and unset removes it (memo's own writer: the file stays trusted).
 local put = ("local ok, e = require('luamemo.cli._common').rc_set(%q, 'MEMO_DB_URL', 'postgres://u:pw@h/db') "
@@ -327,17 +434,71 @@ check("unset a retired setting: removed, the other settings kept, the value neve
     and rc("MEMO_DB_URL") == nil and rc("MEMO_DEDUP_THRESHOLD") == "0.9", u)
 local _, cc = memo("config check")
 local u2 = memo("config unset db_url")
-check("… then check is clean again, and a second unset says it isn't set", cc == 0
-    and u2:find("MEMO_DB_URL is not set", 1, true) ~= nil, u2)
+check("… then check is clean again, and a second unset says nothing was removed", cc == 0
+    and u2 == "MEMO_DB_URL: nothing removed — .luamemorc does not set it (luamemo no longer reads it).", u2)
+local rf = assert(io.open(proj .. "/.luamemorc", "a")); rf:write("MEMO_DB_URL='postgres://h/db'\n"); rf:close()   -- by hand
+local u3, cu3 = memo("config unset MEMO_DB_URL")
+check("… in a project file edited by hand (not trusted): refused, the line kept — never \"does not set it\"", cu3 == 1
+    and u3:find("left alone", 1, true) ~= nil and not u3:find("does not set it", 1, true) and rc("MEMO_DB_URL") ~= nil, u3)
+H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
+memo("config unset MEMO_DB_URL")
 local o9, c9 = sh(("cd %q && MEMO_DEDUP_TRESHOLD=1 %s %q config check"):format(proj, ENV, REPO .. "/cli/memo"))
 check("check: names a variable luamemo doesn't read (exit 1)", c9 == 1
     and o9:find("did you mean MEMO_DEDUP_THRESHOLD", 1, true) ~= nil, o9)
+-- a value that doesn't parse is ignored; a strict one stops luamemo (the problems config_from_env read with the config).
+-- (in the environment, for settings neither file here sets: a file's value would win over it)
+local ob, cb = H.memo_in(ENV .. " MEMO_IMPORTANCE_BONUS=x", proj, "config check")
+check("check: a value that doesn't parse is reported as ignored (exit 1)", cb == 1
+    and ob:find('MEMO_IMPORTANCE_BONUS must be a number, not "x" — ignored', 1, true) ~= nil
+    and not ob:find("won't start", 1, true), ob)
+local os_, cs_ = H.memo_in(ENV .. " MEMO_EMBEDDER=gguf_fii", proj, "config check")
+check("check: a strict value that doesn't parse stops luamemo, and says so (exit 1)", cs_ == 1
+    and os_:find('MEMO_EMBEDDER must be one of', 1, true) ~= nil
+    and os_:find("luamemo won't start until this is fixed", 1, true) ~= nil and not os_:find("— ignored", 1, true), os_)
+local lj = json.decode((H.memo_in(ENV .. " MEMO_IMPORTANCE_BONUS=x", proj, "config list --json 2>/dev/null"))) or {}
+check("list --json carries the same problem", (lj.problems or {})[1] == 'MEMO_IMPORTANCE_BONUS must be a number, not "x" — ignored',
+    tostring((lj.problems or {})[1]))
 local _, c10 = memo("config check")
 check("check: exit 0 when every setting is fine", c10 == 0)
 local omd, cmd_ = sh(("cd %q && %s %q config list --markdown </dev/null"):format(proj, ENV, REPO .. "/cli/memo"))
 check("list --markdown prints the reference (the same text SETTINGS.md holds)", cmd_ == 0
     and omd == require("luamemo.cli.config").markdown():gsub("\n$", ""), omd:sub(1, 200))
 os.execute(("rm -rf %q %q"):format(home, proj))
+end)
+
+-- ---------------------------------------------------------------------------
+-- The whole path a person takes: memo config set writes a search setting, and both the CLI's search and a newly
+-- started MCP server's rank by it; unset gives the default back. (Checks of each piece pass while the link breaks.)
+section("a search setting memo config set writes reaches search (memo search and the MCP server)", function()
+io.write("\n--- memo config set → search ---\n")
+local home, proj = BASE .. "-sh", BASE .. "-sp"
+os.execute(("mkdir -p %q %q && git -C %q init -q"):format(home, proj, proj))
+local ENV = H.memo_env(home, proj) .. (" MEMO_DB=%q MEMO_EMBEDDER=hash MEMO_SKIP_EMBED_PROBE=1 MEMO_NO_MAINTENANCE=1")
+    :format(BASE .. "-search.db")
+local function memo(args) return H.memo_in(ENV, proj, args) end
+-- `low` matches "deploy" best; `med` matches less but has importance 5: the curve decides which comes first
+assert(select(2, memo([[write --scope demo --title low --body "how to deploy" --importance 1]])) == 0)
+assert(select(2, memo([[write --scope demo --title med --body "how to deploy the app" --importance 5]])) == 0)
+-- the first title from memo search and from a newly started MCP server, each asked once; why = what went wrong
+local function firsts()
+    local out = memo("search deploy --scope demo")
+    local d = json.decode(out) or {}
+    local r, stderr = H.mcp(ENV, { { "memory_search", { query = "deploy", scope = "demo" } } }, { cwd = proj })
+    local m = r[1] or {}
+    local cli, mcp = ((d.results or {})[1] or {}).title, ((m.results or {})[1] or {}).title
+    return cli, mcp, ("cli %s / mcp %s %s %s"):format(tostring(cli), tostring(mcp), cli and "" or out:sub(1, 200),
+        mcp and "" or (tostring(m.error or "") .. " " .. stderr:sub(1, 300)))
+end
+local c, m, why = firsts()
+check("the default (bonus): the better match first, in memo search and in the MCP server", c == "low" and m == "low", why)
+local _, cs = memo("config set MEMO_IMPORTANCE_CURVE log")
+c, m, why = firsts()
+check("memo config set MEMO_IMPORTANCE_CURVE log: the important memory first in memo search", cs == 0 and c == "med", why)
+check("… and in a newly started MCP server (it reads .luamemorc at startup)", m == "med", why)
+memo("config unset MEMO_IMPORTANCE_CURVE")
+c, m, why = firsts()
+check("memo config unset: the default order again, in both", c == "low" and m == "low", why)
+os.execute(("rm -rf %q %q %q*"):format(home, proj, BASE .. "-search.db"))
 end)
 
 -- ---------------------------------------------------------------------------

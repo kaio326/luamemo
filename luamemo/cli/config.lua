@@ -39,22 +39,27 @@ local function entry_of(name)
     return e
 end
 
--- The config in force (defaults + the environment memo built from the .luamemorc files),
--- and the problems found reading it.
-local function current()
+-- The config in force (defaults + the environment memo built from the .luamemorc files), and the problems found
+-- reading it, from one parse. getenv: read the settings from there instead (in_force asks what a later run sees); the
+-- names luamemo doesn't read are always the process environment's.
+local function current(getenv)
     local cfg = settings.defaults()
-    for k, v in pairs(require("luamemo.cli._common").config_from_env({ warn = false })) do
+    local from, problems, fatal = require("luamemo.cli._common").config_from_env({ warn = false, getenv = getenv })
+    for k, v in pairs(from) do
         if k ~= "settings_errors" then cfg[k] = v end
     end
-    local _, problems, fatal = settings.from_env(function(name)
-        local v = os.getenv(name)
-        if v ~= "" then return v end
-    end)
     local out = {}
     for _, f in ipairs(fatal) do out[#out + 1] = f .. " — luamemo won't start until this is fixed" end
     for _, p in ipairs(problems) do out[#out + 1] = p end
     for _, u in ipairs(settings.unknown(settings.env_names())) do out[#out + 1] = settings.unknown_message(u) end
     return cfg, out
+end
+
+-- One setting's row of settings.effective → { entry, value, source }.
+local function effective_of(e, cfg, files, getenv)
+    for _, r in ipairs(settings.effective(cfg, files, getenv)) do
+        if r.entry == e then return r end
+    end
 end
 
 -- A path as shown: relative to the working directory when under it, else ~/….
@@ -168,15 +173,9 @@ end
 
 local function cmd_get(name)
     local e = entry_of(name)
-    local cfg = current()
-    for _, r in ipairs(settings.effective(cfg, settings.files())) do
-        if r.entry == e then
-            local shown = settings.show(e, r.value)
-            if shown == nil then os.exit(1) end
-            io.write(shown, "\n")
-            return
-        end
-    end
+    local shown = settings.show(e, effective_of(e, current(), settings.files()).value)
+    if shown == nil then os.exit(1) end
+    io.write(shown, "\n")
 end
 
 -- The vault's secret names, when this database's vault can be read (else nil). A
@@ -205,10 +204,7 @@ local function cmd_set(name, text, user)
     if not e then die(v) end
     local cfg = current()
     local files = settings.files()
-    local before
-    for _, r in ipairs(settings.effective(cfg, files)) do
-        if r.entry == e then before = settings.format(e, r.value) end
-    end
+    local before = settings.format(e, effective_of(e, cfg, files).value)
     local path = user and files.paths.user or files.paths.project
     local common = require("luamemo.cli._common")
     local ok, werr = common.rc_set(path, e.env, settings.format(e, v))
@@ -249,8 +245,9 @@ local function unset_retired(full, user)
     local files = settings.files()
     local which = user and "user" or "project"
     local path = files.paths[which]
-    if files[which][full] == nil then
-        io.write(("%s is not set in %s\n"):format(full, home_path(path)))
+    if settings.read_file(path)[full] == nil then   -- the file as written (cmd_unset)
+        io.write(("%s: nothing removed — %s does not set it (luamemo no longer reads it).\n")
+            :format(full, home_path(path)))
         return
     end
     local ok, err = require("luamemo.cli._common").rc_set(path, full, nil)
@@ -258,44 +255,53 @@ local function unset_retired(full, user)
     io.write(("%s removed from %s — it is no longer read: %s\n"):format(full, home_path(path), settings.RETIRED[full]))
 end
 
+-- What applies for e when memo next starts: the settings files as they are on disk now, over the environment memo was
+-- started with (settings.started_env: cli/memo exported the files over it), over the default → the value as shown (a
+-- credential masked; nil when there is none), its source, the files as read.
+local function in_force(e)
+    local files = settings.files()
+    local started = settings.started_env()
+    local function getenv(name)
+        local v = files.project[name]
+        if v == nil then v = files.user[name] end
+        if v == nil then v = started(name) end
+        return v
+    end
+    local r = effective_of(e, current(getenv), files, getenv)   -- built as get and list build it (embedder rules)
+    return settings.show(e, r.value), r.source, files
+end
+
 local function cmd_unset(name, user)
     local up = name:upper()
     local full = up:match("^MEMO_") and up or ("MEMO_" .. up)
     if settings.RETIRED[full] and not settings.get(full) then return unset_retired(full, user) end
     local e = entry_of(name)
-    local files = settings.files()
     local which = user and "user" or "project"
-    local path = files.paths[which]
-    local present = false
-    for _, n in ipairs({ e.env, unpack(e.aliases or {}) }) do
-        if files[which][n] ~= nil then present = true end
-    end
-    if not present then
-        io.write(("%s is not set in %s\n"):format(e.env, home_path(path)))
-        return
-    end
+    local path = settings.files().paths[which]
+    -- The file as written: memo leaves a project file nobody trusted unread and drops the names a project's file may
+    -- not set (USER_ONLY), but what unset removes is what the file says. rc_set refuses a project file nobody trusted,
+    -- saying how to trust it.
+    local written, removed = settings.read_file(path), false
     local common = require("luamemo.cli._common")
     for _, n in ipairs({ e.env, unpack(e.aliases or {}) }) do
-        local ok, err = common.rc_set(path, n, nil)
-        if not ok then die(err) end
+        if written[n] ~= nil then
+            local ok, err = common.rc_set(path, n, nil)
+            if not ok then die(err) end
+            removed = true
+        end
     end
-    -- What is in force now (as shown: never a credential).
-    local function shown(raw)
-        local v = settings.parse(e, raw)
-        return v ~= nil and settings.show(e, v) or "(an invalid value)"
+    local value, source, files = in_force(e)
+    local what
+    if value == nil then what = "nothing (no default)"
+    elseif source == "default" then what = value .. " (the default)"
+    elseif source == "environment" then what = ("%s, from the environment (%s)"):format(value, e.env)
+    else   -- the other file (this one no longer holds it): name the command that removes it there
+        what = ("%s, from %s (memo config unset %s%s removes it there)")
+            :format(value, home_path(files.paths[source]), e.env, source == "user" and " --user" or "")
     end
-    local after
-    if user and files.project[e.env] then
-        after = "this project's .luamemorc sets " .. shown(files.project[e.env])
-    elseif not user and files.user[e.env] then
-        after = "~/.luamemorc sets " .. shown(files.user[e.env])
-    elseif settings.implied(e, {}) ~= nil then
-        after = "the default applies: " .. settings.show(e, settings.implied(e, {}))
-    else
-        after = "unset"
-    end
-    io.write(("%s removed from %s — %s\n"):format(e.env, home_path(path), after))
-    io.write("  A running MCP server picks this up when it restarts (reconnect it in your client).\n")
+    io.write(("%s%s In force: %s.\n"):format(e.env, removed and (" removed from " .. home_path(path) .. ".")
+        or (": nothing removed — " .. home_path(path) .. " does not set it."), what))
+    if removed then io.write("  A running MCP server picks this up when it restarts (reconnect it in your client).\n") end
 end
 
 local function cmd_check()

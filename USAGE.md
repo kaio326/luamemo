@@ -117,6 +117,9 @@ memo config check                         # values that don't parse, names luame
 - A project's file never names code to run: `MEMO_LUA`, `MEMO_LIB_SQLITE3`,
   `MEMO_LIB_SODIUM` and `MEMO_GGUF_SHIM` (and its older name `MEMO_GEMMA_SHIM`) are read
   only from the environment and `~/.luamemorc`.
+- Names that begin with `MEMO__` are memo's own (the program it starts for background
+  work, the environment it was started with): no settings file sets them, not even
+  `~/.luamemorc` — memo ignores such a line and says so.
 - A credential never goes into a setting: store it with `memo secret-store NAME` and
   refer to it — `MEMO_EMBEDDER_HEADERS='{"Authorization": "Bearer {secret:NAME}"}'`.
 - Over MCP, settings are read-only (`memory_status` with `details`) — people change them

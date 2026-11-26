@@ -40,6 +40,9 @@ there is kept) and removes it.
 - **A project's file never names code to run.** `MEMO_LUA`, `MEMO_LIB_SQLITE3`,
   `MEMO_LIB_SODIUM` and `MEMO_GGUF_SHIM` come only from the environment and
   `~/.luamemorc`; in a project's file they are ignored (and memo says so).
+- **Names that begin with `MEMO__` are memo's own** (the program it starts for
+  background work, the environment it was started with). No settings file sets
+  them, not even `~/.luamemorc`: memo ignores such a line and says so.
 - **No credential goes into a settings file.** A header that needs an API key
   refers to the vault instead: store the key with `memo secret-store NAME` (it
   asks for the value without echoing it), then
@@ -58,7 +61,7 @@ there is kept) and removes it.
 memo config list [--json]            # every setting: value and where it comes from
 memo config get KEY                  # the value in force
 memo config set KEY VALUE [--user]   # checked (type, range, allowed words), then written
-memo config unset KEY [--user]
+memo config unset KEY [--user]       # removed from that one file; says what applies then, and from where
 memo config check                    # values that don't parse, MEMO_ names luamemo doesn't read
 memo config trust                    # use this project's .luamemorc as it is now (one memo didn't write)
 memo config list --markdown          # the reference tables below
@@ -66,7 +69,11 @@ memo config list --markdown          # the reference tables below
 
 `KEY` is `MEMO_DEDUP_THRESHOLD`, `DEDUP_THRESHOLD` or `dedup_threshold`. `set`
 writes the project's `.luamemorc` (with `--user`: `~/.luamemorc`) and says when a
-change needs `memo reembed --all` or a new `memo calibrate` run. luamemo warns
+change needs `memo reembed --all` or a new `memo calibrate` run. `unset` removes
+the key (under any of its names) from that same file only, then says what applies
+instead: the default, the environment, or the other file, with the command that
+removes it there. A project file memo did not write is left alone until
+`memo config trust`. luamemo warns
 once about a `MEMO_` name it doesn't read — naming the closest setting — and
 about names older versions read (`MEMO_DB_URL`, `MEMO_SECRETS_FILE`, …), saying
 what replaced them. A value that doesn't parse is ignored with a warning, except

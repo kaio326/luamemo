@@ -278,7 +278,10 @@ package[k] = table.concat(kept, ";") end'
 # used only once you trusted it as it is (memo config trust; a changed file needs
 # trusting again). One memo wrote (gitignored) is yours.
 # ---------------------------------------------------------------------------
-_RC_LINE_RE='^[[:space:]]*(export[[:space:]]+)?(MEMO_[A-Za-z0-9_]+)=(.*)$'
+# A setting's line (luamemo.settings.rc_line is its twin): never one of memo's internal MEMO__ names — the path it
+# runs for background work, the environment it was started with — which only memo itself sets.
+_RC_LINE_RE='^[[:space:]]*(export[[:space:]]+)?(MEMO_[A-Za-z0-9][A-Za-z0-9_]*)=(.*)$'
+_RC_INTERNAL_RE='^[[:space:]]*(export[[:space:]]+)?(MEMO__[A-Za-z0-9_]*)='
 _RC_VAR_RE='^([^$]*)\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(.*)$'
 _rc_expand() {
     local rest="$1" out="" name
@@ -313,6 +316,10 @@ _RC_USER_ONLY=" MEMO_LUA MEMO_LIB_SQLITE3 MEMO_LIB_SODIUM MEMO_GGUF_SHIM MEMO_GE
 _load_rc() {
     local line key raw
     while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $_RC_INTERNAL_RE ]]; then
+            echo "memo: ignoring ${BASH_REMATCH[2]} in $1 — memo's internal names are never read from a settings file" >&2
+            continue
+        fi
         [[ "$line" =~ $_RC_LINE_RE ]] || continue
         key="${BASH_REMATCH[2]}"; raw="${BASH_REMATCH[3]}"
         if [[ "${2:-}" == project && "$_RC_USER_ONLY" == *" $key "* ]]; then
@@ -320,8 +327,18 @@ _load_rc() {
                 "~/.luamemorc or the environment" >&2
             continue
         fi
-        export "$key=$(_rc_value "$raw")"
+        _rc_export "$key" "$(_rc_value "$raw")"
     done < "$1"
+}
+# _rc_export KEY VALUE — export a setting a file holds. The first file to set KEY lists it in MEMO__RC_KEYS and, when
+# the environment already held KEY, keeps that value in MEMO__ENV_KEY: `memo config unset` reads them to tell what
+# applies once the file no longer sets it (luamemo.settings.started_env).
+_rc_export() {
+    if [[ "${MEMO__RC_KEYS:-}" != *" $1 "* ]]; then
+        if [[ -n "${!1+set}" ]]; then export "MEMO__ENV_$1=${!1}"; fi
+        export MEMO__RC_KEYS="${MEMO__RC_KEYS:-} $1 "
+    fi
+    export "$1=$2"
 }
 _trust_file() {
     printf '%s/trusted_rc' "${MEMO_FEDERATION_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/luamemo}"

@@ -3,7 +3,8 @@
 ## [Unreleased]
 
 Two changes to search (the first and the third entries), the README rewritten as a short landing page (the
-second); the rest is development tooling.
+second), a clearer `memo config unset` (the fourth), settings files kept away from memo's internal variables (the
+fifth, a security fix); the rest is development tooling.
 
 - **Changed: importance breaks near-ties instead of deciding the order, and a relevant core memory comes first.**
   Search multiplied a memory's score by `√importance` (`MEMO_IMPORTANCE_CURVE=sqrt`). With a dense embedder, whose
@@ -52,6 +53,23 @@ second); the rest is development tooling.
   place (12 down, whose answer is in the first session; 10 up, in a later one), R@1 83.01 → 82.89 %, MRR 0.8923 →
   0.8917. ConvoMem's entries in `eval/baselines.json` and eval/README's table were re-measured with all four embedders
   (`memo eval run convomem`): R@1 moved by 0.1–0.2 points; R@5, R@10 and the miss rate did not move.
+- **Fixed: `memo config unset` says what it did and what applies afterwards.** For a key the file did not hold it
+  printed only "MEMO_X is not set in .luamemorc", which read like a result of the command; after a removal it could
+  name the wrong value ("the default applies") when the environment, or the other file under an older name, set it.
+  Both now end with the value in force and where it comes from: the default, the environment, or the other settings
+  file with the command that removes it there (`MEMO_X removed from .luamemorc. In force: log, from ~/.luamemorc
+  (memo config unset MEMO_X --user removes it there).`). `memo` keeps the value a settings file hid from the
+  environment it was started with (internal `MEMO__ENV_*`, `MEMO__RC_KEYS`), so that answer is right. `unset` reads
+  the file as written: a project file memo did not write is left alone with how to trust it (it used to say the key
+  "is not set" in a file that held it), a name a project's file may not set is removed from it, and so is an
+  `export KEY=` line. Tests: each of these, and the whole path a person takes — `memo config set MEMO_IMPORTANCE_CURVE log` changes
+  both `memo search` and a newly started MCP server's `memory_search`, and `unset` gives the default back.
+- **Fixed (security): a settings file can no longer set memo's internal `MEMO__` variables.** A project's
+  `.luamemorc`, once trusted, could set `MEMO__BIN`, the program memo starts for background maintenance after a write,
+  and memo ran it: a project's settings named code to run, which they never may (`MEMO_LUA`, the native libraries and
+  the GGUF shim are refused there for that reason). `memo`'s loader and `settings.read_file` (the MCP server's) now
+  skip every `MEMO__` line, with a warning from `memo` naming it. Tests: a trusted project file's `MEMO__BIN` is never
+  run by writes that start maintenance, and a `MEMO__ENV_…` line cannot change what `memo config unset` reports.
 - **Added: `eval/nn_bench.lua`, a timing harness that cannot lie quietly.** It runs named variants in alternating
   order for at least 5 rounds, reports the median and the min–max with the paired ratio against a baseline, and fails
   the run when a child crashes, times out, prints nothing or prints no number. It refuses to start on a loaded machine
