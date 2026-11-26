@@ -42,12 +42,10 @@ end)
 
 local REPO = (sh("pwd")):gsub("%s+$", "")
 local MEMO = REPO .. "/cli/memo"
--- Absolute module paths: the child runs from a temp project directory.
-local abs = ("%s/?.lua;%s/?/init.lua;"):format(REPO, REPO)
+-- Absolute module paths (H.repo_lua_path): the child runs from a temp project directory.
 -- MEMO_PROJECT= : the project is each call's working directory (not a caller's MEMO_PROJECT).
 local ENV = ("HOME=%q XDG_CONFIG_HOME=%q MEMO_PROJECT= MEMO_DB=%q MEMO_EMBEDDER=hash MEMO_LUA=%q LUA_PATH=%q")
-    :format(TMP .. "/home", TMP .. "/xdg", tostring(os.getenv("MEMO_DB") or ""), lua_bin,
-            abs .. (os.getenv("LUA_PATH") or ";"))
+    :format(TMP .. "/home", TMP .. "/xdg", tostring(os.getenv("MEMO_DB") or ""), lua_bin, H.repo_lua_path(REPO))
 os.execute(("mkdir -p %q %q"):format(TMP .. "/home", TMP .. "/xdg"))
 local QUIET = " --no-mcp --no-plugin --no-git --no-comments --allow-hash"
 local function project(name)

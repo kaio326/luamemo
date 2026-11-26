@@ -249,10 +249,9 @@ section("E cli", function()
 io.write("\n--- E: memo org link | adopt | leave ---\n")
 local REPO = (sh("pwd")):gsub("%s+$", "")
 local MEMO = REPO .. "/cli/memo"
-local abs = ("%s/?.lua;%s/?/init.lua;"):format(REPO, REPO)
 -- MEMO_PROJECT= : the project is each call's working directory (not a caller's MEMO_PROJECT).
 local ENV = ("HOME=%q XDG_CONFIG_HOME=%q MEMO_PROJECT= MEMO_EMBEDDER=hash MEMO_LUA=%q LUA_PATH=%q")
-    :format(TMP .. "/home", TMP .. "/xdg", lua_bin, abs .. (os.getenv("LUA_PATH") or ";"))
+    :format(TMP .. "/home", TMP .. "/xdg", lua_bin, H.repo_lua_path(REPO))
 local FPX = "1111-2222-3333-4444-5555"
 local function project(name, dbpath, dim, fp)
     local dir = TMP .. "/" .. name

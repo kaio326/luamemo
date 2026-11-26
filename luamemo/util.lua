@@ -395,6 +395,21 @@ function M.realpath(p)
     return s
 end
 
+--- What a symbolic link points at, as written in the link (readlink(2), POSIX: one step, nothing resolved) | nil when
+--- the path is not a link or cannot be read.
+local READLINK_MAX = 4096
+local libc   -- (below: the libc functions util declares once)
+function M.readlink(p)
+    if type(p) ~= "string" or p == "" then return nil end
+    local C = libc()
+    if not C then return nil end
+    local ffi = require("luamemo.native.loader").ffi
+    local buf = ffi.new("char[?]", READLINK_MAX)
+    local n = tonumber(C.readlink(p, buf, READLINK_MAX))
+    if n < 0 or n >= READLINK_MAX then return nil end   -- (not a link; or a target that long may have been cut)
+    return ffi.string(buf, n)
+end
+
 --- A directory's absolute, symlink-free path (as `pwd -P` gives it), or nil. (realpath(3):
 --- it forked a shell per call — three per secret_execute upload, one per settings check.)
 function M.real_dir(dir)
@@ -466,30 +481,70 @@ function M.is_symlink(p) return path_test("-L", p) end
 --- May this process write to the path (a file, or a directory to create files in)?
 function M.is_writable(p) return path_test("-w", p) end
 
---- The absolute path a path names once every link is followed (`readlink -f`), also when its last component does not
---- exist yet (a dangling link, a new file) → path, or nil when it cannot be followed (a missing directory on the way, a
---- loop). The name is kept as it is (only readlink's own newline is removed).
+--- The absolute path a path names once every link is followed (GNU `readlink -f`), also when its last component does
+--- not exist yet (a dangling link, a new file) → path, or nil when it cannot be followed (a missing directory on the way,
+--- a loop, more links than the kernel follows in one lookup). One difference from GNU: a final "/" — the path's, or the
+--- target's of the link that ends it — names a directory, so it answers nil unless that directory exists (GNU resolves
+--- `new/` to `new`; no file can be written there). Worked out here, one part of the path at a time, because
+--- BSD `readlink -f` (macOS) differs from GNU's: for loops, missing directories, names that do not exist yet, a leading
+--- `--`. The name is kept as it is.
+-- The links the kernel follows in one lookup before ELOOP, counted over the whole path, the directories on the way
+-- included (Linux MAXSYMLINKS 40; macOS and the BSDs 32).
+local MAX_LINKS = (jit and (jit.os == "OSX" or jit.os == "BSD")) and 32 or 40
 function M.canonical(p)
     if type(p) ~= "string" or p == "" then return nil end
-    local h = io.popen("readlink -f -- " .. M.shell_quote(p) .. " 2>/dev/null")   -- `--`: a name like "-x" is a path
-    if not h then return nil end
-    local out = h:read("*a"); h:close()
-    out = out:gsub("\n$", "")
-    return out ~= "" and out or nil
+    if p:sub(1, 1) ~= "/" then   -- relative: from the working directory, as the kernel starts (its links not counted)
+        local cwd = M.real_dir(".")
+        if not cwd then return nil end
+        p = cwd .. "/" .. p
+    end
+    local parts = {}
+    for part in p:gmatch("[^/]+") do parts[#parts + 1] = part end
+    -- a final "/" (the path's, or the target's of a link that ends it) names a directory: a file or nothing is no answer
+    local want_dir = p:sub(-1) == "/"
+    local cur, links, i = "", 0, 1   -- cur: the link-free path walked so far ("" is /)
+    while i <= #parts do
+        local part = parts[i]
+        if part == ".." then
+            cur = cur:match("^(.*)/[^/]*$") or ""   -- cur has no links left: its parent is the real one
+        elseif part ~= "." then
+            local here = cur .. "/" .. part
+            local target = M.readlink(here)
+            if target then   -- the link's target takes its place, then the rest of the path
+                links = links + 1
+                if links > MAX_LINKS then return nil end
+                if i == #parts and target:sub(-1) == "/" then want_dir = true end
+                local rest = {}
+                for t in target:gmatch("[^/]+") do rest[#rest + 1] = t end
+                for j = i + 1, #parts do rest[#rest + 1] = parts[j] end
+                if target:sub(1, 1) == "/" then cur = "" end
+                parts, i = rest, 0
+            elseif i < #parts and not M.real_dir(here) then
+                return nil   -- a directory on the way does not exist
+            else
+                cur = here   -- a file, a directory, or (the last part) nothing yet
+            end
+        end
+        i = i + 1
+    end
+    local out = cur == "" and "/" or cur
+    if want_dir and not M.real_dir(out) then return nil end
+    return out
 end
 
--- libc, when LuaJIT's FFI is available (mkdir / chmod / umask). nil otherwise — the
--- callers below fall back to shelling out.
+-- libc, when LuaJIT's FFI is available (mkdir / chmod / umask / readlink), declared once. nil otherwise: the callers
+-- of mkdir / chmod / umask below fall back to shelling out; M.readlink (above) answers nil.
 local _libc
-local function libc()
+function libc()   -- (the local declared above M.readlink)
     if _libc == nil then
-        local ok, ffi = pcall(require, "ffi")
+        local ok, ffi = pcall(function() return require("luamemo.native.loader").ffi end)
         _libc = false
-        if ok then
+        if ok and ffi then
             -- (one by one: a declaration made elsewhere first doesn't stop the others)
             pcall(ffi.cdef, "int mkdir(const char *path, unsigned int mode);")
             pcall(ffi.cdef, "int chmod(const char *path, unsigned int mode);")
             pcall(ffi.cdef, "unsigned int umask(unsigned int mask);")
+            pcall(ffi.cdef, "long readlink(const char *path, char *buf, size_t size);")
             _libc = ffi.C
         end
     end
@@ -569,11 +624,9 @@ local _tmp_seq = 0
 --- left behind. → true | nil, err.
 function M.write_private(path, data, opts)
     if type(path) ~= "string" or path == "" then return nil, "write_private: a path is required" end
-    if opts and opts.follow_link then
-        local q = M.shell_quote(path)
-        local target = M.sh(("(test -L %s && t=$(readlink -f %s) && test -f \"$t\" && test -O \"$t\" "
-            .. "&& printf %%s \"$t\")"):format(q, q))
-        if target ~= "" then path = target end
+    if opts and opts.follow_link and M.is_symlink(path) then
+        local target = M.canonical(path)   -- a link to a file of this user's own: written where it points
+        if target and path_test("-f", target) and path_test("-O", target) then path = target end
     end
     local dir = path:match("^(.*)/[^/]+$")
     if dir and dir ~= "" then M.private_dir(dir) end

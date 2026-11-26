@@ -99,7 +99,7 @@ section("the project: the nearest .luamemorc up", function()
 io.write("\n--- the project, found from a subfolder ---\n")
 local REPO = (sh("pwd")):gsub("%s+$", "")
 local LUA_ABS = (sh("command -v " .. q(H.lua_bin())))
-local REPO_PATH = ("%s/?.lua;%s/?/init.lua;"):format(REPO, REPO) .. (os.getenv("LUA_PATH") or ";")
+local REPO_PATH = H.repo_lua_path(REPO)
 local base = os.tmpname(); os.remove(base)
 local home = base .. "-home"
 local proj = home .. "/code/app"
@@ -277,7 +277,7 @@ end)
 
 local REPO = (sh("pwd")):gsub("%s+$", "")
 local LUA_ABS = (sh("command -v " .. q(H.lua_bin())))
-local REPO_PATH = ("%s/?.lua;%s/?/init.lua;"):format(REPO, REPO) .. (os.getenv("LUA_PATH") or ";")
+local REPO_PATH = H.repo_lua_path(REPO)
 
 section("calibrate: the project's own database", function()
 io.write("\n--- memo calibrate: the project's database ---\n")

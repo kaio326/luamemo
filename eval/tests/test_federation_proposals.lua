@@ -486,11 +486,10 @@ section("E cli", function()
 io.write("\n--- E: CLI ---\n")
 local REPO_DIR = (sh("pwd")):gsub("%s+$", "")
 local MEMO = REPO_DIR .. "/cli/memo"
-local abs = ("%s/?.lua;%s/?/init.lua;"):format(REPO_DIR, REPO_DIR)
 local TMPD = os.tmpname(); os.remove(TMPD); os.execute(("mkdir -p %q"):format(TMPD))
 -- MEMO_PROJECT= : the project is TMPD, the working directory (not a caller's MEMO_PROJECT).
 local COMMON = ("HOME=%q MEMO_PROJECT= MEMO_EMBEDDER=hash MEMO_LUA=%q LUA_PATH=%q")
-    :format(TMPD, lua_bin, abs .. (os.getenv("LUA_PATH") or ";"))
+    :format(TMPD, lua_bin, H.repo_lua_path(REPO_DIR))
 local DEVENV = ("%s MEMO_DB=%q MEMO_ORG_URL=http://127.0.0.1:%d MEMO_ORG_FINGERPRINT=%q MEMO_FEDERATION_DIR=%q "
     .. "MEMO_ORG_IDENTITY=user:dev@corp.io MEMO_ORG_PROPOSE_SCOPES=repo:fedprop"):format(COMMON, assert(db.path()),
     org.port, org.fp, DKDIR)

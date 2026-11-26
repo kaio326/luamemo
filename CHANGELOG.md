@@ -4,7 +4,7 @@
 
 Two changes to search (the first and the third entries), the README rewritten as a short landing page (the
 second), a clearer `memo config unset` (the fourth), settings files kept away from memo's internal variables (the
-fifth, a security fix); the rest is development tooling.
+fifth, a security fix), a linked `~/.luamemorc` kept on every macOS (the seventh); the rest is development tooling.
 
 - **Changed: importance breaks near-ties instead of deciding the order, and a relevant core memory comes first.**
   Search multiplied a memory's score by `√importance` (`MEMO_IMPORTANCE_CURVE=sqrt`). With a dense embedder, whose
@@ -73,8 +73,16 @@ fifth, a security fix); the rest is development tooling.
 - **Added: `eval/nn_bench.lua`, a timing harness that cannot lie quietly.** It runs named variants in alternating
   order for at least 5 rounds, reports the median and the min–max with the paired ratio against a baseline, and fails
   the run when a child crashes, times out, prints nothing or prints no number. It refuses to start on a loaded machine
-  (`--force` labels the numbers contended) and records the CPU, kernel, LuaJIT, compiler and git commit. Tests:
-  `eval/tests/test_nn_bench.lua`; usage: `eval/README.md`.
+  (`--force` labels the numbers contended) and records the CPU, kernel, LuaJIT, compiler and git commit. An `--out`
+  through a link that cannot be followed (a loop, a missing directory) is refused before any round, the same on Linux
+  and macOS: the new `util.canonical` / `util.readlink` walk the path in Lua with readlink(2), counting every link of
+  the lookup against the kernel's own limit, because BSD `readlink -f` differs from GNU's (loops, missing directories,
+  new names, `--`). Tests: `eval/tests/test_nn_bench.lua`, `test_pure` (links, loops, the kernel's link limit through
+  a real and a linked directory); usage: `eval/README.md`.
+- **Fixed: `memo config set` keeps a linked `~/.luamemorc` (or `~/.memorc`) on every macOS.** A settings file a
+  dotfiles manager links is written where the link points; the link was followed with `readlink -f`, which macOS before
+  12.3 does not have, so there the link was replaced by a plain file (and the dotfiles copy went stale). It is now
+  followed in Lua (`util.canonical`), the same everywhere.
 - **Added: a golden set of real searches, with pooled candidates and paired statistics** (`eval/golden.lua`,
   `eval/golden_label.lua`, `eval/golden_run.lua`). It samples the searches an agent really made, pools the top results
   of several embedders (shuffled, no names, no ranks) for a person to judge, and reports each system against a baseline

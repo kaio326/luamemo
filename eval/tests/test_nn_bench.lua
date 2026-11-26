@@ -315,6 +315,10 @@ section("the command line", function()
     os.execute(("ln -s %s %s"):format(q(out_dir .. "/no/such/dir/r.json"), q(into_missing)))
     refused_before_running(into_missing, "a dangling link into a missing directory")
     os.remove(into_missing)
+    local to_dir = out_dir .. "/to_dir"   -- a dangling link to a directory not made yet: no file can be written there
+    os.execute(("ln -s %s %s"):format(q("results/"), q(to_dir)))
+    refused_before_running(to_dir, "a dangling link to a directory (its target ends in /)")
+    os.remove(to_dir)
     -- a directory this user cannot write to (root writes everywhere, so this runs where the suite is not root, as in CI)
     if H.sh("id -u") ~= "0" then
         local ro = out_dir .. "/ro"
@@ -381,11 +385,11 @@ section("the command line", function()
     -- empty --out is refused before running and leaves no temp file in CWD
     local m2 = tmp()
     local pwd_p = assert(io.popen("pwd")); local repo_dir = pwd_p:read("*l"); pwd_p:close()
-    local ecode = exit_of(("cd %s && LUA_PATH=%s %s%s %s/eval/nn_bench.lua --quiet --rounds 5 --out '' --variant %s 2>/dev/null")
-        :format(q(out_dir), q(repo_dir .. "/?.lua;" .. repo_dir .. "/?/init.lua;;"), QUIET, LUA_BIN, q(repo_dir), q("m=touch " .. m2 .. "; echo 1")))
+    local eout, ecode = H.sh(("cd %s && LUA_PATH=%s %s%s %s/eval/nn_bench.lua --quiet --rounds 5 --out '' --variant %s")
+        :format(q(out_dir), q(H.repo_lua_path(repo_dir)), QUIET, LUA_BIN, q(repo_dir), q("m=touch " .. m2 .. "; echo 1")))
     local cwd_left = H.sh("ls -A " .. q(out_dir))
     check("empty --out: exit 2, nothing ran, and no temp file in CWD", ecode == 2 and not io.open(m2) and cwd_left == "",
-        ("code=%s left=%s"):format(tostring(ecode), cwd_left))
+        ("code=%s left=%s out=%s"):format(tostring(ecode), cwd_left, eout:sub(1, 300)))
     os.remove(m2)
 
     local fail_out = out_dir .. "/fail.json"

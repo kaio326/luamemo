@@ -481,6 +481,13 @@ do
     local ok_ln = util.write_private(base .. "-wp/rc", "new", { follow_link = true })
     check("util.write_private follow_link: a link to the user's own file stays; the target is written",
         ok_ln == true and is_link(base .. "-wp/rc") and slurp(base .. "-wp/dots/rc") == "new")
+    -- through a directory linked with a final "/" (as tab completion writes it): the link is still followed
+    local sq = util.shell_quote
+    os.execute(("ln -s %s %s && ln -s dotslash/rc %s"):format(sq(base .. "-wp/dots/"), sq(base .. "-wp/dotslash"),
+        sq(base .. "-wp/rc3")))
+    local ok_sl = util.write_private(base .. "-wp/rc3", "via slash", { follow_link = true })
+    check("util.write_private follow_link: also through a directory linked as \"dots/\"",
+        ok_sl == true and is_link(base .. "-wp/rc3") and slurp(base .. "-wp/dots/rc") == "via slash")
     local ok_nf = util.write_private(base .. "-wp/rc2", "new")
     check("util.write_private: otherwise a link is replaced, its target left alone", ok_nf == true
         and not is_link(base .. "-wp/rc2") and slurp(base .. "-wp/dots/other") == "other")
@@ -605,8 +612,64 @@ do
         and util.canonical(link_dir .. "/dangling") == util.canonical(link_dir) .. "/nowhere"
         and util.canonical(link_dir .. "/new.json") == util.canonical(link_dir) .. "/new.json")
     check("util.canonical: a path through a missing directory cannot be followed (nil)", util.canonical(link_dir .. "/missing/x/y") == nil and util.canonical(nil) == nil)
+    check("util.canonical: …nor through a file, or a link to one (the kernel's ENOTDIR)",
+        util.canonical(plain .. "/x") == nil and util.canonical(weird .. "/x") == nil)
+    -- a final "/" names a directory: the path's own, or the target's of the link that ends it
+    os.execute(("ln -s %s %s; ln -s nodir/ %s"):format(q("plain file/"), q(link_dir .. "/to_file_slash"), q(link_dir .. "/to_nodir")))
+    check("util.canonical: a final / on a file, on a missing name, or in a link's target is nil; on a directory it resolves",
+        util.canonical(plain .. "/") == nil and util.canonical(link_dir .. "/missing/") == nil
+        and util.canonical(link_dir .. "/to_file_slash") == nil and util.canonical(link_dir .. "/to_nodir") == nil
+        and util.canonical(link_dir .. "/") == util.canonical(link_dir),
+        tostring(util.canonical(plain .. "/")) .. " " .. tostring(util.canonical(link_dir .. "/to_nodir")))
+    os.execute(("mkdir -p %s && echo x > %s && ln -s slashdir/ %s"):format(q(link_dir .. "/slashdir"),
+        q(link_dir .. "/slashdir/f"), q(link_dir .. "/to_dir_slash")))
+    check("util.canonical: a link whose target ends in / resolves when it names a directory, alone or with a name after it",
+        util.canonical(link_dir .. "/to_dir_slash") == util.canonical(link_dir .. "/slashdir")
+        and util.canonical(link_dir .. "/to_dir_slash/f") == util.canonical(link_dir .. "/slashdir") .. "/f",
+        tostring(util.canonical(link_dir .. "/to_dir_slash")) .. " " .. tostring(util.canonical(link_dir .. "/to_dir_slash/f")))
     check("util.canonical: a name that looks like an option is a path (not readlink's --version text)",
         util.canonical("--version") == util.canonical(".") .. "/--version", util.canonical("--version"))
+    -- worked out in Lua (BSD `readlink -f` differs from GNU's: loops, missing directories, new names, `--`)
+    os.execute(("ln -s loop_b %s; ln -s loop_a %s; ln -s 'plain file' %s; ln -s missing/x %s"):format(
+        q(link_dir .. "/loop_a"), q(link_dir .. "/loop_b"), q(link_dir .. "/rel"), q(link_dir .. "/into_missing")))
+    check("util.readlink: a link's target as written (relative too); a file, a missing path and nil are not links",
+        util.readlink(link_dir .. "/rel") == "plain file" and util.readlink(link_dir .. "/dangling") == link_dir .. "/nowhere"
+        and util.readlink(plain) == nil and util.readlink(link_dir .. "/missing") == nil and util.readlink(nil) == nil)
+    check("util.canonical: a relative link resolves next to it; a loop and a link into a missing directory are nil",
+        util.canonical(link_dir .. "/rel") == util.canonical(plain) and util.canonical(link_dir .. "/loop_a") == nil
+        and util.canonical(link_dir .. "/into_missing") == nil and util.canonical(link_dir .. "/") == util.canonical(link_dir),
+        tostring(util.canonical(link_dir .. "/loop_a")) .. " " .. tostring(util.canonical(link_dir .. "/into_missing")))
+    -- a name directly under / (also as a dangling link's target), and `..` taken after the link before it is followed
+    local rootname = "/luamemo-no-such-" .. util.random_hex(6)
+    os.execute(("mkdir -p %s; ln -s %s %s; ln -s %s %s"):format(q(link_dir .. "/realsub"), q(rootname),
+        q(link_dir .. "/to_root"), q(link_dir .. "/realsub"), q(link_dir .. "/sub")))
+    check("util.canonical: a new name directly under /, also through a dangling link to it",
+        util.canonical(rootname) == rootname and util.canonical(link_dir .. "/to_root") == rootname,
+        tostring(util.canonical(rootname)) .. " " .. tostring(util.canonical(link_dir .. "/to_root")))
+    check("util.canonical: link/.. is the parent of what the link names", util.canonical(link_dir .. "/sub/..")
+        == util.canonical(link_dir), tostring(util.canonical(link_dir .. "/sub/..")))
+    -- as many links as the kernel follows in one lookup (found here with cat, not assumed), and not one more: counted
+    -- over the whole path, so a directory reached through a link leaves one fewer for the chain (as /tmp on macOS does
+    -- for every path here)
+    local chain = link_dir .. "/chain"
+    os.execute(("mkdir -p %s && echo x > %s/c0 && ln -s chain %s"):format(q(chain), q(chain), q(link_dir .. "/via")))
+    for i = 1, 64 do os.execute(("ln -s c%d %s/c%d"):format(i - 1, q(chain), i)) end
+    local function kernel_limit(dir)
+        for i = 1, 64 do
+            local r = os.execute(("cat %s/c%d >/dev/null 2>&1"):format(q(dir), i))
+            if not (r == 0 or r == true) then return i - 1 end
+        end
+    end
+    for _, dir in ipairs({ chain, link_dir .. "/via" }) do
+        local limit = kernel_limit(dir)
+        check(("util.canonical agrees with the kernel on a chain of links (%s): the longest it follows resolves, one more is nil")
+            :format(dir == chain and "a real directory" or "a directory reached through a link"),
+            limit and util.canonical(dir .. "/c" .. limit) == util.canonical(chain .. "/c0")
+            and util.canonical(dir .. "/c" .. (limit + 1)) == nil,
+            ("kernel limit %s: c%s → %s, c%s → %s"):format(tostring(limit), tostring(limit),
+                tostring(limit and util.canonical(dir .. "/c" .. limit)), tostring(limit and limit + 1),
+                tostring(limit and util.canonical(dir .. "/c" .. (limit + 1)))))
+    end
     local uid_h = io.popen("id -u"); local uid = uid_h:read("*l"); uid_h:close()
     if uid ~= "0" then
         local ro = link_dir .. "/ro"

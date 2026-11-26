@@ -333,12 +333,18 @@ function H.drop_dbs()
     _dbs = {}
 end
 
+--- A LUA_PATH for a process started elsewhere (another directory): the checkout `repo`'s modules first, then the path
+--- this run was given — never instead of it (luasocket may live only there, as in the luarocks tree on macOS).
+function H.repo_lua_path(repo)
+    return ("%s/?.lua;%s/?/init.lua;"):format(repo, repo) .. (os.getenv("LUA_PATH") or ";")
+end
+
 --- The environment of a `memo` with its own HOME, data and project — none of the
 --- runner's MEMO_DB / MEMO_EMBEDDER — as a shell prefix; memo_in runs one command there.
 function H.memo_env(home, proj)
     local repo = (H.sh("pwd"))
     local lua_abs = (H.sh("command -v '" .. H.lua_bin():gsub("'", "'\\''") .. "'"))
-    local path = ("%s/?.lua;%s/?/init.lua;"):format(repo, repo) .. (os.getenv("LUA_PATH") or ";")
+    local path = H.repo_lua_path(repo)
     return ("env -u MEMO_DB -u MEMO_EMBEDDER HOME=%q XDG_CONFIG_HOME=%q XDG_DATA_HOME=%q MEMO_PROJECT=%q "
         .. "MEMO_LUA=%q LUA_PATH=%q"):format(home, home .. "/.config", home .. "/.local/share", proj, lua_abs, path)
 end
