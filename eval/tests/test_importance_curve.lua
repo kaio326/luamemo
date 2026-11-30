@@ -138,6 +138,23 @@ section("J2: a relevant core memory (an org directive) comes first; an off-topic
     end
     for _, case in ipairs({ { 0 }, { 30 }, { 120, true } }) do
         directives(case[1], case[2])
+        if case[1] == 120 then
+            -- (H.filler_memories' promise, where it is used at its largest: no two fillers share three of their words —
+            -- to hash, a bag of words, they would be near-duplicates, the background this case needs is distinct notes)
+            local bodies, worst = {}, 0
+            for _, r in ipairs(db.query("SELECT body FROM lm_memories WHERE scope = 'repo:j2' AND title LIKE 'background note %'") or {}) do
+                local set = {}
+                for word in tostring(r.body):match(": (.*)$"):gmatch("%a+") do set[word] = true end
+                bodies[#bodies + 1] = set
+            end
+            for a = 1, #bodies do for b = a + 1, #bodies do
+                local s = 0
+                for word in pairs(bodies[a]) do if bodies[b][word] then s = s + 1 end end
+                if s > worst then worst = s end
+            end end
+            check("120 fillers: every one says something of its own (no two share three words)", #bodies == 120 and worst <= 2,
+                ("%d fillers, at most %d words shared"):format(#bodies, worst))
+        end
         for _, q in ipairs({ "deployment staging", "deployment staging this month" }) do
             -- with 120 fillers written last, the date leg of "this month" returns the newest — fillers the vector and
             -- text legs never offered — and they must neither be lifted nor drag the floor down

@@ -38,7 +38,7 @@ mkdir -p "$(dirname "$DATA")"
 
 cc -O2 -fPIC -shared "$HERE/gguf_shim.c" -o "$OUT_DIR/gguf_shim.so" \
    -I"$LLAMA_DIR/include" -I"$LLAMA_DIR/ggml/include" \
-   -L"$LIBDIR" -Wl,-rpath,"$LIBDIR" -lllama -lm
+   -L"$LIBDIR" -Wl,-rpath,"$LIBDIR" -lllama -lggml-base -lm
 
 echo "built $OUT_DIR/gguf_shim.so (rpath -> $LIBDIR)"
 if [ -n "${MEMO_GGUF_SHIM:-}${MEMO_GEMMA_SHIM:-}" ]; then

@@ -25,6 +25,7 @@ ffi.cdef [[
     int    lmembed_last_truncated(void * handle);
     void   lmembed_free(void * handle);
 ]]
+pcall(ffi.cdef, "void lmembed_set_threads(void * handle, int n, int n_batch);")   -- (a newer shim's; ffi_shim.set_threads checks)
 
 local function env(name)  -- MEMO_GGUF_<name>, falling back to MEMO_GEMMA_<name>
     local v = os.getenv("MEMO_GGUF_" .. name)
@@ -39,7 +40,7 @@ local _handle, _dim, _outbuf
 local function ensure_handle(cfg)
     if _handle then return _handle end
     local lib = ffishim.load(cfg)
-    local model = (cfg and cfg.embedder_model) or env("MODEL")
+    local model = require("luamemo.settings").gguf_model(cfg)
     if not model or model == "" then
         error("gguf_ffi: model path required (cfg.embedder_model or MEMO_GGUF_MODEL)")
     end
@@ -53,6 +54,7 @@ local function ensure_handle(cfg)
         error("gguf_ffi: failed to load model: " .. model .. " (a missing or damaged file — or a model newer than "
             .. "the runtime's llama.cpp: EmbeddingGemma 2 needs b11829 or newer; memo gguf install, or rebuild)")
     end
+    ffishim.set_threads(lib, "lmembed_set_threads", h, cfg)
     _handle = h
     _dim    = lib.lmembed_dim(h)
     _outbuf = ffi.new("float[?]", _dim)

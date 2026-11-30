@@ -83,6 +83,8 @@ section("the command", function()
     local out, code = H.sh(("env MEMO_DB=%q MEMO_EMBEDDER=hash MEMO_LUA=%q ./cli/memo usage --days 30"):format(MAIN, lua_bin))
     check("text: the lines a person reads", code == 0 and out:find("searches:", 1, true) and out:find("follow-ups:", 1, true)
         and out:find("said afterwards:", 1, true) and out:find("confirmed useful: 2", 1, true), out)
+    check("text: what the confirmed ranks can't say, and where to look instead (plan 3.4, P8)",
+        out:find("cannot compare embedders", 1, true) and out:find("eval/golden_run.lua", 1, true), out)
     local js, jc = H.sh(("env MEMO_DB=%q MEMO_EMBEDDER=hash MEMO_LUA=%q ./cli/memo usage --days 30 --json 2>/dev/null"):format(MAIN, lua_bin))
     local r = json.decode(js:match("(%b{})") or "")
     check("--json: the same report", jc == 0 and r and r.searches == 7 and r.empty == 1 and r.confirmed and r.confirmed.n == 2, js)

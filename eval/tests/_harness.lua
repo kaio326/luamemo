@@ -291,12 +291,40 @@ end
 
 --- Write `n` titled memories in `scope` that say different things and that nobody has confirmed → their ids (a write that
 --- fails raises). opts: title, body (prefixes), importance. For the promotion gate, 2 * probes.MIN_GATE + 4 fills its probes.
+-- (each filler says something of its own: four words picked by its number from these — fillers that differed only
+-- by a number were one memory to hash at its measured 0.90, and every write after the first recorded a miss)
+local FILLER_WORDS = { "harbor", "violet", "granite", "lantern", "meadow", "copper", "falcon", "orchard", "glacier",
+    "saddle", "thimble", "quarry", "nectar", "basalt", "willow", "ember", "pylon", "cobalt", "juniper", "marble",
+    "tundra", "beacon", "walnut", "cascade", "fjord", "hazel", "ivory", "kettle", "mosaic", "nimbus", "opal", "pebble",
+    "quartz", "rafter", "sorrel", "tinder", "umber", "vellum", "wicker", "zephyr", "anvil", "bramble", "cedar" }
 function H.filler_memories(scope, n, opts)
     opts = opts or {}
     local ids = {}
+    local taken = {}   -- the word sets given so far: a new one shares at most two words with each (hash is a bag of words)
     for i = 1, n do
+        -- (draws of a Park–Miller sequence seeded by the number, until the four words are new enough — steps of the
+        -- number repeated every 43 fillers, and digits of it would share three words with the next one)
+        local words, x = {}, (i * 7919) % 2147483647
+        repeat
+            local set = {}
+            for k = 1, 4 do
+                x = (x * 48271) % 2147483647   -- (below 2^53: exact in a double)
+                words[k] = FILLER_WORDS[x % #FILLER_WORDS + 1]
+                set[words[k]] = true
+            end
+            local fresh_enough = true
+            for _, prev in ipairs(taken) do
+                local shared = 0
+                for w in pairs(set) do if prev[w] then shared = shared + 1 end end
+                if shared >= 3 then fresh_enough = false; break end
+            end
+        until fresh_enough
+        local set = {}
+        for _, w in ipairs(words) do set[w] = true end
+        taken[#taken + 1] = set
         local row = assert(require("luamemo.store").write({ scope = scope, title = (opts.title or "background note") .. " " .. i,
-            body = (opts.body or "unconfirmed background fact number") .. " " .. i * 7919, importance = opts.importance, dedup_strategy = "append" }))
+            body = (opts.body or "unconfirmed background fact") .. " " .. i * 7919 .. ": " .. table.concat(words, " "),
+            importance = opts.importance, dedup_strategy = "append" }))
         ids[i] = tonumber(row.id)
     end
     return ids
@@ -337,6 +365,57 @@ end
 --- this run was given — never instead of it (luasocket may live only there, as in the luarocks tree on macOS).
 function H.repo_lua_path(repo)
     return ("%s/?.lua;%s/?/init.lua;"):format(repo, repo) .. (os.getenv("LUA_PATH") or ";")
+end
+
+--- Set / unset a variable of this process's environment (os.getenv sees it; so does a child started after).
+local ffi_env
+local function env_api()
+    if not ffi_env then
+        ffi_env = require("luamemo.native.loader").ffi
+        pcall(ffi_env.cdef, "int setenv(const char * name, const char * value, int overwrite); int unsetenv(const char * name);")
+    end
+    return ffi_env.C
+end
+function H.setenv(name, value) env_api().setenv(name, value, 1) end
+function H.unsetenv(name) env_api().unsetenv(name) end
+
+-- The modules that hold a loaded GGUF shim or model — one of each per process, as in luamemo.
+local GGUF_MODULES = { "luamemo.embedders.native.ffi_shim", "luamemo.sensing.generate", "luamemo.llm",
+                       "luamemo.summarizers.gguf", "luamemo.sensing.extract", "luamemo.embedders.gguf_ffi" }
+--- A fresh copy of the modules that hold a loaded shim and model (the loaded one freed first), so the next load is a
+--- new one — another stand-in shim, another model → generate, llm.
+function H.fresh_gguf()
+    pcall(function() package.loaded["luamemo.sensing.generate"].reset() end)
+    for _, m in ipairs(GGUF_MODULES) do package.loaded[m] = nil end
+    return require("luamemo.sensing.generate"), require("luamemo.llm")
+end
+
+--- A copy of the stand-in shim `from` under a name of its own (a numbered file beside it): a library of its own when
+--- loaded, so its recorded state (H.stub_state) is only what this copy saw → the copy's path.
+local stub_copies = 0
+function H.own_stub(from)
+    stub_copies = stub_copies + 1
+    local p = from:gsub("%.so$", "") .. ("-copy%d.so"):format(stub_copies)
+    local q = require("luamemo.util").shell_quote
+    os.execute(("cp %s %s"):format(q(from), q(p)))
+    return p
+end
+
+--- What the stand-in shim at `shim` recorded (lmstub_state): 0 lmrt_quiet's argument, 1 the embedder's threads,
+--- 2 the generator's, 3 lmgen_load calls, 4 lmgen_template_of calls. (The file itself is loaded: the same path gives the
+--- library luamemo loaded, so the same state — ffi_shim.load would answer whichever shim it loaded first.)
+function H.stub_state(shim, what)
+    local ffi = require("luamemo.native.loader").ffi
+    pcall(ffi.cdef, "int lmstub_state(int what);")
+    return ffi.load(shim).lmstub_state(what)
+end
+
+--- Build the stand-in GGUF shim (eval/fixtures/stub_gguf_shim.c, from the checkout run from) at `dest`, with the C
+--- compiler's `flags` (e.g. "-DSTUB_054", an older shim) → dest | nil (no cc, or the build failed).
+function H.stub_shim(dest, flags)
+    local src = (H.sh("pwd")) .. "/eval/fixtures/stub_gguf_shim.c"
+    local _, code = H.sh(("cc -O2 -fPIC -shared %s %q -o %q -lm"):format(flags or "", src, dest))
+    return code == 0 and dest or nil
 end
 
 --- The environment of a `memo` with its own HOME, data and project — none of the

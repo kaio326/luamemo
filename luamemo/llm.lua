@@ -10,7 +10,8 @@
 --   model(cfg)             → the .gguf path | nil
 --   available(cfg)         → true when the model file and the runtime are both there
 --   chat(prompt, cfg, opts)→ the model's answer to `prompt` (wrapped in the model's own turn markup) | nil, err
---                            opts.max_tokens (default 600)
+--                            opts.max_tokens (default 600); opts.deadline: an os.time() the answer stops at
+--                            (cut short: nil, the reason, true — never a fragment)
 --   basename(cfg)          → the model's file name, for metadata
 
 local M = {}
@@ -39,7 +40,12 @@ function M.chat(prompt, cfg, opts)
     if not M.model(cfg) then return nil, "llm: no language model configured (MEMO_GEN_MODEL)" end
     local g = generate()
     local cfg_ = cfg or {}
-    return g.complete(g.wrap(prompt, g.markup(cfg_)), cfg_, { max_tokens = tonumber(opts and opts.max_tokens) or 600 })
+    local deadline = opts and tonumber(opts.deadline)
+    -- (a time box already over: no format to read either — with an older runtime, reading it loads the model)
+    if deadline and os.time() >= deadline then return nil, g.STOPPED, true end
+    local wrapped, err = g.prompt(prompt, cfg_)
+    if not wrapped then return nil, "llm: " .. tostring(err) end
+    return g.complete(wrapped, cfg_, { max_tokens = tonumber(opts and opts.max_tokens) or 600, deadline = deadline })
 end
 
 return M

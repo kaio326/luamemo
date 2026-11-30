@@ -144,10 +144,14 @@ f = assert(io.open(empty_file, "w")); f:close()
 
 local S, K = "golden:routes", "golden:kg"
 local BODY1 = "How to deploy the app with docker compose on the staging host"
+-- The fixture was recorded when "the same memory" was 0.95 for every embedder; its three "session turn N about the
+-- deploy plan" rows differ by one word, which is one memory at hash's measured 0.90 (plan 3.5). The surfaces are
+-- compared at the setting the fixture was recorded with.
+local RECORDED = "MEMO_DEDUP_THRESHOLD=0.95"
 
 section("routes through the CLI", function()
 io.write("\n--- route calls through memo ---\n")
-local ENV = ("MEMO_DB=%q MEMO_MASTER_KEY=%s MEMO_PROJECT=%q"):format(H.db_path("golden_cli"), KEY, tmp)
+local ENV = ("%s MEMO_DB=%q MEMO_MASTER_KEY=%s MEMO_PROJECT=%q"):format(RECORDED, H.db_path("golden_cli"), KEY, tmp)
 local norm, real = normaliser()
 local function memo(args)
     local out, code = sh(("%s %q %s 2>/dev/null </dev/null"):format(ENV, MEMO, args))
@@ -208,7 +212,7 @@ end)
 section("routes through MCP", function()
 io.write("\n--- route calls through the MCP server ---\n")
 local DB = H.db_path("golden_mcp")
-local ENV = ("MEMO_DB=%q MEMO_MASTER_KEY=%s MEMO_PROJECT=%q"):format(DB, KEY, tmp)
+local ENV = ("%s MEMO_DB=%q MEMO_MASTER_KEY=%s MEMO_PROJECT=%q"):format(RECORDED, DB, KEY, tmp)
 local norm, real = normaliser()
 local s = H.mcp_session(ENV)
 -- The fixture holds whole rows: writes and recent lists ask for them (verbose); their

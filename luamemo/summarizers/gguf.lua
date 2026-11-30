@@ -10,7 +10,8 @@
 -- is taken from the first {…} of the answer. The prompt has to fit the context the model was loaded with
 -- (MEMO_GEN_NCTX, 4096 unless set), so each memory's body is clipped to its share of what is left.
 --
--- Contract: summarize(memories, cfg) -> { title, body, metadata }, err
+-- Contract: summarize(memories, cfg [, opts]) -> { title, body, metadata }, err. opts.deadline: an os.time() the model's
+-- answer stops at (memo maintain's time box); one cut short is an error, never a summary.
 
 local json    = require("luamemo.json")
 local llm     = require("luamemo.llm")
@@ -31,22 +32,22 @@ function M._fit_clip(n_memories, n_ctx)
     return math.max(200, math.min(1500, clip))
 end
 
---- The {title, body} object an answer holds, or nil.
+--- The {title, body} object an answer holds (a summary _common.summary_of accepts), or nil.
 function M._parse(text)
     local s = tostring(text or ""):gsub("^%s*```%a*%s*", ""):gsub("%s*```%s*$", "")
     local a, b = s:find("%b{}")
     if not a then return nil end
-    local t = json.decode(s:sub(a, b))
-    if type(t) == "table" and type(t.title) == "string" and type(t.body) == "string" and t.body ~= "" then return t end
+    return (_common.summary_of(json.decode(s:sub(a, b))))
 end
 
-function M.summarize(memories, cfg)
+function M.summarize(memories, cfg, opts)
     if type(memories) ~= "table" or #memories == 0 then return nil, "gguf.summarize: no memories" end
     if not llm.available(cfg) then
         return nil, "gguf.summarize: no language model (set MEMO_GEN_MODEL; memo gguf status shows the runtime)"
     end
     local clip = M._fit_clip(#memories, cfg and cfg.gen_n_ctx)
-    local out, err = llm.chat(_common.summary_prompt(memories, clip), cfg, { max_tokens = MAX_TOKENS })
+    local out, err = llm.chat(_common.summary_prompt(memories, clip), cfg,
+        { max_tokens = MAX_TOKENS, deadline = opts and opts.deadline })
     if not out then return nil, "gguf.summarize: " .. tostring(err) end
     local parsed = M._parse(out)
     if not parsed then return nil, "gguf.summarize: the model's answer holds no {title, body} object" end

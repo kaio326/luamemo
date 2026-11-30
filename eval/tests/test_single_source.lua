@@ -47,8 +47,68 @@ section("the same memory: one threshold", function()
         settings.get("MEMO_MISS_THRESHOLD").default == nil and settings.get("MEMO_CONSOLIDATE_THRESHOLD").default == nil
         and settings.get("MEMO_CONSOLIDATE_REINFORCE_THRESHOLD").default == nil
         and settings.implied(settings.get("MEMO_MISS_THRESHOLD"), { dedup_threshold = 0.9 }) == 0.9)
+    -- measured per embedder (plan 3.5: eval/clustering_probe.lua's rule gave hash 0.90 and EmbeddingGemma 2 0.95)
+    local hash, eg2 = { embedder_local = "hash" }, { embedder_local = "gguf_ffi", embedder_model = "/m/embeddinggemma-2-Q8_0.gguf" }
+    local other = { embedder_local = "gguf_ffi", embedder_model = "/m/all-MiniLM-L6-v2-Q8_0.gguf" }
+    check("unset: the value measured for the embedder — hash 0.90, EmbeddingGemma 2 0.95 — and every threshold follows it",
+        settings.same_memory(hash) == 0.90 and settings.same_memory(hash, "miss_threshold") == 0.90
+        and settings.same_memory(hash, "consolidate_reinforce_threshold") == 0.90 and settings.same_memory(eg2) == 0.95,
+        settings.same_memory(hash) .. " " .. settings.same_memory(eg2))
+    -- (the model may also come from the environment — the runner sets MEMO_GGUF_MODEL when a model is on disk — so the
+    -- environment these cases see is the one given here)
+    local function env_of(vars) return function(k) return vars[k] end end
+    local function measured(cfg, vars) return H.with(os, "getenv", env_of(vars or {}), settings.measured_same_memory, cfg) end
+    check("an embedder never measured: 0.95, and it is known to be unmeasured (memo doctor warns)",
+        settings.same_memory(other) == settings.SAME_MEMORY_UNMEASURED and settings.SAME_MEMORY_UNMEASURED == 0.95
+        and measured(other) == nil and measured({}) == nil
+        and measured({ embedder_local = "gguf_ffi", embedder_model = "/m/embeddinggemma-300M-Q8_0.gguf" }) == nil
+        and measured({ embedder_local = "gguf_ffi" }) == nil   -- (no model named anywhere: no crash either)
+        and (select(2, settings.measured_same_memory(hash))).name == "hash")
+    check("the model is found where the embedder finds it: embedder_model, gguf_model, MEMO_GGUF_MODEL, MEMO_GEMMA_MODEL",
+        measured({ embedder_local = "gguf_ffi", gguf_model = "/m/embeddinggemma-2-Q8_0.gguf" }) == 0.95
+        and measured({ embedder_local = "gguf_ffi" }, { MEMO_GGUF_MODEL = "/m/embeddinggemma-2-Q8_0.gguf" }) == 0.95
+        and measured({ embedder_local = "gguf_ffi" }, { MEMO_GEMMA_MODEL = "/m/embeddinggemma-2-Q8_0.gguf" }) == 0.95
+        and H.with(os, "getenv", env_of({ MEMO_GEMMA_MODEL = "/m/x.gguf" }), settings.gguf_model, { embedder_model = "/m/y.gguf" }) == "/m/y.gguf")
+    -- … and the embedding space's signature (federation: two instances may share vectors only when it matches) names
+    -- the model by the same rule — two different gguf_model files are two spaces
+    local sig = require("luamemo.federation.common").embedder_sig
+    local s1 = H.with(os, "getenv", env_of({}), sig, { embedder_local = "gguf_ffi", gguf_model = "/m/a.gguf", embed_dim = 768 })
+    local s2 = H.with(os, "getenv", env_of({}), sig, { embedder_local = "gguf_ffi", gguf_model = "/m/b.gguf", embed_dim = 768 })
+    local s3 = H.with(os, "getenv", env_of({ MEMO_GEMMA_MODEL = "/m/a.gguf" }), sig, { embedder_local = "gguf_ffi", embed_dim = 768 })
+    check("the embedding-space signature names the model the embedder uses (gguf_model, the environment)",
+        tostring(s1):find("a.gguf", 1, true) and s1 ~= s2 and s3 == s1, tostring(s1) .. " | " .. tostring(s2) .. " | " .. tostring(s3))
+    local v, from = settings.same_memory({ embedder_local = "hash", miss_threshold = 0.8 }, "miss_threshold")
+    local v2, from2 = settings.same_memory({ embedder_local = "hash", dedup_threshold = 0.93 })
+    local v3, from3 = settings.same_memory(hash)
+    local v4, from4 = H.with(os, "getenv", env_of({}), settings.same_memory, other)
+    check("same_memory says where its value came from: its own setting, MEMO_DEDUP_THRESHOLD, the measured entry, or nil",
+        v == 0.8 and from == "MEMO_MISS_THRESHOLD" and v2 == 0.93 and from2 == "MEMO_DEDUP_THRESHOLD"
+        and v3 == 0.90 and type(from3) == "table" and from3.name == "hash" and v4 == 0.95 and from4 == nil,
+        tostring(from) .. " " .. tostring(from2) .. " " .. tostring(from4))
+    check("MEMO_DEDUP_THRESHOLD, when set, wins over the measured value",
+        settings.same_memory({ embedder_local = "hash", dedup_threshold = 0.97 }) == 0.97
+        and settings.same_memory({ embedder_local = "hash", dedup_threshold = 0.97 }, "miss_threshold") == 0.97)
+    check("the setting has no fixed default (a set value is told from the measured one), and shows the measured value",
+        settings.get("MEMO_DEDUP_THRESHOLD").default == nil and settings.defaults().dedup_threshold == nil
+        and settings.implied(settings.get("MEMO_DEDUP_THRESHOLD"), hash) == 0.90)
+    -- memo doctor says where the number comes from, and warns when nobody measured it
+    local home, proj = H.tmp_path("same-home"), H.tmp_path("same-proj")
+    os.execute(("mkdir -p %q %q"):format(home, proj))
+    local function doctor(vars)
+        return H.memo_in(H.memo_env(home, proj) .. (" MEMO_DB=%q "):format(H.tmp_path("same.db")) .. vars, proj, "doctor")
+    end
+    local out = doctor("MEMO_EMBEDDER=hash")
+    check("memo doctor, hash: 0.90, measured for hash, no warning",
+        out:find("dedup 0.90", 1, true) and out:find("(measured for hash)", 1, true) and not out:find("never measured", 1, true), out)
+    out = doctor("MEMO_EMBEDDER=hash_learned")
+    check("memo doctor, an embedder never measured (hash_learned): 0.95, a [WARN] that says how to measure it or set it",
+        out:find("dedup 0.95", 1, true) and out:find("(unmeasured)", 1, true)
+        and out:find("[WARN] the same-memory threshold was never measured", 1, true) and out:find("MEMO_DEDUP_THRESHOLD", 1, true), out)
+    out = doctor("MEMO_EMBEDDER=hash_learned MEMO_DEDUP_THRESHOLD=0.93")
+    check("memo doctor with MEMO_DEDUP_THRESHOLD set: the setting, no warning",
+        out:find("dedup 0.93", 1, true) and out:find("(MEMO_DEDUP_THRESHOLD)", 1, true) and not out:find("never measured", 1, true), out)
 
-    -- behaviour: two memories 20° apart (cosine 0.940): not duplicates at 0.95, duplicates at 0.9
+    -- behaviour: two memories 20° apart (cosine 0.940): duplicates at hash's measured 0.90, not at 0.95
     local function groups(extra)
         setup(extra)
         local scope = "repo:single"
@@ -60,9 +120,10 @@ section("the same memory: one threshold", function()
         for _, r in ipairs(res) do assert(r.row, r.error) end
         return #luamemo.store.find_clusters({ scope = scope, max_rows = 50 })
     end
-    check("consolidate's default grouping is the dedup threshold: 0.94 apart is not a duplicate at 0.95 …", groups({}) == 0)
-    check("… is one at 0.9 — set once, consolidate follows", groups({ dedup_threshold = 0.9 }) == 1)
-    check("… and its own setting still wins when set", groups({ dedup_threshold = 0.9, consolidate_threshold = 0.99 }) == 0)
+    check("consolidate's default grouping is the same-memory threshold: with hash (measured 0.90) 0.94 apart is one group …",
+        groups({}) == 1)
+    check("… is none with MEMO_DEDUP_THRESHOLD 0.95 — set once, consolidate follows", groups({ dedup_threshold = 0.95 }) == 0)
+    check("… and its own setting still wins when set", groups({ dedup_threshold = 0.95, consolidate_threshold = 0.9 }) == 1)
 end)
 
 section("the same memory: every consumer follows it (two memories 20° apart, cosine 0.940)", function()
@@ -258,6 +319,36 @@ section("the in-process summarizer", function()
     check("a sentence before the object", gguf._parse('Here is the summary:\n{"title": "T", "body": "B"}') ~= nil)
     check("no object: nil", gguf._parse("I cannot do that.") == nil)
     check("an object without a body: nil", gguf._parse('{"title": "T"}') == nil and gguf._parse('{"title": "T", "body": ""}') == nil)
+end)
+
+section("the prompt's own placeholder is no summary, in every adapter", function()
+    -- A small model often answers with the prompt's format line itself (SmolLM2-360M: 3 batches of 12). Stored, it
+    -- would archive the memories it replaces and, holding none of their facts, get them deleted at the fold review.
+    local ECHO = '{ "title": "...", "body": "..." }'
+    check("summary_of: a title and a body with words", common.summary_of({ title = "T", body = "B" }) ~= nil)
+    for label, t in pairs({ ["the placeholder"] = { title = "...", body = "..." }, ["an ellipsis character"] = { title = "T", body = " … " },
+                            ["dots in the title"] = { title = ". . .", body = "B" }, ["an empty body"] = { title = "T", body = "" },
+                            ["a body that is not a string"] = { title = "T", body = { "x" } }, ["not an object"] = "x" }) do
+        local s, why = common.summary_of(t)
+        check("summary_of refuses " .. label, s == nil and type(why) == "string", why)
+    end
+    check("the in-process summarizer's parser refuses the echo", gguf._parse("Output JSON: " .. ECHO) == nil)
+    local http, json = require("luamemo.http"), require("luamemo.json")
+    local mems = { { title = "a", body = "the port moved to 8081" } }
+    local replies = {
+        ollama = json.encode({ response = ECHO }),
+        openai = json.encode({ choices = { { message = { content = ECHO } } } }),
+    }
+    for name, reply in pairs(replies) do
+        local s, err = H.with(http, "request", function() return 200, reply end,
+            require("luamemo.summarizers." .. name).summarize, mems, { summarizer_url = "http://127.0.0.1:9/x", summarizer_model = "m" })
+        check(name .. ": the echo is an error, not a summary", s == nil and tostring(err):find("placeholder", 1, true) ~= nil, tostring(err))
+        local real = (name == "ollama") and json.encode({ response = '{"title": "Port", "body": "The port is 8081."}' })
+            or json.encode({ choices = { { message = { content = '{"title": "Port", "body": "The port is 8081."}' } } } })
+        local ok = H.with(http, "request", function() return 200, real end,
+            require("luamemo.summarizers." .. name).summarize, mems, { summarizer_url = "http://127.0.0.1:9/x", summarizer_model = "m" })
+        check(name .. ": a real answer still is (positive control)", ok and ok.body == "The port is 8081.", ok and ok.body)
+    end
 end)
 
 finish()

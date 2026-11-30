@@ -7,7 +7,8 @@
 -- Reads the same settings as every other memo command (.luamemorc / MEMO_*).
 --
 -- Exit codes: 0 = OK / WARN, 1 = FAIL (truncation > 10%, DB error, settings, the GGUF runtime
--- missing while the embedder is gguf_ffi), 2 = unknown flag.
+-- missing while the embedder is gguf_ffi, a language model whose chat format luamemo can't write),
+-- 2 = unknown flag.
 
 local M = {}
 
@@ -64,6 +65,15 @@ function M.run(argv)
     io.write(string.format("  language model: %s\n", model
         and (llm.basename(lm.config) .. (llm.available(lm.config) and "" or "  (not loadable here: memo gguf status)"))
         or "none (MEMO_GEN_MODEL unset)"))
+    -- The chat format its prompts are written in (read from the model's template without loading its weights): with
+    -- none it can write, every generative feature fails (FAIL below); an old runtime's guess is a WARN.
+    local format_fail, format_warn, same_warn
+    if model and llm.available(lm.config) then
+        local markup, how, mark = require("luamemo.sensing.generate").format(lm.config)
+        io.write(string.format("    format:       %s\n", markup and (markup .. "  (" .. how .. ")") or how))
+        if mark == "assumed" then format_warn = "language model format: " .. how
+        elseif not markup and mark ~= "unchecked" then format_fail = "language model format: " .. how end
+    end
     local maintenance = require("luamemo.maintenance")
     io.write(string.format("    summarizer:   %s  (MEMO_SUMMARIZER_ADAPTER=%s)%s\n",
         require("luamemo.summarizers._common").adapter_name(lm.config), tostring(lm.config.summarizer_adapter or "noop"),
@@ -80,11 +90,19 @@ function M.run(argv)
         maintenance.background() and "in the background (memo maintain)" or "inside the write that makes it due",
         last and ("; last run " .. last) or "; no run logged yet"))
     local settings = require("luamemo.settings")
-    io.write(string.format("    same memory:  dedup %.2f · miss %.2f · merge %.2f · reinforce %.2f\n",
-        settings.same_memory(lm.config),
+    -- where "the same memory" comes from (settings.same_memory says): the setting, the value measured for this
+    -- embedder, or neither (a warning)
+    local same, from = settings.same_memory(lm.config)
+    local same_from = type(from) == "table" and ("measured for " .. from.name) or from
+    if not same_from then
+        same_warn = ("the same-memory threshold was never measured for this embedder: %.2f is a guess — measure it "
+            .. "(eval/clustering_probe.lua, in a checkout) or set MEMO_DEDUP_THRESHOLD"):format(same)
+    end
+    io.write(string.format("    same memory:  dedup %.2f · miss %.2f · merge %.2f · reinforce %.2f  (%s)\n",
+        same,
         settings.same_memory(lm.config, "miss_threshold"),
         settings.same_memory(lm.config, "consolidate_threshold"),
-        settings.same_memory(lm.config, "consolidate_reinforce_threshold")))
+        settings.same_memory(lm.config, "consolidate_reinforce_threshold"), same_from or "unmeasured"))
     for _, l in ipairs(require("luamemo.feedback").status_lines(lm.config)) do io.write(l, "\n") end
     io.write("\n")
 
@@ -114,8 +132,14 @@ function M.run(argv)
         io.write("[FAIL] " .. shim_why .. "\n")
         exit_code = 1
     end
+    if format_fail then
+        io.write("[FAIL] " .. format_fail .. "\n")
+        exit_code = 1
+    end
+    if format_warn then io.write("[WARN] " .. format_warn .. "\n") end
+    if same_warn then io.write("[WARN] " .. same_warn .. "\n") end
     if #stats.warnings == 0 then
-        if not shim_why then io.write("[OK] No issues detected.\n") end
+        if exit_code == 0 and not format_warn and not same_warn then io.write("[OK] No issues detected.\n") end
     else
         for _, w in ipairs(stats.warnings) do
             io.write("[WARN] " .. w .. "\n")

@@ -226,6 +226,78 @@ section("useful, summary lost the facts: correct, grace again, then delete", fun
     check("at the next review the summary holds its facts: deleted", again.deleted == 1 and row(ids[1]) == nil, json.encode(again))
 end)
 
+section("D14: a model's summary never deletes a decision or an important memory, and a flipped negation is corrected", function()
+    local scope = "repo:fold-d14"
+    local function one(kind, importance, body)
+        return assert(store.write({ scope = scope, kind = kind, title = kind .. " " .. importance, body = body,
+            importance = importance, dedup_strategy = "append" })).id
+    end
+    local dec = one("decision", 1, "Use port 8081 for staging (decided 2026-11-20).")
+    local imp = one("note", 4, "The release key lives in vault path secret/release_v2.")
+    local plain = one("note", 0.3, "The cache TTL is 300 seconds.")
+    local by_model = { summarizer = "gguf", model = "gemma-4-E4B-it-Q4_0.gguf" }
+    assert(store.replace_with_summary({ dec, imp, plain }, { scope = scope, title = "Ops notes", metadata = by_model,
+        body = "Staging uses port 8081 (decided 2026-11-20). The release key is at secret/release_v2. Cache TTL 300 seconds." }))
+    advance(31)
+    local res = fold.run(scope)
+    check("covered and not useful: the decision and the importance-4 note are held, the ordinary note deleted",
+        res.held == 2 and res.deleted == 1 and row(plain) == nil and row(dec) and row(imp), json.encode(res))
+    local r = rec(dec)
+    check("… still archived (tier 0, hidden), its review a grace period later, no correction counted",
+        row(dec).tier == 0 and r.reviews == 0 and r.review_at - (base + offset) == 30 * DAY, json.encode(r))
+    local held_logged = false
+    for _, l in ipairs(log_lines()) do if l.memory == dec and l.decision == "hold" then held_logged = true end end
+    check("… and the hold is logged with its reason", held_logged)
+    check("memo maintain's report names the held ones", require("luamemo.cli.maintain")._review_text
+        and require("luamemo.cli.maintain")._review_text(res):find("2 held", 1, true) ~= nil)
+
+    -- at the edge, a summary that does not say who wrote it, the dry run, and the maintenance log's count
+    local scopeE = "repo:fold-d14-edges"
+    local e3 = assert(store.write({ scope = scopeE, kind = "note", title = "imp 3", body = "Port 8081 is staging's.",
+        importance = 3, dedup_strategy = "append" })).id
+    local e29 = assert(store.write({ scope = scopeE, kind = "note", title = "imp 2.9", body = "Port 8082 is staging's.",
+        importance = 2.9, dedup_strategy = "append" })).id
+    local ed = assert(store.write({ scope = scopeE, kind = "decision", title = "dec", body = "Use port 8083 for staging.",
+        importance = 1, dedup_strategy = "append" })).id
+    assert(store.replace_with_summary({ e3, e29 }, { scope = scopeE, title = "Ports", metadata = by_model,
+        body = "Port 8081 is staging's. Port 8082 is staging's." }))
+    assert(store.replace_with_summary({ ed }, { scope = scopeE, title = "Decision", body = "Use port 8083 for staging." }))   -- (no metadata)
+    advance(31)
+    local dry = fold.run(scopeE, { dry_run = true })
+    check("the dry run says what the review will do: the importance-3 note and the decision held, 2.9 deleted",
+        dry.held == 2 and dry.deleted == 1 and row(e3) and row(e29) and row(ed), json.encode(dry))
+    local maintenance = require("luamemo.maintenance")
+    local real = H.with(maintenance, "local_model", function() return true end, maintenance.run, scopeE, { review = true })
+    local logged
+    for _, l in ipairs(log_lines()) do if l.run == "maintain" and l.scope == scopeE then logged = l end end
+    check("the real review (memo maintain) holds the same two, deletes 2.9 — and its log line counts the held",
+        real.review and real.review.held == 2 and real.review.deleted == 1 and row(e3) and row(ed) and row(e29) == nil
+        and logged and logged.held == 2, json.encode({ real.review, logged }))
+
+    -- the same memories on the noop summarizer's joined text: no model in between, deleted as before
+    local scope2 = "repo:fold-d14-noop"
+    local d2 = assert(store.write({ scope = scope2, kind = "decision", title = "decision", body = "Use port 8081 for staging.",
+        importance = 1, dedup_strategy = "append" })).id
+    assert(store.replace_with_summary({ d2 }, { scope = scope2, title = "joined", body = "Use port 8081 for staging.",
+        metadata = { summarizer = "noop" } }))
+    advance(31)
+    local r2 = fold.run(scope2)
+    check("on the noop summary a covered decision is deleted, as before", r2.deleted == 1 and row(d2) == nil, json.encode(r2))
+
+    -- a reversal: the original's negation dropped — corrected (the original's sentence added), never useful or not
+    local scope3 = "repo:fold-d14-flip"
+    local n3 = assert(store.write({ scope = scope3, title = "sigmoid", importance = 0.3, dedup_strategy = "append",
+        body = "The escalation sigmoid never hits 1.0, so importance cannot run away." })).id
+    local s3 = assert(store.replace_with_summary({ n3 }, { scope = scope3, title = "Escalation", metadata = by_model,
+        body = "The escalation sigmoid caps at 1.0." }))
+    advance(31)
+    local r3 = fold.run(scope3)
+    local body3 = db.value("SELECT body FROM lm_memories WHERE id = ?", s3.id)
+    check("a summary that flipped the claim: the original is corrected, not deleted (it was never shown useful)",
+        r3.corrected == 1 and r3.deleted == 0 and row(n3), json.encode(r3))
+    check("… the summary now holds the original's own sentence", tostring(body3):find("never hits 1.0", 1, true) ~= nil, body3)
+end)
+
 section("the summary was marked wrong: correct; past the limit: restored", function()
     local scope = "repo:fold-d"
     local ids = seed(scope, { ORIGINALS[1] })
@@ -325,6 +397,56 @@ section("the pure parts and the code index", function()
         d(ev({ target_flawed = true })) == "correct" and d(ev({ target_flawed = true, reviews = 2 })) == "restore")
     check("decide: summary gone → restore (raw: only if useful)", d(ev({ target_missing = true })) == "restore"
         and d(ev({ target_missing = true, raw = true })) == "delete" and d(ev({ target_missing = true, raw = true, useful = true })) == "restore")
+    -- The hole D14 closes (plan Phase 3.3, P6): coverage counted salient tokens only, so a summary that keeps them and
+    -- flips the claim covered its original fully, and the review deleted the original — useful or not — 30 days later.
+    -- E10's sample 1 (natural-language time queries "not supported"), and gemma-4 E4B's batch 2 of real notes.
+    local orig = "store.search_v2 does not support natural-language time queries. Pass since_us as an epoch."
+    local flipped_text = "store.search_v2 supports natural-language time queries. Pass since_us as an epoch."
+    local fcov, fmissing, fflipped = fold.coverage(orig, flipped_text)
+    check("a summary that drops the original's negation: the token is flipped and counts as missing (coverage below 1)",
+        fcov == 0.5 and #fflipped == 1 and fflipped[1] == "store.search_v2" and fmissing[1] == "store.search_v2",
+        fcov .. " " .. json.encode(fflipped))
+    local _, _, f2 = fold.coverage("The escalation sigmoid never hits 1.0, so importance cannot run away.",
+        "Decisions include an escalation sigmoid that caps at 1.0.")
+    check("gemma-4's reversal of a real note: never hits 1.0 → caps at 1.0", #f2 == 1 and f2[1] == "1.0", json.encode(f2))
+    local _, _, f3 = fold.coverage("The cache isn't shared with tenant_id.", "The cache is shared with tenant_id.")
+    local _, _, f4 = fold.coverage("The cache isn’t shared with tenant_id.", "The cache is shared with tenant_id.")
+    check("a dropped contraction (isn't, isn’t) is a flip too", #f3 == 1 and f3[1] == "tenant_id" and #f4 == 1,
+        json.encode({ f3, f4 }))
+    -- the window (fold.NEGATION_WINDOW, 4 words): at 4 a flip, at 5 not
+    local _, _, w4 = fold.coverage("Never call the old store.search_v2.", "Call store.search_v2.")
+    local _, _, w5 = fold.coverage("Never call the old shared store.search_v2.", "Call store.search_v2.")
+    check("a negation 4 words from the token turns it around; 5 words away it does not (the window is 4)",
+        #w4 == 1 and #w5 == 0 and fold.NEGATION_WINDOW == 4, json.encode({ w4, w5 }))
+    local missed = {}
+    for _, w in ipairs({ "no", "not", "never", "without", "cannot", "neither", "nor", "none", "nothing", "nowhere" }) do
+        local _, _, f = fold.coverage("Keys are " .. w .. " shared with tenant_id.", "Keys are shared with tenant_id.")
+        if #f ~= 1 then missed[#missed + 1] = w end
+    end
+    check("every negation word, dropped, is a flip", #missed == 0, table.concat(missed, ", "))
+    for label, pair in pairs({
+        ["the negation kept"] = { "The sigmoid never hits 1.0.", "It does not exceed 1.0." },
+        ["a contraction kept"] = { "The cache isn't shared with tenant_id.", "tenant_id doesn't share the cache." },
+        ["the original says it both ways"] = { "v2.1 is not on Windows. v2.1 runs on Linux.", "v2.1 runs on Linux." },
+        ["nothing negated"] = { "The port moved to 8081.", "Port 8081." },
+        -- (real notes: a negation in the sentence but not near the token — 9 of 40 were false alarms sentence-wide)
+        ["the negation is far from the token"] = { "Nothing else is needed to set the whole project up: just run gguf_ffi.",
+                                                   "Run gguf_ffi." },
+        ["Markdown bold hid a sentence's end"] = { "**Uses secrets without seeing them.** API keys are stored encrypted.",
+                                                  "API keys are stored encrypted." },
+    }) do
+        local _, _, f = fold.coverage(pair[1], pair[2])
+        check("no flip when " .. label, #f == 0, json.encode(f))
+    end
+    check("decide: a flipped negation → correct, useful or not; at the corrections' limit → restore",
+        d(ev({ coverage = fcov, flipped = fflipped })) == "correct" and d(ev({ coverage = fcov, flipped = fflipped, useful = true })) == "correct"
+        and d(ev({ coverage = fcov, flipped = fflipped, reviews = 2 })) == "restore")
+    check("decide: a decision / an important memory on a model's summary → hold, never delete (useful or not)",
+        d(ev({ protected = true, model_made = true })) == "hold" and d(ev({ protected = true, model_made = true, useful = true })) == "hold")
+    check("decide: … but on the noop summary (the joined text) → delete, as before; an ordinary memory on a model's → delete",
+        d(ev({ protected = true, model_made = false })) == "delete" and d(ev({ model_made = true })) == "delete")
+    check("decide: a hold never stands in the way of a correction (a flip on a protected one is corrected)",
+        d(ev({ protected = true, model_made = true, flipped = fflipped, coverage = fcov })) == "correct")
     local s = fold._sentences("First one. See cache.lua for build_key! Third?\nFourth line")
     check("sentences: a dot inside cache.lua is not an end", #s == 4 and s[2] == "See cache.lua for build_key", json.encode(s))
     -- the code index is never reviewed, folded or selected
@@ -1107,7 +1229,8 @@ section("the digest: escalation of a cluster with mistakes, one consolidation pe
     check("MEMO_CONSOLIDATE_REINFORCE_THRESHOLD is the digest's too: at 0.05 the same fixture is reinforced, not escalated",
         d7.processed == 2 and visible(scope7) == 0 and folded(scope7) == 2, json.encode(d7))
     conf()
-    check("(the setting is put back)", require("luamemo.settings").same_memory(luamemo.config, "consolidate_reinforce_threshold") == 0.95)
+    check("(the setting is put back: the unset value)", require("luamemo.settings").same_memory(luamemo.config, "consolidate_reinforce_threshold")
+        == require("luamemo.settings").same_memory_default(luamemo.config))
     -- two topics with mistakes: both are escalated, not only the first (the consolidation makes an observation of each
     -- AFTER the escalation, so the order of the clusters does not decide)
     local scope6 = "repo:fold-g6"

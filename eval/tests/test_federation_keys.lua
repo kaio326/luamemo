@@ -92,8 +92,10 @@ check("public delete cannot remove an internal secret", not ok3 and e3 ~= nil, e
 local http = require("luamemo.http")
 local real, called = http.request, false
 http.request = function(...) called = true; return real(...) end
+-- (a public address, not a name: the SSRF guard resolves a name first, and a DNS hiccup once failed this check
+-- with "cannot resolve example.com" before the secret was looked at)
 local body, e4 = secrets.execute_with_secret("luamemo.identity.dev",
-    { url = "https://example.com/?k={secret}" })
+    { url = "https://1.1.1.1/?k={secret}" })
 http.request = real
 check("execute_with_secret refuses an internal secret", body == nil and tostring(e4):find("internal", 1, true), e4)
 check("… before any network request", called == false)

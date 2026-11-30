@@ -12,7 +12,11 @@
 --   --scope S       the scope (default: the project's)
 --   --all           also every scope that has a review due
 --   --digest --summarize --review --learn   only those parts (none: all four)
---   --max-seconds N no part is started after N seconds (900), and the review stops there
+--   --max-seconds N no part is started after N seconds (900), and the review stops there; a language model's answer
+--                   in progress stops there too (a summary or an observation's wording cut short is never stored)
+--
+-- The in-process models compute with MEMO_MAINTAIN_THREADS threads (2) here, not MEMO_GGUF_THREADS; a run a write
+-- starts also runs at a lower priority (nice 10, luamemo.maintenance.spawn).
 --
 -- The time box is one for the whole run (MAX_SECONDS, 900, unless --max-seconds): when it runs out before every scope was
 -- reached, the rest are left for the next run and by hand it says "time box over: N scopes left for the next run".
@@ -42,8 +46,11 @@ local function review_text(r, digest_ran)
     if not r then return digest_ran and "with the digest" or "—" end   -- (a digest ends with the review)
     if r.error then return "failed" end
     local kept = (r.kept or 0) > 0 and (", %d kept"):format(r.kept) or ""
-    return ("%d reviewed (%d deleted, %d corrected, %d restored%s)"):format(r.reviewed or 0, r.deleted or 0, r.corrected or 0, r.restored or 0, kept)
+    local held = (r.held or 0) > 0 and (", %d held"):format(r.held) or ""
+    return ("%d reviewed (%d deleted, %d corrected, %d restored%s%s)"):format(r.reviewed or 0, r.deleted or 0, r.corrected or 0,
+        r.restored or 0, kept, held)
 end
+M._review_text = review_text   -- (tests)
 local function learn_text(l)
     if l.error then return "failed: " .. tostring(l.error) end
     if l.decision then return l.decision .. (l.reason and (" — " .. tostring(l.reason)) or "") end
@@ -94,6 +101,9 @@ function M.run(argv)
     local ok, err = pcall(function()
         -- (no_embed: no embedder probe — most runs find nothing to do, and the model loads when something needs it)
         local lm = require("luamemo.cli._common").setup_or_die(die, { no_embed = true })
+        -- Background work computes with fewer threads (MEMO_MAINTAIN_THREADS, 2) than the foreground's
+        -- MEMO_GGUF_THREADS; every module reads this one config table, and the models load later, when needed.
+        lm.config.gguf_threads = lm.config.maintain_threads
         local maintenance = require("luamemo.maintenance")
         local locked, cannot = maintenance.lock()
         if not locked then

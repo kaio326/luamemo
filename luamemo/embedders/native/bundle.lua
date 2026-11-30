@@ -89,18 +89,18 @@ function M.install(version, opts)
     say("downloading " .. b.url)
     -- HTTPS only (file:// only when a test points M.REPO_URL at a local directory).
     local proto = b.url:match("^file://") and "=file" or "=https"
-    local ok = os.execute(("curl -fsSL --proto %s --tlsv1.2 --retry 2 -o %s %s"):format(
-        shq(proto), shq(tmp), shq(b.url)))
-    if ok ~= 0 and ok ~= true then os.remove(tmp); return nil, "download failed: " .. b.url end
+    local ok = util.exec_ok(os.execute(("curl -fsSL --proto %s --tlsv1.2 --retry 2 -o %s %s"):format(
+        shq(proto), shq(tmp), shq(b.url))))
+    if not ok then os.remove(tmp); return nil, "download failed: " .. b.url end
     local got = sha256(tmp)
     if got ~= b.sha256 then
         os.remove(tmp)
         return nil, ("the download doesn't match the checksum this release ships (got %s, want %s) — "
             .. "not installed"):format(got ~= "" and got or "?", b.sha256)
     end
-    local tok = os.execute(("tar -xzf %s -C %s"):format(shq(tmp), shq(b.dir)))
+    local tok = util.exec_ok(os.execute(("tar -xzf %s -C %s"):format(shq(tmp), shq(b.dir))))
     os.remove(tmp)
-    if tok ~= 0 and tok ~= true then return nil, "unpacking failed" end
+    if not tok then return nil, "unpacking failed" end
     if not M.loads(b.shim) then return nil, "the prebuilt runtime doesn't load on this machine: " .. b.shim end
     return b.shim
 end

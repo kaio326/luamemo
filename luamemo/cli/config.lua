@@ -136,6 +136,9 @@ end
 function M.markdown()
     local out, group = {}, nil
     local function w(s) out[#out + 1] = s end
+    -- (a default is what a default install runs with: its embedder resolved — hash — so a value implied per
+    -- embedder, such as the same-memory threshold, shows hash's, not the one for an embedder nobody measured)
+    local base = { embedder_local = settings.implied(settings.get("MEMO_EMBEDDER"), {}) }
     for _, e in ipairs(settings.LIST) do
         if e.group ~= group then
             group = e.group
@@ -143,7 +146,7 @@ function M.markdown()
             w("### " .. (GROUP_TITLES[group] or group)); w("")
             w("| Setting | Accepts | Default | Meaning |"); w("|---|---|---|---|")
         end
-        local d = settings.implied(e, {})
+        local d = settings.implied(e, base)
         local notes = { cell(e.doc) }
         if e.reembed then notes[#notes + 1] = "Changing it: `memo reembed --all`." end
         if e.strict then notes[#notes + 1] = "An invalid value stops luamemo (it is never ignored)." end

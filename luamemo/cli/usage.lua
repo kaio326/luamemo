@@ -185,6 +185,12 @@ local function text(r)
         put(("confirmed useful: %d · first in the results %.0f %% · in the first three %.0f %% · in the first ten %.0f %% · "
             .. "not in the latest search %.0f %% · MRR %s"):format(c.n, pct(c.rank1, c.n), pct(c.top3, c.n), pct(c.top10, c.n),
             pct(c.unseen, c.n), c.mrr and ("%.2f"):format(c.mrr) or "—"))
+        -- (P8: a confirmation is resolved to the nearest memory by the embedder in use, and ranked in the search that
+        -- offered it — so these ranks are of memories that were found, by this embedder; they cannot say how often
+        -- search finds the right one, nor compare embedders)
+        put("  (ranks of the confirmed memories in the search that offered them: how high a found memory stood, not how "
+            .. "often search finds the right one; they cannot compare embedders or settings — a golden set of real "
+            .. "searches can: eval/golden_run.lua, in a checkout, eval/README.md)")
     else
         put("confirmed useful: none yet (praise and direct_command come from memory_sense)")
     end

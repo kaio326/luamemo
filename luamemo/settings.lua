@@ -94,6 +94,8 @@ S{ env = "MEMO_GGUF_NCTX", key = "gguf_n_ctx", type = "integer", min = 1, group 
    aliases = { "MEMO_GEMMA_NCTX" }, doc = "Context size of the in-process GGUF embedder (unset: the context the model was trained with, at most 8192 — EmbeddingGemma 2 reads 8K, EmbeddingGemma-300M 2K)." }
 S{ env = "MEMO_GGUF_NGL", key = "gguf_n_gpu", type = "integer", implied = 0, min = -1, group = "embedder",
    aliases = { "MEMO_GEMMA_NGL" }, doc = "GPU layers for the GGUF embedder: 0 CPU, N layers, -1 all." }
+S{ env = "MEMO_GGUF_THREADS", key = "gguf_threads", type = "integer", min = 1, group = "embedder",
+   doc = "CPU threads the in-process GGUF models (the embedder and the language model) compute with, in the foreground: a search, a write, memo sense (unset: llama.cpp's own choice). Background maintenance uses MEMO_MAINTAIN_THREADS instead." }
 S{ env = "MEMO_GGUF_SHIM", key = "gguf_shim_path", type = "string", group = "embedder",
    aliases = { "MEMO_GEMMA_SHIM" }, doc = "Path of the GGUF shim (default: the one gguf/build.sh makes, ~/.local/share/luamemo/native/gguf_shim.so; memo gguf install sets this)." }
 S{ env = "MEMO_CA_FILE", type = "string", group = "embedder", mcp_env = true,
@@ -113,8 +115,9 @@ S{ env = "MEMO_DEFAULT_DECAY_RATE", key = "default_decay_rate", type = "number",
    max = 1, group = "writes", doc = "Daily decay of a memory written without one (0: none)." }
 S{ env = "MEMO_DEDUP_ENABLED", key = "dedup_enabled", type = "boolean", default = true, group = "writes",
    doc = "Check each write for a near-identical memory in its scope." }
-S{ env = "MEMO_DEDUP_THRESHOLD", key = "dedup_threshold", type = "number", default = 0.95, min = 0, max = 1,
-   group = "writes", doc = "Similarity at which a write counts as a duplicate." }
+S{ env = "MEMO_DEDUP_THRESHOLD", key = "dedup_threshold", type = "number", min = 0, max = 1,
+   implied = function(cfg) return (M.same_memory_default(cfg)) end, group = "writes",
+   doc = "Similarity at which a write counts as a duplicate — and, unless their own settings are set, a miss, a group to merge and an observation to reinforce: one definition of \"the same memory\". Unset: the value measured for the embedder in use (hash 0.90, EmbeddingGemma 2 0.95), else 0.95 (memo doctor says when it is unmeasured)." }
 S{ env = "MEMO_DEDUP_STRATEGY", key = "dedup_strategy", type = "string", default = "update",
    values = { "update", "skip", "append" }, group = "writes",
    doc = "On a duplicate: update (merge into it), skip, or append (keep both)." }
@@ -203,9 +206,11 @@ S{ env = "MEMO_DIGEST_PROMOTE_TIER3_AT", key = "digest_promote_tier3_at", type =
 S{ env = "MEMO_MAINTENANCE_BACKGROUND", key = "maintenance_background", type = "boolean", default = true,
    group = "maintenance",
    doc = "The digest, scheduled summaries and the review of folded memories run in a separate background process (memo maintain), silent, started by the write that makes them due (and, for a review that is due or the usage log's prune, by the session brief, once a day). false: inside that write (a language model can stall it for a minute); the brief then starts nothing." }
+S{ env = "MEMO_MAINTAIN_THREADS", key = "maintain_threads", type = "integer", default = 2, min = 1, group = "maintenance",
+   doc = "CPU threads the in-process GGUF models compute with inside memo maintain (a summary, the digest's embeddings) — the background run a write starts, and one run by hand; the background run also has a lower priority (nice 10), so it never competes with the agent at full speed." }
 S{ env = "MEMO_FOLD_GRACE_DAYS", key = "fold_grace_days", type = "integer", default = 30, min = 0,
    group = "maintenance",
-   doc = "Days a memory folded into a summary or an observation is kept, hidden, before it is reviewed. Review: delete it if it was not shown useful or its facts are in the summary; correct the summary (and wait again) if not; restore it if what it was folded into is gone (raw conversation folded by the digest excepted: deleted unless it was ever useful). A deletion is recorded in the maintenance log first, and not made if that cannot be written." }
+   doc = "Days a memory folded into a summary or an observation is kept, hidden, before it is reviewed. Review: delete it if it was not shown useful or its facts are in the summary; correct the summary (and wait again) if not, or if the summary drops a negation the original holds (useful or not); a decision, or a memory of importance 3 or more, on a language model's summary is held instead of deleted (kept hidden, held again at each review until its summary is marked wrong or gone); restore it if what it was folded into is gone (raw conversation folded by the digest excepted: deleted unless it was ever useful). A deletion is recorded in the maintenance log first, and not made if that cannot be written." }
 S{ env = "MEMO_FOLD_MAX_REVIEWS", key = "fold_max_reviews", type = "integer", default = 2, min = 0,
    group = "maintenance",
    doc = "Corrections of the summary one folded memory may cause; past this it is restored instead of deleted." }
@@ -223,13 +228,13 @@ S{ env = "MEMO_DIGEST_ESCALATE_ALPHA", key = "digest_escalate_alpha", type = "nu
 S{ env = "MEMO_DIGEST_IDLE_SECONDS", key = "digest_idle_seconds", type = "integer", default = 1800, min = 0,
    group = "maintenance", doc = "Not used any more (0.5.2): the digest runs from a write, at most once per MEMO_AUTO_DIGEST_INTERVAL, and from memo maintain — never because a scope has gone quiet. Kept so a config that sets it still loads." }
 S{ env = "MEMO_CONSOLIDATE_THRESHOLD", key = "consolidate_threshold", type = "number", min = 0, max = 1,
-   implied = function(cfg) return M.same_memory(cfg) end, group = "maintenance",
+   implied = function(cfg) return (M.same_memory(cfg)) end, group = "maintenance",
    doc = "Similarity at which memories are grouped into an observation, and at which memo consolidate treats two as duplicates (unset: the dedup threshold). The digest groups its tier-0 notes at it too: which group is escalated for its mistakes, which notes are archived together (memo digest --threshold overrides that grouping only)." }
 S{ env = "MEMO_CONSOLIDATE_MAX_GROUP", key = "consolidate_max_group", type = "integer", default = 8, min = 0,
    group = "maintenance",
    doc = "memo consolidate never merges a group of near-duplicates larger than this (a long chain of similar memories is not one memory); it is only reported. 0: no limit." }
 S{ env = "MEMO_CONSOLIDATE_REINFORCE_THRESHOLD", key = "consolidate_reinforce_threshold", type = "number",
-   min = 0, max = 1, implied = function(cfg) return M.same_memory(cfg) end, group = "maintenance",
+   min = 0, max = 1, implied = function(cfg) return (M.same_memory(cfg)) end, group = "maintenance",
    doc = "Similarity at which a group reinforces an existing observation — and so, in the digest, is not escalated for its mistakes but reinforced into it (unset: the dedup threshold; measured, 0.75 matched 99.5 % of unrelated memories)." }
 S{ env = "MEMO_CONSOLIDATE_LOG_ERRORS", key = "consolidate_log_errors", type = "boolean", default = false,
    group = "maintenance", doc = "Report, in the consolidation's result (and the digest's errors), a summarizer that failed for a cluster: its observation then falls back to the best member's text." }
@@ -251,10 +256,12 @@ S{ env = "MEMO_FEEDBACK_ENABLED", key = "feedback_enabled", type = "boolean", de
 S{ env = "MEMO_FEEDBACK_RETENTION_DAYS", key = "feedback_retention_days", type = "integer", default = 90, min = 0, group = "learning",
    doc = "How long the usage log keeps a search, in days (0: forever). Past it, a search stays only if a reinforcement labels it (it is the newest search offering that memory in the 10 minutes before a praise, direct command, mistake or miss) — that is what the learned reranker trains on — and so does a row adopted from an organization. A folded memory counts as shown useful (MEMO_FOLD_USEFUL_OFFERS) only by the searches still in the log: keep this above the longer of MEMO_FOLD_GRACE_DAYS and MEMO_DIGEST_GRACE_DAYS." }
 S{ env = "MEMO_MISS_THRESHOLD", key = "miss_threshold", type = "number", min = 0, max = 1,
-   implied = function(cfg) return M.same_memory(cfg) end, group = "learning",
+   implied = function(cfg) return (M.same_memory(cfg)) end, group = "learning",
    doc = "Similarity at which a new write reveals a memory a search missed (unset: the dedup threshold — one definition of \"the same memory\")." }
 S{ env = "MEMO_GEN_MODEL", key = "gen_model", type = "string", group = "learning",
    doc = "GGUF instruct model, in-process, for every generative feature: memo sense --generative, the scheduled summaries (MEMO_SUMMARIZER_ADAPTER=auto), consolidate's merge and the wording of the digest's observations." }
+S{ env = "MEMO_GEN_MARKUP", key = "gen_markup", type = "string", values = { "gemma4", "gemma", "chatml" }, group = "learning",
+   doc = "Chat format of the language model's turns: gemma4 (<|turn>), gemma (Gemma 1–3's <start_of_turn>) or chatml (<|im_start|>). Unset: read from the chat template the model ships; a model with none, or one in another format, gets no prompt until this is set (memo doctor shows what was found). Set, no template is read: a ChatML model's default system turn is then not sent — leave it unset for a model whose template names its format." }
 S{ env = "MEMO_GEN_NCTX", key = "gen_n_ctx", type = "integer", implied = 4096, min = 1, group = "learning",
    doc = "Context size of the generative model." }
 S{ env = "MEMO_GEN_NGL", key = "gen_n_gpu", type = "integer", implied = 0, min = -1, group = "learning",
@@ -366,16 +373,63 @@ function M.defaults()
     return cfg
 end
 
---- The similarity at which two texts count as THE SAME MEMORY: the dedup threshold. Everything that asks that
+-- "The same memory", measured per embedder: one definition — the lowest threshold at which a distinct memory is
+-- wrongly matched at most 1 % of the time while a near-duplicate and a snapshot (what the session hooks save as a
+-- conversation grows) are each found at least 95 % of the time, by eval/clustering_probe.lua on the real notes of
+-- the benchmark corpus — and the value it gave for each embedder measured so far. A new embedder is measured the
+-- same way and added here; until then it gets SAME_MEMORY_UNMEASURED, and memo doctor says so.
+M.SAME_MEMORY = {
+    { name = "hash", value = 0.90, match = function(cfg) return cfg.embedder_local == "hash" end,
+      measured = "2026-11-27: 0.7 % wrongly matched, near-duplicates 100 %, snapshots 97.8 % (at 0.95: snapshots 51 %)" },
+    { name = "EmbeddingGemma 2 (gguf_ffi)", value = 0.95,
+      match = function(cfg)
+          if cfg.embedder_local ~= "gguf_ffi" then return false end
+          local file = tostring(M.gguf_model(cfg) or ""):lower():match("([^/]*)$") or ""
+          return file:find("^embeddinggemma%-2") ~= nil
+      end,
+      measured = "2026-10-25, again 2026-11-27: 0.7 % wrongly matched, near-duplicates 100 %, snapshots 100 %" },
+}
+M.SAME_MEMORY_UNMEASURED = 0.95
+
+--- The in-process GGUF embedder's model file → path | nil: cfg.embedder_model (what the CLI sets), cfg.gguf_model,
+--- else MEMO_GGUF_MODEL or its older name MEMO_GEMMA_MODEL from the environment (a hand-built config). The one rule
+--- the embedder, its prompts, the same-memory table, the embedding-space signature and memo embed use.
+function M.gguf_model(cfg)
+    local function set(v) return v ~= nil and v ~= "" and v or nil end
+    cfg = cfg or {}
+    return set(cfg.embedder_model) or set(cfg.gguf_model) or set(os.getenv("MEMO_GGUF_MODEL"))
+        or set(os.getenv("MEMO_GEMMA_MODEL"))
+end
+
+--- The measured "same memory" threshold of the embedder `cfg` names → value, its SAME_MEMORY entry | nil (unmeasured).
+function M.measured_same_memory(cfg)
+    for _, e in ipairs(M.SAME_MEMORY) do
+        if e.match(cfg or {}) then return e.value, e end
+    end
+end
+
+--- What MEMO_DEDUP_THRESHOLD means when it is unset → the measured value and its SAME_MEMORY entry, else
+--- SAME_MEMORY_UNMEASURED and nil. (Its implied value: never the setting itself, or a value set to anything would read
+--- as "the default".)
+function M.same_memory_default(cfg)
+    local measured, entry = M.measured_same_memory(cfg)
+    if measured then return measured, entry end
+    return M.SAME_MEMORY_UNMEASURED, nil
+end
+
+--- The similarity at which two texts count as THE SAME MEMORY: the dedup threshold (MEMO_DEDUP_THRESHOLD), else the
+--- value measured for the embedder in use (M.SAME_MEMORY), else SAME_MEMORY_UNMEASURED. Everything that asks that
 --- question — a duplicate write, a miss, a group to merge, an observation to reinforce — takes it from here
 --- unless its own setting (`key`, e.g. "miss_threshold") is set, so changing the one changes them all.
+--- → value, from: the setting that gave it (its MEMO_ name), the SAME_MEMORY entry it was measured as, or nil
+--- (unmeasured: SAME_MEMORY_UNMEASURED) — what memo doctor prints beside it.
 function M.same_memory(cfg, key)
     cfg = cfg or {}
     local own = key and tonumber(cfg[key])
-    if own then return own end
+    if own then return own, (BY[key] or {}).env or key end
     local dedup = tonumber(cfg.dedup_threshold)
-    if dedup then return dedup end
-    return BY.MEMO_DEDUP_THRESHOLD.default
+    if dedup then return dedup, "MEMO_DEDUP_THRESHOLD" end
+    return M.same_memory_default(cfg)
 end
 
 --- A setting by its config key: cfg's, else the setting's own default — for a module that is handed a hand-built
@@ -782,8 +836,8 @@ local function committed(path)
     local q = require("luamemo.util").shell_quote
     local dir, base = path:match("^(.*)/([^/]+)$")
     if not dir then dir, base = ".", path end
-    local r = os.execute(("git -C %s ls-files --error-unmatch -- %s >/dev/null 2>&1"):format(q(dir), q(base)))
-    return r == 0 or r == true
+    return require("luamemo.util").exec_ok(
+        os.execute(("git -C %s ls-files --error-unmatch -- %s >/dev/null 2>&1"):format(q(dir), q(base))))
 end
 
 --- May luamemo use the project settings file at `path`? → true | false, why | nil (no file).

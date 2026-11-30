@@ -31,7 +31,8 @@ end
 
 --- Run one summarisation cycle.
 -- @param opts table  optional: scope, dry_run, weight_threshold, retention_days,
---                   batch_size, max_batches
+--                   batch_size, max_batches, deadline (an os.time() the adapter's answer stops at; one cut
+--                   short is an error for its batch, which stays as it was)
 -- @return table  { batches = N, summarised = N, replaced_ids = {...}, errors = {...} }
 function M.run(opts)
     opts = opts or {}
@@ -63,7 +64,7 @@ function M.run(opts)
     }
 
     for _, batch in ipairs(batches) do
-        local sum, serr = adapter.summarize(batch.memories, cfg)
+        local sum, serr = adapter.summarize(batch.memories, cfg, { deadline = opts.deadline })
         if not sum then
             table.insert(result.errors, "scope=" .. batch.scope .. ": " .. tostring(serr))
         else

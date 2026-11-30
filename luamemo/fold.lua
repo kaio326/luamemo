@@ -18,9 +18,17 @@
 --                                                              unless it was ever useful (a memory folded
 --                                                              into a SUMMARY is always restored)
 --               the summary was marked wrong since folding   → correct
+--               the summary drops a negation the original
+--                 holds ("never hits 1.0" → "caps at 1.0":
+--                 coverage's polarity), useful or not        → correct
 --               the original was useful and the summary
 --                 kept less than MEMO_FOLD_MIN_COVERAGE of its
 --                 concrete tokens                            → correct
+--               a decision, or importance ≥ 3, and the
+--                 summary was written by a language model    → hold: still archived, reviewed again after another
+--                                                              grace — and held again, until its summary is marked
+--                                                              wrong or gone (never deleted on a model's summary
+--                                                              alone, D14; no command releases a hold yet)
 --               otherwise                                    → delete (recorded first in <database>.maintenance.log)
 --   correct   the facts the summary lost are added to it (the original's sentences that hold the missing tokens —
 --             no model, nothing invented), it is re-embedded, and the original goes back to grace with
@@ -138,22 +146,76 @@ function M.salient(text)
     return set
 end
 
---- The share of the original's salient tokens the target keeps → 0..1 (1 when it has none to lose), and the
---- missing ones (a list).
-function M.coverage(original, target)
-    local have, missing, n, kept = M.salient(target), {}, 0, 0
-    for tok in pairs(M.salient(original)) do
-        n = n + 1
-        if have[tok] then kept = kept + 1 else missing[#missing + 1] = tok end
+-- A negation: a whole word ("not", "never", "cannot" …) or a contraction ("isn't", "won’t").
+local NEGATIONS = { ["not"] = true, ["no"] = true, ["never"] = true, ["without"] = true, ["cannot"] = true,
+                    ["neither"] = true, ["nor"] = true, ["none"] = true, ["nothing"] = true, ["nowhere"] = true }
+local function is_negation(word)
+    local w = word:lower():gsub("\226\128\153", "'")   -- (’ as ')
+    return NEGATIONS[w:gsub("[^%a']", "")] or w:find("n't", 1, true) ~= nil
+end
+-- How near a negation must be to the token it turns around, in words: "never hits 1.0" (2), "does not support
+-- store.search_v2" (2), "isn't shared with tenant_id" (3). Sentence-wide it was too eager on real notes — 9 of 40
+-- originals folded by gemma-4 were flagged, every one a false alarm (README lines full of "no service", "never
+-- detected" far from the token): plan Phase 3.3.
+M.NEGATION_WINDOW = 4
+
+-- The salient tokens of a text, each with whether it is said negated (a negation within M.NEGATION_WINDOW words of
+-- it, in the same sentence) or plainly: { [token] = { plain, negated } }.
+local function polarity(text)
+    local out = {}
+    -- (Markdown's asterisks off first: "**Done without it.** API keys …" is two sentences, and the `**` after the full
+    -- stop hid its end from the splitter; an asterisk is never part of a salient token — an underscore can be, so
+    -- `_emphasis_` stays)
+    for _, s in ipairs(M._sentences((tostring(text or ""):gsub("%*+", "")))) do
+        local words, negs = {}, {}
+        for w in s:gmatch("%S+") do
+            words[#words + 1] = w
+            if is_negation(w) then negs[#negs + 1] = #words end
+        end
+        for i, w in ipairs(words) do
+            for tok in pairs(M.salient(w)) do
+                local near = false
+                for _, j in ipairs(negs) do if math.abs(i - j) <= M.NEGATION_WINDOW then near = true; break end end
+                local p = out[tok] or {}
+                if near then p.negated = true else p.plain = true end
+                out[tok] = p
+            end
+        end
     end
-    table.sort(missing)
-    return n > 0 and kept / n or 1, missing
+    return out
+end
+
+--- The share of the original's salient tokens the target keeps → 0..1 (1 when it has none to lose), the missing ones
+--- (a list), and the flipped ones (a list) — counted as missing too: a token the original states in a negated sentence
+--- ("the sigmoid never hits 1.0") that the target holds only in sentences without a negation ("caps at 1.0"). A summary
+--- can keep every token and say the opposite (plan Phase 3.3, D14); this sees the commonest way, a dropped negation.
+--- It is cheap and will miss things (a reversal with no salient token in it, a negation moved to another sentence),
+--- and a false alarm costs only a correction — the original's sentence added to the summary.
+function M.coverage(original, target)
+    local have, missing, flipped, n, kept = polarity(target), {}, {}, 0, 0
+    for tok, p in pairs(polarity(original)) do
+        n = n + 1
+        local t = have[tok]
+        if t and p.negated and not p.plain and not t.negated then
+            flipped[#flipped + 1] = tok
+            missing[#missing + 1] = tok
+        elseif t then kept = kept + 1
+        else missing[#missing + 1] = tok end
+    end
+    table.sort(missing); table.sort(flipped)
+    return n > 0 and kept / n or 1, missing, flipped
 end
 
 -- ── the decision (pure) ──────────────────────────────────────────────────────
 
 --- ev = { target_missing, raw (the original is conversation that was never a memory), target_flawed, useful,
----        coverage, reviews, max_reviews, min_coverage } → "delete" | "correct" | "restore", reason
+---        coverage, flipped (tokens coverage found negated in the original and not in the target), model_made (the
+---        target is a summary a language model wrote), protected (the original is a decision, or importance ≥ 3),
+---        reviews, max_reviews, min_coverage } → "delete" | "correct" | "restore" | "hold", reason
+--- (D14, owner 2026-11-27: a model can keep every fact and say the opposite — gemma-4 E4B did in 2 of 12 batches of
+--- real notes — so a summary that drops a negation is corrected whether or not the original was useful, and a decision
+--- or an important memory is never deleted on a model's summary alone: it is held — kept archived, hidden from search,
+--- and held again at each review until its summary is marked wrong or gone; no command releases a hold yet.)
 function M.decide(ev)
     if ev.target_missing then
         -- raw conversation with no observation that holds it: kept only if it ever helped; a summarized memory
@@ -163,10 +225,15 @@ function M.decide(ev)
     end
     local why
     if ev.target_flawed then why = "the summary was marked wrong"
+    elseif ev.flipped and #ev.flipped > 0 then
+        why = "the summary may say the opposite: it drops a negation the original holds (" .. table.concat(ev.flipped, ", ") .. ")"
     elseif ev.useful and ev.coverage < ev.min_coverage then why = "useful, and the summary kept only part of its facts" end
     if why then
         if ev.reviews >= ev.max_reviews then return "restore", why .. "; corrected " .. ev.reviews .. " times already" end
         return "correct", why
+    end
+    if ev.protected and ev.model_made then
+        return "hold", "a decision or an important memory is not deleted on a model's summary alone"
     end
     return "delete", ev.useful and "its facts are in the summary" or "not shown useful"
 end
@@ -280,10 +347,14 @@ local function target_of(row, rec)
         -- a record with no usable date cannot be checked, so it counts as gone: the original is given back)
         local into = tonumber(rec.into_id)
         if not into then return nil end
-        t, err = db.first("SELECT id, title, body FROM lm_memories WHERE id = ? AND scope = ? AND kind = 'summary' "
-            .. "AND created_at <= ? AND " .. M.not_folded_sql(), as_id(into), row.scope, tonumber(rec.folded_at) or 0)
+        t, err = db.first("SELECT id, title, body, json_extract(metadata, '$.summarizer') AS summarizer FROM lm_memories "
+            .. "WHERE id = ? AND scope = ? AND kind = 'summary' AND created_at <= ? AND " .. M.not_folded_sql(),
+            as_id(into), row.scope, tonumber(rec.folded_at) or 0)
         if err then return nil, err end
-        if t then return { kind = "summary", id = t.id, text = (t.title or "") .. " " .. (t.body or ""), body = t.body or "" } end
+        -- model_made: a language model wrote it — only the noop summarizer's joined text is not (a summary that does
+        -- not say counts as a model's: the safe side, for D14)
+        if t then return { kind = "summary", id = t.id, text = (t.title or "") .. " " .. (t.body or ""), body = t.body or "",
+                           model_made = t.summarizer ~= "noop" } end
         return nil
     end
     t, err = db.first("SELECT id, body FROM lm_observations WHERE scope = ? AND EXISTS (SELECT 1 FROM json_each(evidence_ids) "
@@ -335,7 +406,7 @@ local function sentences(text)
     end
     return out
 end
-M._sentences = sentences   -- (tests)
+M._sentences = sentences   -- (coverage's polarity, above, and the tests)
 
 -- The original's sentences that hold what the target lost, capped.
 local function missing_facts(original_body, missing)
@@ -484,23 +555,34 @@ local function delete(row, rec, entry)
     return "deleted"
 end
 
+--- Send the original back to grace (review_at a grace period from now), counted as a correction or not, and log the
+--- decision → true | nil, why. A correction and a hold end this way.
+local function regrace(row, rec, now, entry, counted)
+    local sets = { review_at = now + grace_us(rec.into_kind) }
+    if counted then sets.reviews = reviews_of(rec) + 1 end
+    local ok, why = set_fold(row, rec, sets)
+    if not ok then return nil, why end
+    M.log(entry)
+    return true
+end
+
 --- Add what the target lost to it and send the original back to grace → "corrected" | nil, why [, "restore"]
 local function correct(row, rec, target, missing, now, entry)
     local line, why = correction_line(row, target, missing)
     if not line then return nil, why, "restore" end
     local ok, err = correct_target(target, line)
     if not ok then return nil, err, "restore" end
-    local done, why_not = set_fold(row, rec, { review_at = now + grace_us(rec.into_kind), reviews = reviews_of(rec) + 1 })
+    local done, why_not = regrace(row, rec, now, entry, true)
     -- (the facts are in the target by now and stay there: the original just has not been marked as waiting again)
     if not done then return nil, "the target was corrected, but " .. why_not end
-    M.log(entry)
     return "corrected"
 end
 
-local BUCKET = { delete = "deleted", correct = "corrected" }   -- (the decision → what became of the original; a restore: restore_kind)
+local BUCKET = { delete = "deleted", correct = "corrected", hold = "held" }   -- (the decision → what became of the original; a restore: restore_kind)
+M.PROTECTED_IMPORTANCE = 3   -- (D14: from this importance, or a decision, a model's summary alone never deletes the original)
 
 --- Review one folded original: decide (M.decide) and act → what became of it: "deleted" | "corrected" | "restored" |
---- "kept" (with opts.dry_run: what would) | nil, why [, "log"] (the original was not changed: a lookup or a write
+--- "kept" | "held" (with opts.dry_run: what would) | nil, why [, "log"] (the original was not changed: a lookup or a write
 --- failed, the delete could not be recorded first, or another run had already reviewed it; a correction already
 --- written to its target stays — `why` says so; "log": the log is what failed, see `delete`).
 local function review_row(row, now, opts)
@@ -514,13 +596,15 @@ local function review_row(row, now, opts)
     local target, lookup_err = target_of(row, rec)   -- (nil, with no error: it is gone)
     if lookup_err then return nil, "the memory it was folded into could not be looked up (nothing done): " .. tostring(lookup_err) end
     local ev = evidence(row, rec, target)
-    local cov, missing = 1, {}
-    if target then cov, missing = M.coverage((row.title or "") .. " " .. (row.body or ""), target.text) end
+    local cov, missing, flipped = 1, {}, {}
+    if target then cov, missing, flipped = M.coverage((row.title or "") .. " " .. (row.body or ""), target.text) end
     local decision, why = M.decide({
         -- raw: conversation the digest folded into an observation. A tier-0 memory folded into a SUMMARY is not: if
         -- that summary is gone the memory is the only copy of its facts.
         target_missing = target == nil, raw = tier_before(rec) == 0 and rec.into_kind == "observation",
-        target_flawed = ev.target_flawed,
+        target_flawed = ev.target_flawed, flipped = flipped,
+        model_made = target and target.model_made or false,
+        protected = row.kind == "decision" or (tonumber(row.importance) or 0) >= M.PROTECTED_IMPORTANCE,
         useful = ev.useful, coverage = cov, reviews = reviews_of(rec),
         max_reviews = num("fold_max_reviews"), min_coverage = num("fold_min_coverage") })
     if opts.dry_run then
@@ -533,6 +617,12 @@ local function review_row(row, now, opts)
                     praise = ev.praise, offered = ev.offered, wrong = ev.wrong, reviews = reviews_of(rec) }
     -- (only a delete needs its line first: what a restore or a correction did is still there to see in the database)
     if decision == "delete" then return delete(row, rec, entry) end
+    if decision == "hold" then
+        -- archived as it is, and looked at again after another grace period; a hold is not a correction (no count)
+        local ok, err = regrace(row, rec, now, entry, false)
+        if not ok then return nil, err end
+        return "held"
+    end
     if decision == "correct" then
         local bucket, err, flag = correct(row, rec, target, missing, now, entry)
         if bucket or flag ~= "restore" then return bucket, err, flag end
@@ -545,7 +635,7 @@ local function review_row(row, now, opts)
     return kind
 end
 
---- Review the folded originals of `scope` that are due → { reviewed, deleted, corrected, restored, kept, errors,
+--- Review the folded originals of `scope` that are due → { reviewed, deleted, corrected, restored, kept, held, errors,
 --- skipped, partial }
 --- (errors: a list of what went wrong with a row, as text — a row that raised, a delete that could not be recorded;
 --- skipped: why the scope is not maintained, and nothing was done; partial: the deadline stopped the pass with rows
@@ -553,12 +643,12 @@ end
 --- opts: limit (200), deadline (os.time() to stop at), dry_run (decide and report, change nothing).
 function M.run(scope, opts)
     opts = opts or {}
-    local res = { reviewed = 0, deleted = 0, corrected = 0, restored = 0, kept = 0, errors = {} }
+    local res = { reviewed = 0, deleted = 0, corrected = 0, restored = 0, kept = 0, held = 0, errors = {} }
     res.skipped = policy.maintenance_skip(scope)
     if res.skipped then return res end
     local now = util.now_us()
     local due, p1, p2 = M.due_clause(now)
-    local rows, qerr = db.query("SELECT id, scope, kind, title, body, tier, metadata, consolidated_at FROM lm_memories "
+    local rows, qerr = db.query("SELECT id, scope, kind, title, body, tier, importance, metadata, consolidated_at FROM lm_memories "
         .. "WHERE scope = ? AND " .. due .. " ORDER BY consolidated_at LIMIT ?", scope, p1, p2, tonumber(opts.limit) or 200)
     if not rows then
         res.errors[1] = "the originals due for review could not be listed: " .. tostring(qerr)

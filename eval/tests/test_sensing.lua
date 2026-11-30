@@ -150,10 +150,11 @@ check("parse: NONE yields no signals",        #extract.parse("NONE") == 0)
 check("parse: empty yields no signals",       #extract.parse("") == 0)
 local md = extract.parse('**CORRECTION:** "we use pgmoon"')
 check("parse: tolerates markdown/quotes",     md[1] and md[1].text == "we use pgmoon", md[1] and md[1].text)
--- The prompt's turn markup follows the model: Gemma 4 (`<|turn>`), else Gemma 1–3.
-local p3, p4 = extract.build_prompt({ "hi" }), extract.build_prompt({ "hi" }, "gemma4")
-check("build_prompt: Gemma 1–3 markup by default",
+-- The prompt's turn markup is the one named (generate.markup reads it from the model; test_chat_format covers it).
+local p3, p4 = extract.build_prompt({ "hi" }, "gemma"), extract.build_prompt({ "hi" }, "gemma4")
+check("build_prompt: Gemma 1–3 markup",
     p3:find("^<start_of_turn>user\n") and p3:find("<end_of_turn>\n<start_of_turn>model\n$"))
+check("build_prompt: no format named is an error, not a guess", not pcall(extract.build_prompt, { "hi" }))
 check("build_prompt: Gemma 4 markup", p4:find("^<|turn>user\n") and p4:find("<turn|>\n<|turn>model\n$")
     and not p4:find("start_of_turn", 1, true))
 
@@ -163,9 +164,14 @@ header("Section 4 — generative sensor in-process (gated on MEMO_GEN_MODEL + Lu
 local generate = require("luamemo.sensing.generate")
 local gcfg = { gen_model = os.getenv("MEMO_GEN_MODEL"), gen_n_ctx = 2048, max_tokens = 160 }
 if generate.available(gcfg) then
-    local want = gcfg.gen_model:lower():find("gemma%-4") and "gemma4" or "gemma"
+    local low = gcfg.gen_model:lower()
+    local want = low:find("gemma%-4") and "gemma4" or low:find("smollm") and "chatml" or "gemma"
     check("generative: the markup is read from the model's chat template (" .. want .. ")",
         generate.markup(gcfg) == want, generate.markup(gcfg))
+    -- memo doctor's read (lmgen_template_of, no weights) says the same — unless this runtime predates it.
+    local fname, fhow, fmark = generate.format(gcfg)
+    check("generative: the read without the weights agrees (" .. tostring(fmark or fname) .. ")",
+        fmark == "unchecked" or fname == want, fhow)
     -- Precision guard — the property that MUST hold for a shared reinforcement signal:
     -- a neutral question yields NO generative signals (no hallucinated reinforcement).
     local neutral = extract.run({ { role = "user", text = "Can you show me where search is defined?" } }, gcfg)

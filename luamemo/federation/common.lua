@@ -27,7 +27,7 @@ function M.embedder_sig(cfg)
     if cfg.embedder_local then
         name = cfg.embedder_local
         if name == "gguf_ffi" then
-            local p = cfg.embedder_model or os.getenv("MEMO_GGUF_MODEL") or os.getenv("MEMO_GEMMA_MODEL") or ""
+            local p = require("luamemo.settings").gguf_model(cfg) or ""   -- (the embedder's own rule)
             model = p:match("[^/\\]+$") or p
         else
             model = cfg.embedder_model or ""

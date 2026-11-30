@@ -68,6 +68,11 @@ local decl = {
     lmgen_load             = "void * lmgen_load(const char * path, int n_ctx, int n_gpu_layers);",
     lmgen_complete         = "int lmgen_complete(void * handle, const char * prompt, char * out, int max_out, int max_tokens);",
     lmgen_chat_template    = "const char * lmgen_chat_template(void * handle);",
+    lmgen_template_of      = "int lmgen_template_of(const char * path, char * out, int max_out);",
+    lmgen_complete2        = "int lmgen_complete2(void * handle, const char * prompt, char * out, int max_out, int max_tokens, double deadline_epoch, int * stopped);",
+    lmgen_set_threads      = "void lmgen_set_threads(void * handle, int n, int n_batch);",
+    lmembed_set_threads    = "void lmembed_set_threads(void * handle, int n, int n_batch);",
+    lmrt_quiet             = "void lmrt_quiet(int on);",
     lmgen_free             = "void lmgen_free(void * handle);",
 }
 local names = {}

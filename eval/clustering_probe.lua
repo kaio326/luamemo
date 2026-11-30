@@ -1,6 +1,10 @@
 -- eval/clustering_probe.lua — what a similarity threshold means for the two ways luamemo groups memories.
 --
 --   MEMO_NO_MAINTENANCE=1 luajit eval/clustering_probe.lua --db bench-100k.db [--out probe.json] [--thresholds 0.75,0.8,0.85,0.9,0.95]
+--        [--embedder hash] [--min-chars 300] [--max-chars N]
+--
+-- --min-chars / --max-chars: which notes, by the length of their body (default: 300 characters and more — a short
+-- note is measured apart: with hash, two short notes that share most words lie close together).
 --
 -- memo consolidate groups by SINGLE LINK (store.find_clusters: A~B and B~C put A, B and C together even when A
 -- and C are nothing alike); the digest groups by PIVOT (util.cluster: a memory joins the first group whose first
@@ -11,13 +15,16 @@
 --     end) and a snapshot (its first three quarters — what the session hooks save as a conversation grows).
 -- Per threshold: groups, rows in a group, the largest group, how many groups mix different memories (false
 -- merges), and how many copies were grouped with their original (recall). Both clusterers run the real code on a
--- scratch database; the corpus is only read. The embedder is the corpus' own.
+-- scratch database; the corpus is only read. The embedder is the corpus' own — or, with --embedder hash, hash for every
+-- row (re-embedded here), which measures the threshold for that embedder on the same memories.
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
 local json = require("luamemo.json")
 local util = require("luamemo.util")
 
-local args = { db = nil, out = nil, thresholds = "0.75,0.8,0.85,0.9,0.95", scopes = "repo:luamemo,repo:portfolio" }
+local args = { db = nil, out = nil, thresholds = "0.75,0.8,0.85,0.9,0.95", scopes = "repo:luamemo,repo:portfolio", embedder = nil,
+               min_chars = 300, max_chars = 1e9 }
+local function usage_error(what) io.stderr:write("clustering_probe: " .. what .. " takes a number\n"); os.exit(2) end
 do
     local i = 1
     while i <= #arg do
@@ -26,6 +33,10 @@ do
         elseif a == "--out" then args.out = arg[i + 1]
         elseif a == "--thresholds" then args.thresholds = arg[i + 1]
         elseif a == "--scopes" then args.scopes = arg[i + 1]
+        elseif a == "--min-chars" then args.min_chars = tonumber(arg[i + 1]) or usage_error("--min-chars N")
+        elseif a == "--max-chars" then args.max_chars = tonumber(arg[i + 1]) or usage_error("--max-chars N")
+        elseif a == "--embedder" then args.embedder = arg[i + 1]
+            if args.embedder ~= "hash" then io.stderr:write("--embedder takes hash (unset: the corpus' own)\n"); os.exit(2) end
         else io.stderr:write("unknown arg: " .. tostring(a) .. "\n"); os.exit(2) end
         i = i + 2
     end
@@ -41,7 +52,8 @@ local src = assert(dbm.open(args.db, { readonly = true }))
 local originals = {}
 for scope in args.scopes:gmatch("[^,]+") do
     for _, r in ipairs(src.query("SELECT id, scope, kind, title, body, embedding FROM lm_memories WHERE scope = ? "
-        .. "AND embedding IS NOT NULL AND length(body) >= 300 ORDER BY id", scope) or {}) do
+        .. "AND embedding IS NOT NULL AND length(body) >= ? AND length(body) < ? ORDER BY id", scope,
+        args.min_chars, args.max_chars) or {}) do
         r.embedding = vectors.unpack(r.embedding)
         originals[#originals + 1] = r
     end
@@ -52,12 +64,21 @@ assert(#originals > 20, "too few memories in " .. args.scopes)
 -- a scratch database in the corpus' embedding space
 local scratch = os.tmpname(); os.remove(scratch)
 scratch = scratch .. "-probe.db"
-local setup = assert(require("corpus.build").embedder_from_meta(args.db, {}))
+local corpus = require("corpus.build")
+local setup = assert(args.embedder and corpus.embedder_setup({ embedder = args.embedder }) or corpus.embedder_from_meta(args.db, {}))
 setup.db, setup.skip_embed_probe, setup.dedup_enabled, setup.patterns_enabled = scratch, true, false, false
 local memory = require("luamemo")
 memory.setup(setup)
 local db = require("luamemo.db")
 local embed = require("luamemo.embed")
+-- --embedder: the same rows, every one re-embedded (as the copies are: title, newline, body) — only the embedder differs
+if args.embedder then
+    for i, o in ipairs(originals) do
+        o.embedding = assert(embed.embed(o.title .. "\n" .. o.body))
+        if i % 50 == 0 then io.stderr:write(("  re-embedded %d / %d\r"):format(i, #originals)) end
+    end
+    io.stderr:write("\n")
+end
 
 local SCOPE = "probe:clusters"
 local family = {}   -- memory id -> the original it belongs to

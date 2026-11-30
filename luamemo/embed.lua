@@ -142,7 +142,7 @@ function M.prompts(c)
         return { query = p.query, document = p.document, id = "custom:" .. util.djb2_hex(p.query .. "\0" .. p.document) }
     end
     if p ~= "auto" then return nil end
-    local model = (c.embedder_local == "gguf_ffi" and (c.embedder_model or os.getenv("MEMO_GGUF_MODEL") or "")
+    local model = (c.embedder_local == "gguf_ffi" and (require("luamemo.settings").gguf_model(c) or "")
         or (c.embedder_model or "")):lower()
     for _, a in ipairs(AUTO) do
         if (not a.local_embedder or a.local_embedder == c.embedder_local) and model:find(a.model) then
@@ -242,7 +242,7 @@ function M.inspect(text, opts)
     local name = cfg.embedder_local or cfg.embedder_adapter or "generic"
     local model = cfg.embedder_model
     if name == "gguf_ffi" then
-        local p = model or os.getenv("MEMO_GGUF_MODEL") or ""
+        local p = require("luamemo.settings").gguf_model(cfg) or ""   -- (the embedder's own rule)
         model = p:match("[^/\\]+$") or p
     end
     local out = { embedder = name, model = model, dim = #vec, truncated = truncated == true }

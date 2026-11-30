@@ -45,6 +45,22 @@ function M.summary_prompt(memories, body_clip)
     return table.concat(lines, "\n")
 end
 
+-- A title or body with no words in it: empty, or only dots and ellipses — the prompt's own `"..."` placeholders.
+local function empty_text(s)
+    return (s:gsub("%s", ""):gsub("%.", ""):gsub("\226\128\166", "")) == ""   -- (\226\128\166 is "…")
+end
+
+--- The summary a model's decoded answer holds → { title, body } | nil, why. A title and a body, both strings with
+--- words in them: a small model often answers with the prompt's own format line (`{ "title": "...", "body": "..." }`,
+--- 3 of 12 batches for SmolLM2-360M, plan Phase 3.1), and stored as a summary that placeholder would archive the memories it
+--- replaced and, holding none of their facts, get them deleted at the fold review. Every adapter checks with this.
+function M.summary_of(t)
+    if type(t) ~= "table" then return nil, "not a JSON object" end
+    if type(t.title) ~= "string" or type(t.body) ~= "string" then return nil, "no title and body strings" end
+    if empty_text(t.body) or empty_text(t.title) then return nil, "an empty title or body (the prompt's placeholder?)" end
+    return t
+end
+
 --- The adapter a config means: its summarizer_adapter, with `auto` resolved — the shared language model
 --- (MEMO_GEN_MODEL, luamemo.llm) when one is configured and the runtime loads, else noop. ONE place decides, so
 --- the summarizer, consolidate's merge and the digest's synthesis cannot disagree.

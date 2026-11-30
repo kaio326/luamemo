@@ -65,9 +65,9 @@ function M.summarize(memories, cfg)
     if type(content) ~= "string" then
         return nil, "openai.summarize: missing message.content"
     end
-    local parsed = json.decode(content)
-    if type(parsed) ~= "table" or not parsed.title or not parsed.body then
-        return nil, "openai.summarize: model output not valid JSON {title,body}"
+    local parsed, why = _common.summary_of(json.decode(content))
+    if not parsed then
+        return nil, "openai.summarize: model output is not a JSON {title, body} summary (" .. why .. ")"
     end
 
     return {

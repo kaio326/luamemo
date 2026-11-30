@@ -610,6 +610,13 @@ Twelve batches of six consecutive sections of real notes, through each backend w
 Neither wins on quality (Ollama keeps more and invents more). Either keeps a quarter or less of the concrete tokens of what
 it folds, which is why a folded memory is archived and reviewed before it is deleted, not deleted at once.
 
+No metric here sees a reversed meaning: `--read NAME` writes every batch's sources beside each summary, with a `Marks:`
+line, to `$XDG_DATA_HOME/luamemo/eval-data/summaries/NAME.md` (0600; the notes are the owner's) for a person to mark what
+is reversed or false. Read that way (plan Phase 3.3, 2026-11-27), gemma-4 E4B flipped a statement in 2 of 12 batches
+("the sigmoid never hits 1.0" became "caps at 1.0") while keeping every concrete token. The bench also prints the
+concrete tokens kept **per 100 characters** of summary: plain "keeps" rewards a longer summary. A model is prompted in
+its own chat format, read from its template, and the report names it.
+
 ### What a similarity threshold means (`eval/clustering_probe.lua`)
 
 `memo consolidate` groups memories by **single link** (A~B and B~C put all three together, however unlike A
@@ -648,12 +655,39 @@ memory"; the probe has duplicates and snapshots as ground truth, so it shows 0.7
 right topical value is.
 
 Both (they were the defaults when this was measured; since 0.5.2 every one of these thresholds follows the dedup
-threshold, 0.95) were far below the point where "similar" means "the same memory" for this embedder: the memories
+threshold — for this embedder 0.95, see below) were far below the point where "similar" means "the same memory" for this embedder: the memories
 of one project are all about the same things, so their cosines sit high, and from 0.95 up only the copies are
 grouped. The digest does not chain — its largest group at 0.80 is 36 — but it merges 467 of the 529 distinct
 memories into groups of different ones, and misses a fifth of the snapshots it should group. Read it with the
 caveat that these are documents of one project, not conversation transcripts (which are raw tier-0 rows and
 were not read); the measurement says how close a project's own texts sit, not how a real conversation splits.
+
+#### The value per embedder
+
+"The same memory" is one definition with a value measured per embedder (`settings.SAME_MEMORY`; `MEMO_DEDUP_THRESHOLD`,
+when set, wins): **the lowest threshold at which a distinct memory is wrongly matched at most 1 % of the time while a
+near-duplicate and a snapshot are each found at least 95 % of the time** — the probe prints that line under its
+table. Measured so far, on the same notes (plan Phase 3.5, 2026-11-27; 441 notes of 300 characters or more and 90
+copies):
+
+| embedder | t | wrongly matched | near-duplicate found | snapshot found | the value |
+|---|---|---|---|---|---|
+| EmbeddingGemma 2 (`gguf_ffi`) | 0.95 | 0.7 % | 100 % | 100 % | **0.95** |
+| hash | 0.95 | 0.5 % | 100 % | 51.1 % | |
+| hash | 0.90 | 0.7 % | 100 % | 97.8 % | **0.90** |
+
+Short notes (40–299 characters) are measured apart, with `--min-chars 40 --max-chars 300`: there no threshold meets the
+rule for either embedder (hash wrongly matches 1.2 % at every threshold — identical texts in the corpus — and finds
+88–94 % of the copies at 0.90 against 18–29 % at 0.95; EmbeddingGemma 2 wrongly matches 2.4 % at 0.95), and 0.90
+still serves hash better. An embedder with no entry gets 0.95 and `memo doctor` warns; to measure one:
+
+```bash
+MEMO_NO_MAINTENANCE=1 luajit eval/clustering_probe.lua --db bench-100k.db \
+    --thresholds 0.85,0.88,0.9,0.92,0.95,0.97      # the corpus' own embedder; --embedder hash re-embeds every row
+# --scopes repo:luamemo,repo:portfolio (the default: the notes of two projects) · --min-chars 300 · --max-chars N
+```
+
+and add its value to `settings.SAME_MEMORY` (with its match rule and what was measured).
 
 ## Notes
 

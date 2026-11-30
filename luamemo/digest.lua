@@ -386,7 +386,8 @@ end
 --   no_llm       — never ask a model for an observation's wording (maintenance sets it for a remote summarizer)
 --   threshold    — cosine at which the digest groups the tier-0 rows (which cluster is escalated, which rows are archived
 --                  together; not consolidate.process's own grouping). Default: MEMO_CONSOLIDATE_THRESHOLD, else the dedup threshold
---   deadline     — os.time() the review of folded memories at the end stops at (memo maintain's time box)
+--   deadline     — os.time() the review of folded memories at the end stops at (memo maintain's time box); a model
+--                  wording an observation stops there too (its answer cut short is not used)
 -- ---------------------------------------------------------------------------
 function M.run(scope, opts)
     scope = scope or ""
@@ -433,7 +434,7 @@ function M.run(scope, opts)
         -- observation could not be written or reinforced) is left unconsolidated by process, so c. archive — which takes
         -- only consolidated rows — leaves it too.
         _escalate_clusters(scope, plan)
-        local ok_c, c_res = pcall(consolidate.process, scope, { no_llm = opts.no_llm })
+        local ok_c, c_res = pcall(consolidate.process, scope, { no_llm = opts.no_llm, deadline = tonumber(opts.deadline) })
         local c_failed   -- what went wrong: the error it raised, or why it says it did nothing (nil: it ran)
         if not ok_c then c_failed = tostring(c_res) elseif c_res.failed then c_failed = c_res.failed end
         if c_failed then

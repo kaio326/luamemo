@@ -93,6 +93,7 @@ local INTERNAL = {   -- arguments no surface takes, with the reason
     skip_feedback     = "system searches (training, gating, evaluation) — not a retrieval anyone acted on",
     skip_observations = "internal searches that don't want observation rows appended",
     skip_temporal     = "internal searches that don't parse time expressions in the query",
+    deadline          = "memo maintain's own time box (--max-seconds) reaching a summary in progress (plan Phase 3.2; owner-approved internal, 2026-11-27)",
     until_            = "an alias of until",
     rerank_adapter    = "per-call override of MEMO_RERANK_ADAPTER (the setting reaches both surfaces)",
     rerank_url        = "per-call override of MEMO_RERANK_URL",

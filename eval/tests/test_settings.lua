@@ -707,7 +707,8 @@ local env_res2 = H.mcp(MENV .. " MEMO_DEDUP_THRESHOLD=0.7", { { "memory_status",
 local st3 = {}
 for _, s in ipairs((env_res2[1] or {}).settings or {}) do st3[s.name] = s end
 check("the client's environment wins over the project's file", (st2.MEMO_DEDUP_THRESHOLD or {}).value == "0.7"
-    and (st3.MEMO_DEDUP_THRESHOLD or {}).value == "0.7" and (st3.MEMO_DEDUP_THRESHOLD or {}).source == "environment")
+    and (st3.MEMO_DEDUP_THRESHOLD or {}).value == "0.7" and (st3.MEMO_DEDUP_THRESHOLD or {}).source == "environment",
+    json.encode({ st2.MEMO_DEDUP_THRESHOLD or "none", st3.MEMO_DEDUP_THRESHOLD or "none" }))
 
 -- calibrate: an HTTP embedder that refuses (no key configured) → how to give it one.
 local text = (slurp(proj .. "/.luamemorc") or ""):gsub("MEMO_EMBEDDER_HEADERS=[^\n]*\n", "")

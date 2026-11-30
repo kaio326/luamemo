@@ -65,17 +65,20 @@ local function turn_text(t)
     return t.text or t[1] or ""
 end
 
---- Build a Gemma instruct prompt from the relayed turns. markup: "gemma4" (Gemma 4's
---- `<|turn>` turns) or "gemma" (Gemma 1–3's `<start_of_turn>`; the default) —
---- luamemo.sensing.generate.markup reads it from the model's chat template.
-function M.build_prompt(turns, markup)
+--- The instruction and the relayed turns, before any chat markup (run wraps it with generate.prompt).
+function M.prompt_body(turns)
     local lines = {}
     for _, t in ipairs(turns) do
         local role = (type(t) == "table" and t.role == "assistant") and "ASSISTANT" or "USER"
         lines[#lines + 1] = role .. ": " .. turn_text(t)
     end
-    local body = INSTRUCTION .. "\n\nConversation:\n" .. table.concat(lines, "\n") .. "\n\nSignals:"
-    return generate.wrap(body, markup)
+    return INSTRUCTION .. "\n\nConversation:\n" .. table.concat(lines, "\n") .. "\n\nSignals:"
+end
+
+--- M.prompt_body in the chat format `markup` names, after the default system turn `system` when there is one
+--- (generate.wrap raises on an unknown format) — the prompt run sends, for a given format.
+function M.build_prompt(turns, markup, system)
+    return generate.wrap(M.prompt_body(turns), markup, system)
 end
 
 --- Parse the model completion into signal events (tolerant of markdown / quoting).
@@ -137,9 +140,13 @@ function M.run(turns, cfg)
     if not turns or #turns == 0 then return {} end
     if not generate.available(cfg) then return {} end
     local ok, res, err = pcall(function()
+        -- (the format first: with this release's runtime, which reads it from the file, a model luamemo can't prompt
+        -- is refused before its weights are loaded; an older runtime reads it from the loaded model)
+        local prompt, perr = generate.prompt(M.prompt_body(turns), cfg)
+        if not prompt then return {}, perr end
         local loaded, lerr = generate.load(cfg)
         if not loaded then return {}, lerr end
-        local text, gerr = generate.complete(M.build_prompt(turns, generate.markup(cfg)), cfg)
+        local text, gerr = generate.complete(prompt, cfg)
         if not text then return {}, gerr or "generation failed" end
         local raw  = M.parse(text)
         local vocab = user_vocab(turns)

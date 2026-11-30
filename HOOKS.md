@@ -47,7 +47,11 @@ already on. Without it, **`memo calibrate` sets everything up** (its last phase;
   assistant's last message, for context — to `memo sense` in the background, so a
   correction, a praise or a standing rule ("always …", "from now on …") reaches memory
   without the agent having to remember to call `memory_sense`. It prints nothing and
-  never delays the prompt; a project without a `.luamemorc` stores nothing.
+  never delays the prompt; a project without a `.luamemorc` stores nothing. Most prompts
+  cost almost nothing (the patterns find no signal, and no model is loaded); one with a
+  correction, a command or a praise loads the embedder in that background process to find
+  the memory it is about — with the in-process EmbeddingGemma 2 about 0.7 s and 420 MB,
+  for a moment. Measured on 299 typed prompts over 49 days: 15 % of them, about one a day.
 - **PreToolUse** (`hooks/claude/block_file_memory.sh`, matcher `Write|Edit|NotebookEdit`):
   in a project that has a `.luamemorc`, a write under `~/.claude/projects/*/memory/` is
   denied with a pointer to the luamemo tools — Claude Code's own file memory is invisible

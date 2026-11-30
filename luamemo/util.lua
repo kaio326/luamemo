@@ -436,11 +436,14 @@ function M.exists(p)
     return false
 end
 
--- `test FLAG path` → true / false (os.execute returns 0 on LuaJIT, true with 5.2 compatibility).
+--- Did os.execute's command succeed? Its first result: 0 on LuaJIT, true when it is built with Lua 5.2
+--- compatibility (Debian's /usr/bin/luajit) — a test of `== 0` alone is false there for every command.
+function M.exec_ok(r) return r == 0 or r == true end
+
+-- `test FLAG path` → true / false.
 local function path_test(flag, p)
     if type(p) ~= "string" or p == "" then return false end
-    local r = os.execute("test " .. flag .. " " .. M.shell_quote(p))
-    return r == 0 or r == true
+    return M.exec_ok(os.execute("test " .. flag .. " " .. M.shell_quote(p)))
 end
 
 --- Is the path a directory?

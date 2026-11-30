@@ -355,6 +355,7 @@ do
             title      = "ephemeral event " .. i,
             body       = "something happened in session step " .. i,
             importance = 0.2,
+            dedup_strategy = "append",   -- (three rows, by intent: alike enough to be one memory at hash's 0.90)
         })
         check("digest: seed tier-0 row " .. i, r ~= nil, tostring(e))
         if r then tier0_ids[#tier0_ids + 1] = r.id end

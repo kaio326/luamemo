@@ -219,7 +219,10 @@
 #                    Run by hand it prints a line per scope, and what went wrong.
 #                    --max-seconds N (default 900): no part is started after N seconds,
 #                    for the whole run however many scopes --all takes, and the review
-#                    stops there; N must be a positive number, else it is a usage error)
+#                    stops there, and so does an in-process model's answer in progress;
+#                    N must be a positive number, else it is a usage error. The models
+#                    compute with MEMO_MAINTAIN_THREADS threads; a run a write starts is
+#                    niced (nice -n 10))
 #
 #   memo ping       [--db] [--table] [--embedder]   Health check: SQLite + libsodium
 #                   (versions, which copy), the database file, memories, embedder
@@ -231,9 +234,11 @@
 #                   deleted automatically when `memo calibrate` succeeds.
 #
 #   memo doctor
-#                   (health report: corpus truncation and row sizes, language model,
-#                    background maintenance, usage log, MCP clients, Claude Code hooks,
-#                    the GGUF runtime when the embedder is gguf_ffi — exit 1 when it is missing)
+#                   (health report: corpus truncation and row sizes, language model and its
+#                    chat format, background maintenance, where the same-memory threshold
+#                    comes from, usage log, MCP clients, Claude Code hooks, the GGUF runtime
+#                    when the embedder is gguf_ffi — exit 1 when it is missing, or when the
+#                    model's chat format is one luamemo can't write)
 #
 #   memo secret-store   NAME [--desc DESCRIPTION] [--file PATH]
 #   memo secret-list

@@ -41,9 +41,9 @@ function M.summarize(memories, cfg)
     if not payload or type(payload.response) ~= "string" then
         return nil, "ollama.summarize: missing 'response' field"
     end
-    local parsed = json.decode(payload.response)
-    if type(parsed) ~= "table" or not parsed.title or not parsed.body then
-        return nil, "ollama.summarize: model output not valid JSON {title,body}"
+    local parsed, why = _common.summary_of(json.decode(payload.response))
+    if not parsed then
+        return nil, "ollama.summarize: model output is not a JSON {title, body} summary (" .. why .. ")"
     end
 
     return {

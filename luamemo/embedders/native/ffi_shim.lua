@@ -10,7 +10,8 @@
 -- library is (0.5.3's MCP server loaded a copy the rock kept beside mcp/, and looked for
 -- the .so next to it while build.sh had put it elsewhere).
 --
--- Pure at require-time: the library is only loaded by load().
+-- Pure at require-time: the library is only loaded by load() (requiring declares one C function, lmrt_quiet).
+-- It also gives a loaded model its threads (set_threads), the same rule for both callers.
 
 local M = {}
 local util = require("luamemo.util")
@@ -97,14 +98,43 @@ function M.missing(cfg)
         old and ("; one built before luamemo 0.5.4 is at " .. old .. ", where luamemo no longer looks") or "", build)
 end
 
--- One dlopen handle shared by both callers (it is the same .so).
+local ffi = require("luamemo.native.loader").ffi
+pcall(ffi.cdef, "void lmrt_quiet(int on);")
+
+--- Does the loaded shim have `symbol`? (one built by an older luamemo lacks the newer ones; it still loads)
+function M.has(lib, symbol)
+    -- (a missing symbol raises on an FFI library and is nil on a plain table — a test's stand-in: both are "no")
+    local ok, v = pcall(function() return lib[symbol] end)
+    return ok and v ~= nil
+end
+
+-- One dlopen handle shared by both callers (it is the same .so). llama.cpp's log is made quiet at once — only its
+-- errors reach stderr (lmrt_quiet): a load dumps hundreds of lines, which a memo command would print and an MCP
+-- server would send to its client's log. A shim built before lmrt_quiet logs as before.
 local _lib
 function M.load(cfg)
     if _lib then return _lib end
     local why = M.missing(cfg)
     if why then error(why, 0) end
-    _lib = require("luamemo.native.loader").ffi.load(M.shim_path(cfg))
+    _lib = ffi.load(M.shim_path(cfg))
+    if M.has(_lib, "lmrt_quiet") then _lib.lmrt_quiet(1) end
     return _lib
+end
+
+--- The CPU threads a loaded model computes with: cfg.gguf_threads (MEMO_GGUF_THREADS; inside memo maintain,
+--- MEMO_MAINTAIN_THREADS) → n | nil (unset: llama.cpp's own choice).
+function M.threads(cfg)
+    local n = tonumber(cfg and cfg.gguf_threads) or tonumber(os.getenv("MEMO_GGUF_THREADS") or "")
+    return (n and n >= 1) and math.floor(n) or nil
+end
+
+--- Give the model behind handle `h` its threads (M.threads), through the shim's `setter` (lmembed_set_threads or
+--- lmgen_set_threads) → true when set. Nothing to set, or a shim without the setter: false.
+function M.set_threads(lib, setter, h, cfg)
+    local n = M.threads(cfg)
+    if not n or not M.has(lib, setter) then return false end
+    lib[setter](h, n, n)
+    return true
 end
 
 --- Was this loaded shim built before luamemo 0.5.0? Such a shim has no
@@ -113,7 +143,7 @@ end
 --- needs more. A shim built from source stays in the data directory across upgrades
 --- (it was never part of the rock), so it can outlive its luamemo. (gguf_ffi declares the symbol.)
 function M.stale(lib)
-    return not pcall(function() return lib.lmembed_last_truncated end)
+    return not M.has(lib, "lmembed_last_truncated")
 end
 M.STALE = "this GGUF shim was built before luamemo 0.5.0 and can't embed a text longer than the model's "
     .. "context — rebuild it (gguf/build.sh) or run memo gguf install"

@@ -44,12 +44,19 @@ and a search never waits on a language model. It does three things:
 - **The digest** promotes memories proven useful, folds related ones into observations
   and lets stale scratch notes fade.
 - **Summarizing:** old, low-weight memories are summarized once a day by the language
-  model you configured (`MEMO_GEN_MODEL`; without one they are joined as they were).
+  model you configured (`MEMO_GEN_MODEL`; without one they are joined as they were). Its
+  prompts are written in the chat format its template names (Gemma 4, Gemma 1–3 or
+  ChatML); for a model whose template names another, set `MEMO_GEN_MARKUP` — `memo
+  doctor` shows which format is in use.
 - **Folding never deletes at once.** A memory folded into a summary or an observation is
   archived — hidden, kept for 30 days — and then reviewed against what replaced it. It is
   deleted only if it was never shown useful or the summary holds its facts; otherwise the
   missing facts are added to the summary and it waits again (restored, never deleted,
-  after two such corrections). If what it was folded into has since disappeared it is
+  after two such corrections). A summary that drops a negation the original holds ("never
+  hits 1.0" became "caps at 1.0") is corrected the same way, useful or not; and a
+  decision, or a memory of importance 3 or more, is never deleted on a language model's
+  summary alone — it stays archived (hidden from search) and is held again at each
+  review, until its summary is marked wrong or is gone; no command releases a hold yet. If what it was folded into has since disappeared it is
   given back too — restored to its tier, or, for a tier-0 memory, kept (back as it was,
   hidden like any tier-0 memory); raw conversation the digest folded into an observation
   is the one exception: deleted unless it was ever useful. Every deletion is recorded in
@@ -68,10 +75,10 @@ and a search never waits on a language model. It does three things:
 | `memo calibrate` | Set up a project: embedder, database, existing knowledge, MCP clients (`--help`) |
 | `memo mcp [--project P]` · `--print-config` | The MCP server, as clients start it / the entry that starts it ([mcp/README.md](mcp/README.md)) |
 | `memo gguf [status / install]` | The in-process GGUF embedder's runtime: what is in use; install the release's prebuilt one |
-| `memo maintain [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet] [--max-seconds N]` | The maintenance that runs beside the agent — the digest, one batch of summarizing, the review of folded memories whose grace period is over, the learned reranker's training, the usage log's retention. A write that makes it due starts it in the background, silent (`<database>.maintenance.log` has the result); run by hand it prints a line per scope, and what went wrong. `--max-seconds N` (default 900): no part is started after N seconds, for the whole run however many scopes `--all` takes, and the review stops there; N must be a positive number or it is a usage error |
+| `memo maintain [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet] [--max-seconds N]` | The maintenance that runs beside the agent — the digest, one batch of summarizing, the review of folded memories whose grace period is over, the learned reranker's training, the usage log's retention. A write that makes it due starts it in the background, silent (`<database>.maintenance.log` has the result); run by hand it prints a line per scope, and what went wrong. `--max-seconds N` (default 900): no part is started after N seconds, for the whole run however many scopes `--all` takes, and the review stops there, and so does an in-process language model's answer in progress (a summary cut short is never stored: its memories stay as they were; an observation whose wording is cut short is made from its best member's text instead); N must be a positive number or it is a usage error. The in-process models compute with `MEMO_MAINTAIN_THREADS` threads (2) here, and a run a write starts has a lower priority (`nice -n 10`) |
 | `memo usage [--scope S] [--days N] [--gap SECONDS] [--json]` | What the usage log says about how your agent really uses memory — searches, follow-ups within `--gap` seconds (default 120: asked again / in other words), what was said afterwards, where a memory confirmed useful stood in the results. Needs `MEMO_FEEDBACK_ENABLED=true`; reads only |
 | `memo eval status / install / fetch / run / history / build-corpus` | The retrieval benchmarks on your machine — R@k, miss rate, bytes to the right memory — from an optional, checksum-checked kit ([eval/README.md](eval/README.md)) |
-| `memo ping` / `memo doctor` | Health check (libraries, database, embedder) / corpus health (truncation, row sizes), the GGUF runtime when the embedder is `gguf_ffi`, and MCP clients too old for something luamemo needs |
+| `memo ping` / `memo doctor` | Health check (libraries, database, embedder) / corpus health (truncation, row sizes), the GGUF runtime when the embedder is `gguf_ffi`, the language model's chat format (read from its file without loading it; exit 1 when it is one luamemo can't write), where the same-memory threshold comes from (a warning when the embedder was never measured), and MCP clients too old for something luamemo needs |
 | `memo write` / `search` / `recent` / `get` / `update` | The memories, as the MCP tools do |
 | `memo delete ID` · `memo delete --scope S [--kind K] [--meta JSON] [--yes]` | Delete one (a `warning` in the answer when the observations made from it could not be removed), or preview a filter and delete it with `--yes` |
 | `memo context QUERY` | Search + current facts in one block, formatted for an agent |

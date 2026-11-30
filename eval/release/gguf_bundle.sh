@@ -56,11 +56,11 @@ echo "== shim"
 if [[ $os == linux ]]; then
     cp -P "$LL"/build/bin/lib*.so* "$STAGE"/
     cc -O2 -fPIC -shared "$REPO/gguf/gguf_shim.c" -o "$STAGE/gguf_shim.so" \
-        -I"$LL/include" -I"$LL/ggml/include" -L"$STAGE" -Wl,-rpath,'$ORIGIN' -lllama -lm
+        -I"$LL/include" -I"$LL/ggml/include" -L"$STAGE" -Wl,-rpath,'$ORIGIN' -lllama -lggml-base -lm
 else
     cp -P "$LL"/build/bin/lib*.dylib "$STAGE"/
     cc -O2 -fPIC -shared "$REPO/gguf/gguf_shim.c" -o "$STAGE/gguf_shim.so" \
-        -I"$LL/include" -I"$LL/ggml/include" -L"$STAGE" -Wl,-rpath,@loader_path -lllama -lm
+        -I"$LL/include" -I"$LL/ggml/include" -L"$STAGE" -Wl,-rpath,@loader_path -lllama -lggml-base -lm
 fi
 printf '%s\n' "llama.cpp $TAG, built $(date -u +%Y-%m-%d) for $os-$arch by eval/release/gguf_bundle.sh" \
     > "$STAGE/BUILD_INFO"

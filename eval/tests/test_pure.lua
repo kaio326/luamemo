@@ -650,6 +650,9 @@ do
         tostring(util.canonical(link_dir .. "/to_dir_slash")) .. " " .. tostring(util.canonical(link_dir .. "/to_dir_slash/f")))
     check("util.canonical: a name that looks like an option is a path (not readlink's --version text)",
         util.canonical("--version") == util.canonical(".") .. "/--version", util.canonical("--version"))
+    check("util.exec_ok: os.execute's success on LuaJIT (0) and with 5.2 compatibility (true), nothing else",
+        util.exec_ok(0) and util.exec_ok(true) and not util.exec_ok(1) and not util.exec_ok(false) and not util.exec_ok(nil)
+        and util.exec_ok(os.execute("true")) and not util.exec_ok(os.execute("false")))
     -- worked out in Lua (BSD `readlink -f` differs from GNU's: loops, missing directories, new names, `--`)
     os.execute(("ln -s loop_b %s; ln -s loop_a %s; ln -s 'plain file' %s; ln -s missing/x %s"):format(
         q(link_dir .. "/loop_a"), q(link_dir .. "/loop_b"), q(link_dir .. "/rel"), q(link_dir .. "/into_missing")))
@@ -675,10 +678,17 @@ do
     local chain = link_dir .. "/chain"
     os.execute(("mkdir -p %s && echo x > %s/c0 && ln -s chain %s"):format(q(chain), q(chain), q(link_dir .. "/via")))
     for i = 1, 64 do os.execute(("ln -s c%d %s/c%d"):format(i - 1, q(chain), i)) end
+    -- (the limit is where cat says "Too many levels of symbolic links" — ELOOP, the same words on Linux and macOS —
+    -- not any failure: once a cat failed for another reason at 22 links, and the check took 21 for the limit)
     local function kernel_limit(dir)
         for i = 1, 64 do
-            local r = os.execute(("cat %s/c%d >/dev/null 2>&1"):format(q(dir), i))
-            if not (r == 0 or r == true) then return i - 1 end
+            local said
+            for _ = 1, 3 do
+                said = util.sh(("(LC_ALL=C cat %s/c%d 2>&1 >/dev/null && echo OK)"):format(q(dir), i))
+                if said == "OK" or said:find("Too many levels of symbolic links", 1, true) then break end
+            end
+            if said:find("Too many levels of symbolic links", 1, true) then return i - 1 end
+            if said ~= "OK" then return nil end   -- (neither: say so, never guess a limit)
         end
     end
     for _, dir in ipairs({ chain, link_dir .. "/via" }) do

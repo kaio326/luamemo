@@ -185,7 +185,7 @@ local function mkdir_p(dir) os.execute("mkdir -p " .. shq(dir)) end
 local function remove_tree(path)
     local home = data_home() .. "/eval-"
     if path:sub(1, #home) ~= home or path:find("/%.%./") then return false end
-    return os.execute("rm -rf " .. shq(path)) == 0
+    return util.exec_ok(os.execute("rm -rf " .. shq(path)))
 end
 
 local function size_text(n)
@@ -193,8 +193,6 @@ local function size_text(n)
     if n >= 1024 then return ("%.1f KB"):format(n / 1024) end
     return n .. " bytes"
 end
-
-local function ok_exec(r) return r == 0 or r == true end
 
 -- The file's SHA-256, hex: sha256sum / shasum (they stream), else in process (libsodium).
 local function sha256_file(path)
@@ -215,7 +213,7 @@ end
 local function download(url, dest)
     local file = url:match("^file://") ~= nil
     local proto = file and "--proto =file" or "--proto =https --proto-redir =https --tlsv1.2"
-    return ok_exec(os.execute(("curl -fsSL %s --retry 2 -o %s %s"):format(proto, shq(dest), shq(url))))
+    return util.exec_ok(os.execute(("curl -fsSL %s --retry 2 -o %s %s"):format(proto, shq(dest), shq(url))))
 end
 
 -- ── the kit ──────────────────────────────────────────────────────────────────
@@ -247,7 +245,7 @@ local function put_kit(stage_kit, v, info)
     if not ok then return nil, err end
     local dir = M.kit_dir(v)
     remove_tree(dir)
-    if not ok_exec(os.execute(("mv %s %s"):format(shq(stage_kit), shq(dir)))) then
+    if not util.exec_ok(os.execute(("mv %s %s"):format(shq(stage_kit), shq(dir)))) then
         return nil, "couldn't move the kit into " .. dir
     end
     return dir
@@ -282,7 +280,7 @@ function M.install_release(v, say)
     local tok = os.execute(("tar -xzf %s -C %s"):format(shq(tmp), shq(stage)))
     os.remove(tmp)
     local top = stage .. "/luamemo-evalkit-" .. v
-    if not ok_exec(tok) or not exists(top .. "/eval/metrics.lua") then
+    if not util.exec_ok(tok) or not exists(top .. "/eval/metrics.lua") then
         remove_tree(stage)
         return nil, "unpacking failed (not an eval kit for " .. v .. ")"
     end
@@ -434,7 +432,7 @@ function M.fetch(kit, names, opts)
             local log = data .. "/convomem_build.log"
             local cmd = M.kit_command(kit, "build_convomem_corpus.lua",
                 { "--in", data .. "/convomem_raw", "--out", data .. "/" .. BUILT.convomem }, {}, log)
-            if not ok_exec(os.execute(cmd)) or not exists(data .. "/" .. BUILT.convomem) then
+            if not util.exec_ok(os.execute(cmd)) or not exists(data .. "/" .. BUILT.convomem) then
                 return nil, "building " .. BUILT.convomem .. " failed — " .. log
             end
         end
@@ -1020,7 +1018,7 @@ function M.run_benches(kit, opts)
         for k, v in pairs(env) do e[k] = v end
         local log = out .. "/" .. tag .. ".log"
         local t0 = os.time()
-        local ok = ok_exec(os.execute(M.kit_command(kit, file, args, e, log)))
+        local ok = util.exec_ok(os.execute(M.kit_command(kit, file, args, e, log)))
         if not opts.keep_db then for _, sfx in ipairs({ "", "-wal", "-shm" }) do os.remove(db .. sfx) end end
         return ok, os.time() - t0, log
     end
@@ -1312,7 +1310,7 @@ function M.main(argv)
             if opts[kv[1]] then args[#args + 1] = kv[2]; args[#args + 1] = tostring(opts[kv[1]]) end
         end
         io.write("  building ", out, " (resumable: run it again to continue)\n"); io.flush()
-        local ok = ok_exec(os.execute(M.kit_command(kit, "corpus/build.lua", args, {}, false)))
+        local ok = util.exec_ok(os.execute(M.kit_command(kit, "corpus/build.lua", args, {}, false)))
         return ok and 0 or 1
     elseif cmd == "history" then
         for _, b in ipairs(pos) do

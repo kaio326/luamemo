@@ -100,8 +100,7 @@ local function in_tree(root, code, env_prefix)
 end
 local function build_stub(dest)
     mkdirs(dest:match("^(.*)/[^/]+$"))
-    local _, code = H.sh(("cc -O2 -fPIC -shared %q -o %q -lm"):format(repo .. "/eval/fixtures/stub_gguf_shim.c", dest))
-    return code == 0
+    return H.stub_shim(dest) ~= nil
 end
 local function no_shim_files(dir) os.execute(("find %q -name 'gguf_shim.so' -delete"):format(dir)) end
 

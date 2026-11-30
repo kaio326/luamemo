@@ -450,8 +450,7 @@ end
 -- typed by the file's owner) the path is taken as given. → the path | nil, why
 local function _regular_file(p)
     local q = util.shell_quote(p)
-    local r = os.execute("test -f " .. q .. " && test ! -L " .. q)
-    return r == 0 or r == true
+    return util.exec_ok(os.execute("test -f " .. q .. " && test ! -L " .. q))
 end
 local function _upload_path(fpath, restrict)
     if type(fpath) ~= "string" or fpath == "" or fpath:find("%z") then return nil, "a file path is required" end

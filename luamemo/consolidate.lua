@@ -13,7 +13,7 @@
 --   consolidate.configure(config)         -- called by M.setup()
 --   consolidate.notify(scope)             -- fast, no DB; sets pending flag
 --   consolidate.pending(scope)            -- has a write been notified, or a run left rows (more remain, or a fetch failed)?
---   consolidate.process(scope [, opts])   -- runs clustering + reinforcement (opts: limit, tier_min, no_llm) →
+--   consolidate.process(scope [, opts])   -- runs clustering + reinforcement (opts: limit, tier_min, no_llm, deadline) →
 --                                            { reinforced, synthesised, errors, skipped?, failed? }: check `failed` (nothing
 --                                            was read or done) before treating the rows as consolidated
 --   consolidate.search(scope, qvec, lim)  -- observation search leg
@@ -87,8 +87,10 @@ end
 -- Synthesise a belief body from a cluster of memories.
 -- Uses the configured summarizer when available and not "noop".
 -- Falls back to the text of the highest-importance memory in the cluster. → the text ("" when there is none: the caller
--- reports it) and, when the fallback was taken because the summarizer failed, why.
-local function _synthesize(cluster, no_llm)
+-- reports it) and, when the fallback was taken because the summarizer failed, why. popts: process's options (no_llm;
+-- deadline, the os.time() a model's answer stops at — cut short, it is not used, and the fallback is).
+local function _synthesize(cluster, popts)
+    local no_llm = popts and popts.no_llm
     -- The fallback: the text of the highest-importance member.
     local function best_text(err)
         local best = cluster[1]
@@ -110,8 +112,8 @@ local function _synthesize(cluster, no_llm)
     local adapter, aerr = _load_adapter(adapter_name)
     if not adapter then return best_text(aerr) end   -- unavailable: fall back gracefully
 
-    local result, serr = adapter.summarize(cluster, cfg)
-    if not result then return best_text(serr) end   -- failed: fall back to the best member's text
+    local result, serr = adapter.summarize(cluster, cfg, { deadline = popts and popts.deadline })
+    if not result then return best_text(serr) end   -- failed (or stopped at the deadline): the best member's text
 
     -- (an answer with no text — "body": "" and no title — is no observation: reported by `process`, and the cluster waits)
     return _text_of(result) or "", nil
@@ -178,7 +180,7 @@ end
 
 -- The one definition of "an observation close enough to reinforce": the closest one's raw cosine (an entry of
 -- _observations_near's `closest`, or nil) against MEMO_CONSOLIDATE_REINFORCE_THRESHOLD (`need`, from _reinforce_need).
-local function _reinforce_need() return settings.same_memory(cfg or {}, "consolidate_reinforce_threshold") end
+local function _reinforce_need() return (settings.same_memory(cfg or {}, "consolidate_reinforce_threshold")) end
 local function _close_enough(entry, need) return entry ~= nil and entry.sim >= need end
 
 -- A cluster's memories as `process` read them (id and updated_at): the condition "still as they were read" and its two
@@ -342,9 +344,9 @@ end
 -- The synthesis path of a cluster: one summarizer call (or the best member's text), a new observation. `pivot`: the
 -- cluster's vector, the fallback when the observation's own text cannot be embedded. Ends in `_commit` like the other path;
 -- a summarizer that gave no text makes no observation and the cluster waits — said, not silent.
-local function _synthesize_cluster(scope, cluster, pivot, no_llm, result)
+local function _synthesize_cluster(scope, cluster, pivot, popts, result)
     local ids, quotes, avg_imp = _describe(cluster)
-    local body, serr = _synthesize(cluster, no_llm)
+    local body, serr = _synthesize(cluster, popts)
     if serr and cfg.consolidate_log_errors then
         result.errors[#result.errors + 1] = "synthesize: " .. tostring(serr)
     end
@@ -417,7 +419,8 @@ end
 --- clusters) in Lua) stalled the search after a bulk write (9 s after 5,000 rows).
 --- opts.tier_min: only memories of that tier or above (a search: 1 — tier 0 is the digest's).
 --- opts.no_llm: never ask the summarizer — a new observation is its best member's text (what a search runs, and
---- the digest when the summarizer is a remote model).
+--- the digest when the summarizer is a remote model). opts.deadline: an os.time() a model's answer stops at (the
+--- digest's time box); one cut short is not used, and the best member's text is.
 ---
 --- Returns a summary table:
 ---   { reinforced = N, synthesised = N, errors = {...}, skipped = why, failed = why }
@@ -464,7 +467,7 @@ function M.process(scope, opts)
         elseif _known_stale(scope, cluster) then
             -- (waits)
         else
-            _synthesize_cluster(scope, cluster, pivots[ci], opts and opts.no_llm, result)
+            _synthesize_cluster(scope, cluster, pivots[ci], opts, result)
         end
     end
 

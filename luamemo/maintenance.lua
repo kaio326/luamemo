@@ -15,7 +15,7 @@
 --
 --   after_write(scope, cfg)      what store.write calls: claim the due slots, start ONE process for them → result | false
 --   dispatch(what, scope, opts)  run now (MEMO_MAINTENANCE_BACKGROUND=false) or start the process → result | false
---   spawn(scope, what)           start `memo maintain` → true | false
+--   spawn(scope, what)           start `memo maintain` → true | false (spawn_command: the shell line, at nice 10)
 --   claim(tbl, key_col, stamp_col, key, interval_s)   an atomic "at most once per interval" slot → true for the one winner
 --   claim_slot(name, scope)      the same for a scope's "digest" / "summarize" slot; its interval is the slot's setting
 --                                (SLOTS says where each lives and which setting)
@@ -142,16 +142,24 @@ local function flags(what)
 end
 M._flags = flags   -- (tests)
 
-local setsid
-local function have_setsid()
-    if setsid == nil then setsid = os.execute("command -v setsid >/dev/null 2>&1") == 0 end
-    return setsid
+-- Is the command on PATH? Asked once per process. (setsid is Linux's; nice is POSIX, but a minimal container may
+-- lack it: then the run keeps the writer's session or priority.)
+local _have = {}
+local function have(cmd)
+    if _have[cmd] == nil then _have[cmd] = util.exec_ok(os.execute("command -v " .. cmd .. " >/dev/null 2>&1")) end
+    return _have[cmd]
 end
+M.NICE = 10   -- the background run's niceness: below the agent's work, which keeps the CPU when both want it
 
 --- Start `memo maintain` for a scope, detached → true | false. Nothing it prints reaches this process.
 function M.spawn(scope, what)
     if M.spawner then return M.spawner(scope, what) end
     if (os.getenv("MEMO_NO_MAINTENANCE") or "") ~= "" then return true end   -- (benchmarks, tests: no real process)
+    return util.exec_ok(os.execute(M.spawn_command(scope, what)))
+end
+
+--- The shell command M.spawn runs: `memo maintain` for the scope, in its own session, at niceness M.NICE.
+function M.spawn_command(scope, what)
     local bin = os.getenv("MEMO__BIN")
     if bin == nil or bin == "" then bin = "memo" end
     local parts = { util.shell_quote(bin), "maintain", "--scope", util.shell_quote(scope), "--quiet" }
@@ -162,10 +170,9 @@ function M.spawn(scope, what)
     -- and neither do descriptors 3 to 9 (a shell cannot close "all above"): luasocket opens its sockets without
     -- close-on-exec, and a run that kept a server's listening socket would hold the port for as long as it lives. The
     -- server marks the higher ones itself (M.cloexec).
-    local cmd = "(" .. env .. (have_setsid() and "setsid " or "") .. table.concat(parts, " ")
+    return "(" .. env .. (have("setsid") and "setsid " or "") .. (have("nice") and ("nice -n " .. M.NICE .. " ") or "")
+        .. table.concat(parts, " ")
         .. " </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &)"
-    local ok = os.execute(cmd)
-    return ok == 0 or ok == true
 end
 
 --- Is the scheduled summary on, and possible (a model on this machine)? c: a config.
@@ -345,7 +352,9 @@ end
 
 --- What `memo maintain` does for one scope. what: nothing given = all of it (digest, summarize, review, learn).
 --- opts.max_seconds (900) or opts.deadline (an os.time(): one box for several scopes): no part is started after that
---- long, and the review stops at it; a part in progress (a summarizer batch, the digest's clustering) finishes.
+--- long, and the review stops at it; so does a local model's answer in progress (a summary, an observation's
+--- wording — cut short, it is not used: the batch stays as it was, and the summary slot is NOT given back, or a batch
+--- too slow for the box would be retried at every write); the digest's clustering in progress finishes.
 --- opts.digest: options handed to the digest run (a remote summarizer's `no_llm` is added to them).
 --- → { scope, skipped | digest = result|{ error }, summarize = …, review = fold's result, learn, pruned, prune_error }
 function M.run(scope, what, opts)
@@ -369,7 +378,7 @@ function M.run(scope, what, opts)
         out.summarize = { skipped = "remote summarizer" }
     elseif what.summarize and os.time() < deadline then
         -- one batch: the model is slow, and the next run takes the next one
-        out.summarize = attempt(require("luamemo.summarizer").run, { scope = scope, max_batches = 1 })
+        out.summarize = attempt(require("luamemo.summarizer").run, { scope = scope, max_batches = 1, deadline = deadline })
     end
     if (what.review or what.summarize) and not what.digest and os.time() < deadline then
         out.review = attempt(fold.run, scope, { deadline = deadline })
@@ -388,7 +397,7 @@ function M.run(scope, what, opts)
         digest_processed = n(out.digest, "processed"), digest_deleted = n(out.digest, "deleted"),
         summarised = n(out.summarize, "summarised"), reviewed = n(out.review, "reviewed"),
         deleted = n(out.review, "deleted"), corrected = n(out.review, "corrected"), restored = n(out.review, "restored"),
-        kept = n(out.review, "kept"),
+        kept = n(out.review, "kept"), held = n(out.review, "held"),
         learn = out.learn and (out.learn.decision or out.learn.skipped or out.learn.error) or nil,
         learn_new = out.learn and out.learn.new_score or nil, learn_incumbent = out.learn and out.learn.incumbent_score or nil,
         errors = M.problems(out) })

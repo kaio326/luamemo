@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
-Two changes to search (the first and the third entries), the README rewritten as a short landing page (the
-second), a clearer `memo config unset` (the fourth), settings files kept away from memo's internal variables (the
-fifth, a security fix), a linked `~/.luamemorc` kept on every macOS (the seventh); the rest is development tooling.
+For people using luamemo: two changes to search (importance breaks near-ties; a period still running ranks the
+newest first), the README as a short landing page, a clearer `memo config unset`, settings files kept away from
+memo's internal variables (a security fix), a linked `~/.luamemorc` kept on every macOS; and, from plan Phase 3, the
+same-memory threshold measured per embedder (0.90 for hash), a clearer `memo usage`, background maintenance that
+yields to the agent and stops a model on time (and runs detached under Debian's LuaJIT too), a language model
+prompted in its own chat format, no original deleted on a summary that reverses it, and no summary made of the
+prompt's placeholder. The rest — the "Added" entries and the eval runners' shared helpers — is development tooling.
 
 - **Changed: importance breaks near-ties instead of deciding the order, and a relevant core memory comes first.**
   Search multiplied a memory's score by `√importance` (`MEMO_IMPORTANCE_CURVE=sqrt`). With a dense embedder, whose
@@ -70,6 +74,13 @@ fifth, a security fix), a linked `~/.luamemorc` kept on every macOS (the seventh
   the GGUF shim are refused there for that reason). `memo`'s loader and `settings.read_file` (the MCP server's) now
   skip every `MEMO__` line, with a warning from `memo` naming it. Tests: a trusted project file's `MEMO__BIN` is never
   run by writes that start maintenance, and a `MEMO__ENV_…` line cannot change what `memo config unset` reports.
+- **Added: summaries a person can read, and a probe for any embedder.** `eval/summarizer_bench.lua --read NAME`
+  writes every batch's sources beside each summary, with a line to mark it, to `eval-data/summaries/NAME.md`
+  (outside the repository, 0600): no metric sees a reversed meaning — the default model, gemma-4 E4B, flipped a
+  statement in 2 of 12 batches of real notes ("never hits 1.0" became "caps at 1.0"), keeping every fact the fold
+  review counts. It also reports facts kept per 100 characters (plain "keeps" rewards a longer summary).
+  `eval/clustering_probe.lua --embedder hash` measures the same-memory threshold on the same notes with another
+  embedder.
 - **Added: `eval/nn_bench.lua`, a timing harness that cannot lie quietly.** It runs named variants in alternating
   order for at least 5 rounds, reports the median and the min–max with the paired ratio against a baseline, and fails
   the run when a child crashes, times out, prints nothing or prints no number. It refuses to start on a loaded machine
@@ -83,6 +94,74 @@ fifth, a security fix), a linked `~/.luamemorc` kept on every macOS (the seventh
   dotfiles manager links is written where the link points; the link was followed with `readlink -f`, which macOS before
   12.3 does not have, so there the link was replaced by a plain file (and the dotfiles copy went stale). It is now
   followed in Lua (`util.canonical`), the same everywhere.
+- **Fixed: a language model is prompted in its own chat format.** luamemo knew Gemma 4's and Gemma 1–3's turn
+  markers only, and wrote Gemma 1–3's for any other model, so a ChatML model in `MEMO_GEN_MODEL` (SmolLM2, Qwen …)
+  got markers it was never trained on and answered nonsense: SmolLM2-135M's summaries never parsed. The format is
+  now read from the model's chat template — `gemma4`, `gemma` or `chatml` — for the summarizer, consolidate's merge,
+  the digest's wording and `memo sense --generative` alike, and a model whose template is in another format, or has
+  none, gets no prompt and an error naming the new setting `MEMO_GEN_MARKUP`, which picks the format by hand. A
+  ChatML prompt starts with the system turn the model's template writes when given none (SmolLM2's, Qwen 2.5's): the
+  model only ever saw prompts that begin with it, and without it SmolLM2-360M summarized the instructions instead of
+  the notes (on six batches of real notes, asked for plain text: 6 % of their facts kept without it, 33 % with it,
+  at about the same length). A marker inside a memory (`<|im_end|>` too) is defanged as before. `memo doctor` prints the format and where it came
+  from, read without loading the model's weights (a new runtime function, `lmgen_template_of`; with an older runtime
+  it says "not checked"), and fails when there is none luamemo can write; a runtime built before luamemo 0.5.2 can't
+  read a template at all and keeps getting Gemma 1–3's markers, which `memo doctor` now warns about.
+  `eval/summarizer_bench.lua` writes prompts the same way and reports the format (it hardcoded Gemma's markers, which
+  once made a ChatML model look broken). Tests: `eval/tests/test_chat_format.lua`, with the stand-in runtime
+  (`eval/fixtures/stub_gguf_shim.c`) now also a language model that answers with the prompt it got.
+- **Changed: "the same memory" is measured per embedder; with `hash` it is 0.90.** One threshold decides a duplicate
+  write, a miss, a group to merge and an observation to reinforce, and its 0.95 had been measured with EmbeddingGemma 2
+  only. Measured on the same 441 real notes with `hash` (`eval/clustering_probe.lua --embedder hash`), 0.95 found only
+  51 % of the snapshots the session hooks save as a conversation grows — half of them piled up as separate
+  memories — while 0.90 finds 98 % with 0.7 % of distinct memories wrongly matched (the rule: at most 1 % wrong, at
+  least 95 % found). On short notes (under 300 characters) 0.90 wrongly matches no more than 0.95 does (1.2 % at
+  both) and finds 88–94 % of their copies, against 18–29 %. Two short notes that differ in one word ("turn 1 …",
+  "turn 2 …") are now one memory with hash. `MEMO_DEDUP_THRESHOLD`, when set, still decides; unset, it is the value measured for the
+  embedder in use (hash 0.90, EmbeddingGemma 2 0.95), else 0.95, and `memo doctor` says where the number came from
+  and warns for an embedder nobody measured.
+- **Changed: `memo usage` says what its "confirmed useful" ranks mean.** They are the ranks of memories that were
+  found and then confirmed, in the search that offered them: how high a found memory stood, not how often search
+  finds the right one, and no way to compare embedders or settings — a golden set of real searches is
+  (`eval/golden_run.lua`).
+- **Changed: background maintenance yields to the agent, and its time box stops a model mid-answer.** The `memo
+  maintain` a write starts runs at a lower priority (`nice -n 10`; nothing lowered it before) and its in-process
+  models compute with `MEMO_MAINTAIN_THREADS` threads (2); the foreground's take `MEMO_GGUF_THREADS` (unset:
+  llama.cpp's own choice, as before). `--max-seconds` used to be checked only between parts, so one summary on a CPU
+  could run minutes past it; the time box now stops the language model inside its answer too — in the prompt's own
+  computation as well as between tokens (gemma-4 E4B stopped within 0.02 s of it; the answer would have taken 68 s)
+  — and an answer cut short is never stored: the batch stays as it was, an observation keeps its best member's text,
+  and the daily summary slot is not given back (a batch too slow for the box is not retried at every write).
+  llama.cpp's log is quiet: only its errors reach stderr, where every model load used to print about 1,500 lines
+  (an MCP server sent them to its client's log); the embedder calls `llama_encode` itself for a model without a KV
+  cache (EmbeddingGemma), which llama.cpp used to log as "cannot decode batches … calling encode() instead" — the
+  vectors are the same. These need the GGUF runtime of this release (new functions `lmrt_quiet`,
+  `lmgen_complete2`, `lmgen_set_threads`, `lmembed_set_threads`; `memo gguf install`, or rebuild with
+  `gguf/build.sh`); an older one works as before. Tests: `eval/tests/test_gguf_controls.lua`, with the stand-in
+  runtime recording what it was set to and answering slowly on demand.
+- **Fixed: with Debian's or Ubuntu's LuaJIT, background maintenance runs in a session of its own.** That LuaJIT is
+  built with Lua 5.2 compatibility, where `os.execute` answers `true`, not `0`, and luamemo's check for `setsid` read
+  every answer as "not there": the `memo maintain` a write starts stayed in the writer's session, where a terminal
+  that closes or a client that ends a hook's process group could stop it half-way. Every check of a command's
+  success now goes through one function (`util.exec_ok`); the others already accepted both answers.
+- **Fixed: a summary that says the opposite can no longer get its original deleted.** A folded memory was deleted at
+  its review when it was never shown useful, or when the summary kept enough of its concrete tokens (numbers, names,
+  files) — and a summary can keep them all and flip the claim: today's default model, gemma-4 E4B, did in 2 of 12
+  batches of real notes ("the sigmoid never hits 1.0" became "caps at 1.0"). Now the review sees the commonest
+  reversal, a dropped negation — a token the original states within four words of a "not", "never", "isn't" … and
+  the summary only without one — and corrects the summary with the original's sentence, useful or not (a false
+  alarm costs a sentence: 1 of 40 real notes folded by gemma-4, where the whole sentence's negations gave 9);
+  and a decision, or a memory of importance 3 or more, is never deleted on a language model's summary alone: it is
+  held — archived, hidden from search, and held again at each review until its summary is marked wrong or is gone
+  (no command releases a hold yet; the noop summarizer's joined text, which keeps every word, deletes as before). The check will miss a reversal with no concrete token in it; it is a guard, not a
+  reader. `memo maintain` reports the held ones.
+- **Fixed: a model that answers with the prompt's own placeholder no longer writes a summary.** The summary prompt
+  ends with its format, `{ "title": "...", "body": "..." }`, and a small model often answers with exactly that
+  (SmolLM2-360M on 3 of 12 batches). Every adapter (in-process, Ollama, OpenAI) took it as a summary: the memories
+  it replaced were archived, and the fold review, finding none of their facts in `...`, would delete the ones never
+  shown useful 30 days later. A summary now needs a title and a body with words in them (not only dots or "…"),
+  checked in one place (`summarizers/_common.summary_of`), so the batch stays as it was. `eval/summarizer_bench.lua`
+  counted the echo as "parsed" too; it now scores what luamemo would accept.
 - **Added: a golden set of real searches, with pooled candidates and paired statistics** (`eval/golden.lua`,
   `eval/golden_label.lua`, `eval/golden_run.lua`). It samples the searches an agent really made, pools the top results
   of several embedders (shuffled, no names, no ranks) for a person to judge, and reports each system against a baseline
