@@ -120,7 +120,8 @@ rc:write(("MEMO_DB=%q\nMEMO_SCOPE=%s\nMEMO_EMBEDDER=%s\n"):format(db_name, mem_s
 require("eval.tests._harness").trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
 local repo = sh("pwd"):gsub("%s+$", "")
 local lua_dir = (sh("command -v " .. (os.getenv("MEMO_LUA") or "luajit")):gsub("%s+$", "")):match("^(.*)/") or "/usr/bin"
-local out5 = sh(("cd / && env -i HOME=%q PATH=%q CLAUDE_PROJECT_DIR=%q CLAUDE_PLUGIN_ROOT=%q sh -c %s 2>&1")
+-- (stdin closed, as Claude Code closes it after the hook's JSON: the hook reads it to the end)
+local out5 = sh(("cd / && env -i HOME=%q PATH=%q CLAUDE_PROJECT_DIR=%q CLAUDE_PLUGIN_ROOT=%q sh -c %s </dev/null 2>&1")
     :format(home, lua_dir .. ":/usr/bin:/bin", proj, repo, require("luamemo.util").shell_quote(cmd)))
 local ctx = ((json.decode(out5) or {}).hookSpecificOutput or {}).additionalContext or ""
 ok(ctx:find("memory: " .. mem_scope .. " — 2 memories", 1, true) ~= nil,

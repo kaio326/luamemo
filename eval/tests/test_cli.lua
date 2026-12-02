@@ -243,7 +243,8 @@ sh(("cd %q && printf '%%s\\n%%s\\n' %s %s | %s %q %q"):format(proj, q(init), q(c
     REPO .. "/mcp/server.lua"))
 local hooks = json.decode(H.slurp(REPO .. "/hooks/hooks.json") or "{}") or {}
 local hook = (((hooks.hooks or {}).SessionStart or {})[1] or {}).hooks
-sh(("cd / && env -i HOME=%q PATH=%q CLAUDE_PROJECT_DIR=%q CLAUDE_PLUGIN_ROOT=%q sh -c %s"):format(home,
+-- (stdin closed, as Claude Code closes it after the hook's JSON: the hook reads it to the end)
+sh(("cd / && env -i HOME=%q PATH=%q CLAUDE_PROJECT_DIR=%q CLAUDE_PLUGIN_ROOT=%q sh -c %s </dev/null"):format(home,
     LUA_DIR .. ":" .. H.sys_path(), proj, REPO, q(hook and hook[1].command or "true")))
 local ran = sh(("ls -A %q"):format(marks))
 check("memo, memo mcp, the server and the session-start hook load none of the project's Lua files",
@@ -505,9 +506,10 @@ local function saved() return tonumber(db.value("SELECT count(*) FROM lm_memorie
 -- The project's .luamemorc names the database — the hook's environment doesn't.
 -- (`dir`: the hook scripts to run. Beside a checkout's cli/memo they find that memo themselves — the plugin's case —
 -- so "no memo installed" is a copy of the scripts with no cli/ next to it.)
+-- (stdin closed, as Claude Code closes it after the hook's JSON: the hook reads it to the end)
 local function hook(path, dir)
     return sh(("cd %q && env -u MEMO_DB MEMO_PROJECT= PATH=%q MEMO_LUA=%q LUA_PATH=%q MEMO_SCOPE=%q "
-        .. "CLAUDE_TRANSCRIPT_PATH=%q CLAUDE_SESSION_ID=hooktest bash %q"):format(proj, path, LUA_ABS, REPO_PATH,
+        .. "CLAUDE_TRANSCRIPT_PATH=%q CLAUDE_SESSION_ID=hooktest bash %q </dev/null"):format(proj, path, LUA_ABS, REPO_PATH,
         HSCOPE, tr, (dir or (REPO .. "/hooks/claude")) .. "/pre_compact.sh"))
 end
 local alone = base .. "-hooks-alone"

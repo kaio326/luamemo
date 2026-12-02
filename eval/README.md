@@ -617,6 +617,37 @@ is reversed or false. Read that way (plan Phase 3.3, 2026-11-27), gemma-4 E4B fl
 concrete tokens kept **per 100 characters** of summary: plain "keeps" rewards a longer summary. A model is prompted in
 its own chat format, read from its template, and the report names it.
 
+For choosing a default model (plan Phase 4), three flags change the in-process model's request and need
+`--backend gguf`: `--threads N` sets its CPU threads (background maintenance runs with 2); `--prompt plain` asks for
+plain text instead of JSON and takes the answer's first line as the title; `--full` times a full batch exactly as
+scheduled maintenance builds one (20 memories clipped to a 4096 context, 600 answer tokens:
+`summarizers/gguf.request`). The report adds the run's peak memory (weights and the rest, Linux). With one backend,
+`--read NAME` also writes `NAME.json` (its summaries and each whole answer), and `--blind OUT NAME NAME…` puts those
+runs' summaries of the same batches into `OUT.md` in a shuffled order under letters, naming no model, with the
+letters' key in `OUT.key.json`: a reader who knows which model wrote a summary cannot mark it blind.
+
+What that found (2026-11-30, the same 12 batches, 4 threads, Q4_K_M; reversals marked blind, each checked against the
+notes and the code, then unblinded). The JSON prompt unless a row says plain text. For a JSON row, "parsed" counts
+what the summarizer would store, the first `{…}` of the answer (bare JSON, the whole answer: Qwen3.5 11 of 12,
+LFM2.5 3 of 12, gemma-4 none — it wraps it); for a plain-text row, an answer whose first line, with a heading mark,
+bold or a "Title:" label dropped, still has words — that line is the title, the rest the body, and a one-line answer
+is both — which the summarizer, asking for JSON, would not store:
+
+| model | parsed | keeps | invented | s/batch | peak memory | summaries with a reversal |
+|---|---|---|---|---|---|---|
+| gemma-4 E4B Q4_0 (the ceiling) | 12/12 | 15.7 % | 5.7 % | 97.5 | 7.2 GB | 1 |
+| Qwen3.5-0.8B | 11/12 | 17.6 % | 4.6 % | 22.8 | 932 MB | 3 |
+| SmolLM2-360M, plain text | 12/12 | 28.0 % | 0.5 % | 29.9 | 661 MB | 1 (most answers copy a note) |
+| Granite 4.0 350M, plain text | 12/12 | 13.9 % | 1.7 % | 11.0 | 636 MB | 2 (a third copy a note) |
+| LFM2.5-1.2B | 12/12 | 6.9 % | 1.7 % | 16.0 | 1.4 GB | — (over 1 GB) |
+| Gemma 3 1B | 5/12 | 21.0 % | 7.0 % | 43.9 | 1.2 GB | — |
+| Gemma 3 270M | 2/12 | 0 % | — | 6.4 | 0.4 GB | — |
+
+SmolLM2 and Granite write no usable JSON; in plain text they often repeat a note word for word, which "keeps" and
+"invented" cannot see (an echo keeps facts and invents none). None was good enough to summarize by default, so luamemo
+has no default language model: without `MEMO_GEN_MODEL` folded memories are joined as they were. Greedy text repeats
+exactly at a fixed thread count, but can differ between 2 and 4 threads.
+
 ### What a similarity threshold means (`eval/clustering_probe.lua`)
 
 `memo consolidate` groups memories by **single link** (A~B and B~C put all three together, however unlike A

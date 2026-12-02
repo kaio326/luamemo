@@ -8,7 +8,8 @@ memo's internal variables (a security fix), a linked `~/.luamemorc` kept on ever
 same-memory threshold measured per embedder (0.90 for hash), a clearer `memo usage`, background maintenance that
 yields to the agent and stops a model on time (and runs detached under Debian's LuaJIT too), a language model
 prompted in its own chat format, no original deleted on a summary that reverses it, and no summary made of the
-prompt's placeholder. The rest — the "Added" entries and the eval runners' shared helpers — is development tooling.
+prompt's placeholder; and, from plan Phase 4, Granite models prompted in their own format and a thinking model such
+as Qwen3.5 prompted with thinking off, as their templates do. The rest — the "Added" entries and the eval runners' shared helpers — is development tooling.
 
 - **Changed: importance breaks near-ties instead of deciding the order, and a relevant core memory comes first.**
   Search multiplied a memory's score by `√importance` (`MEMO_IMPORTANCE_CURVE=sqrt`). With a dense embedder, whose
@@ -110,6 +111,28 @@ prompt's placeholder. The rest — the "Added" entries and the eval runners' sha
   `eval/summarizer_bench.lua` writes prompts the same way and reports the format (it hardcoded Gemma's markers, which
   once made a ChatML model look broken). Tests: `eval/tests/test_chat_format.lua`, with the stand-in runtime
   (`eval/fixtures/stub_gguf_shim.c`) now also a language model that answers with the prompt it got.
+- **Changed: Granite's chat format, and thinking off for a thinking model.** Granite models (`<|start_of_role|>` turns)
+  were refused as a format luamemo could not write; they are now prompted as their template prompts them, with the
+  default system turn it always writes (Granite 4.0's "You are a helpful assistant. …"; none when the template builds
+  it from today's date, as Granite 3's does). A template that opens a plain answer with an empty `<think>` block —
+  Qwen3.5's by default, Qwen3's when thinking is turned off — gets that block after the model's turn opens: without
+  it Qwen3.5-0.8B wrote the block itself before its answer, and answered differently. `MEMO_GEN_MARKUP` takes
+  `granite`; `memo doctor` says "thinking off" when the block is sent. Found by running the small-model candidates
+  through luamemo's own prompt path.
+- **Added: the summarizer bench measures what a default model needs.** For the in-process model (each with
+  `--backend gguf`): `eval/summarizer_bench.lua --threads N` (its CPU threads), `--prompt plain` (no JSON asked; the
+  answer's first line is the title), `--full` (a full batch exactly as scheduled maintenance builds one: 20 memories,
+  4096 context, 600 answer tokens — the request now comes from `summarizers/gguf.request`, the one `summarize`
+  sends); its peak memory is reported too. With one backend, `--read NAME` also writes `NAME.json`, its summaries and
+  each whole answer (two runs compared by their text; why a batch did not parse); and `--blind OUT NAME…` puts
+  several such runs' summaries of the same batches into one reading file, shuffled under letters with no model named
+  and no reason a summary is missing, and their key into a file of its own. Tests: `eval/tests/test_summarizer_bench.lua`.
+  `extract.build_prompt`, used by tests only, is gone (`extract.run` sends `generate.prompt`'s prompt).
+- **Fixed (tests): the suite no longer hangs when it is started with an open stdin.** `eval/tests/run.lua` passed its
+  own stdin to every test file, and `test_cli` and `test_session_brief` run the session-start hook, which reads its
+  stdin to the end as Claude Code's hooks do: started from a tool or a CI step that keeps a pipe open there, both
+  files waited until their timeout. Each file now gets `/dev/null` (checked by `eval/tests/test_runner.lua`), and
+  every hook call in the tests closes stdin itself, as Claude Code does after the hook's JSON.
 - **Changed: "the same memory" is measured per embedder; with `hash` it is 0.90.** One threshold decides a duplicate
   write, a miss, a group to merge and an observation to reinforce, and its 0.95 had been measured with EmbeddingGemma 2
   only. Measured on the same 441 real notes with `hash` (`eval/clustering_probe.lua --embedder hash`), 0.95 found only

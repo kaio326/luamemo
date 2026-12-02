@@ -99,6 +99,13 @@ function H.same(a, b)
     return true
 end
 
+--- How many times `needle` occurs in `s`, taken literally (a chat marker's `|`, `.` or `-` is no pattern).
+function H.count_of(s, needle)
+    local n = 0
+    for _ in tostring(s):gmatch((needle:gsub("%p", "%%%0"))) do n = n + 1 end
+    return n
+end
+
 --- Hold an flock(2) on `path` from a process of its own for up to `seconds`, as a running `memo maintain` holds its
 --- lock → release(), held. release() ends that process (the kernel then drops the lock: nothing is cleaned up after
 --- it); held says whether the lock was taken.

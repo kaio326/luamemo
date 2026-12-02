@@ -220,7 +220,10 @@ for _, f in ipairs(files) do
     setenv("MEMO_DB", tmp .. "/db/" .. name .. ".db")   -- a new database per file
     local t0 = now()
     local limit = timeout_cmd and ("%s %d "):format(q(timeout_cmd), opts.timeout) or ""
-    local _, rc = sh(("%s%s %s > %s 2>&1"):format(limit, q(opts.lua), q(f), q(log)))
+    -- (stdin from /dev/null: a file that runs a hook which reads its stdin to the end, as Claude Code's hooks do,
+    -- would otherwise wait for the runner's own — forever when the suite is started with an open pipe there, as an
+    -- agent's tool or a CI step can start it: test_cli and test_session_brief hung to their timeout that way)
+    local _, rc = sh(("%s%s %s < /dev/null > %s 2>&1"):format(limit, q(opts.lua), q(f), q(log)))
     local secs = now() - t0
     local p, n, fails, tail, skips = counts(log)
     total_p, total_f = total_p + p, total_f + n

@@ -45,8 +45,10 @@ and a search never waits on a language model. It does three things:
   and lets stale scratch notes fade.
 - **Summarizing:** old, low-weight memories are summarized once a day by the language
   model you configured (`MEMO_GEN_MODEL`; without one they are joined as they were). Its
-  prompts are written in the chat format its template names (Gemma 4, Gemma 1–3 or
-  ChatML); for a model whose template names another, set `MEMO_GEN_MARKUP` — `memo
+  prompts are written in the chat format its template names (Gemma 4, Gemma 1–3, ChatML
+  or Granite), with what the template adds unasked: its default system turn, and the
+  empty thinking block a thinking model's template opens a plain answer with (Qwen3.5);
+  for a model whose template names another format, set `MEMO_GEN_MARKUP` — `memo
   doctor` shows which format is in use.
 - **Folding never deletes at once.** A memory folded into a summary or an observation is
   archived — hidden, kept for 30 days — and then reviewed against what replaced it. It is

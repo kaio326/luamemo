@@ -75,12 +75,6 @@ function M.prompt_body(turns)
     return INSTRUCTION .. "\n\nConversation:\n" .. table.concat(lines, "\n") .. "\n\nSignals:"
 end
 
---- M.prompt_body in the chat format `markup` names, after the default system turn `system` when there is one
---- (generate.wrap raises on an unknown format) — the prompt run sends, for a given format.
-function M.build_prompt(turns, markup, system)
-    return generate.wrap(M.prompt_body(turns), markup, system)
-end
-
 --- Parse the model completion into signal events (tolerant of markdown / quoting).
 function M.parse(text)
     local out = {}

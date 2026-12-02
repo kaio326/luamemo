@@ -150,13 +150,12 @@ check("parse: NONE yields no signals",        #extract.parse("NONE") == 0)
 check("parse: empty yields no signals",       #extract.parse("") == 0)
 local md = extract.parse('**CORRECTION:** "we use pgmoon"')
 check("parse: tolerates markdown/quotes",     md[1] and md[1].text == "we use pgmoon", md[1] and md[1].text)
--- The prompt's turn markup is the one named (generate.markup reads it from the model; test_chat_format covers it).
-local p3, p4 = extract.build_prompt({ "hi" }, "gemma"), extract.build_prompt({ "hi" }, "gemma4")
-check("build_prompt: Gemma 1–3 markup",
-    p3:find("^<start_of_turn>user\n") and p3:find("<end_of_turn>\n<start_of_turn>model\n$"))
-check("build_prompt: no format named is an error, not a guess", not pcall(extract.build_prompt, { "hi" }))
-check("build_prompt: Gemma 4 markup", p4:find("^<|turn>user\n") and p4:find("<turn|>\n<|turn>model\n$")
-    and not p4:find("start_of_turn", 1, true))
+-- The body carries no chat markup: run wraps it in the model's own format (generate.prompt; test_chat_format checks
+-- what run sends for each format).
+local body = extract.prompt_body({ "hi" })
+check("prompt_body: the instruction and the turn, no chat marker",
+    body:find("USER: hi", 1, true) and body:sub(-#"Signals:") == "Signals:" and not body:find("<start_of_turn>", 1, true)
+    and not body:find("<|turn>", 1, true) and not body:find("<|im_start|>", 1, true), body)
 
 -- =========================================================================
 header("Section 4 — generative sensor in-process (gated on MEMO_GEN_MODEL + LuaJIT)")

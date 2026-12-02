@@ -260,8 +260,8 @@ S{ env = "MEMO_MISS_THRESHOLD", key = "miss_threshold", type = "number", min = 0
    doc = "Similarity at which a new write reveals a memory a search missed (unset: the dedup threshold — one definition of \"the same memory\")." }
 S{ env = "MEMO_GEN_MODEL", key = "gen_model", type = "string", group = "learning",
    doc = "GGUF instruct model, in-process, for every generative feature: memo sense --generative, the scheduled summaries (MEMO_SUMMARIZER_ADAPTER=auto), consolidate's merge and the wording of the digest's observations." }
-S{ env = "MEMO_GEN_MARKUP", key = "gen_markup", type = "string", values = { "gemma4", "gemma", "chatml" }, group = "learning",
-   doc = "Chat format of the language model's turns: gemma4 (<|turn>), gemma (Gemma 1–3's <start_of_turn>) or chatml (<|im_start|>). Unset: read from the chat template the model ships; a model with none, or one in another format, gets no prompt until this is set (memo doctor shows what was found). Set, no template is read: a ChatML model's default system turn is then not sent — leave it unset for a model whose template names its format." }
+S{ env = "MEMO_GEN_MARKUP", key = "gen_markup", type = "string", values = { "gemma4", "gemma", "chatml", "granite" }, group = "learning",
+   doc = "Chat format of the language model's turns: gemma4 (<|turn>), gemma (Gemma 1–3's <start_of_turn>), chatml (<|im_start|>) or granite (<|start_of_role|>). Unset: read from the chat template the model ships; a model with none, or one in another format, gets no prompt until this is set (memo doctor shows what was found). Set, no template is read: the template's default system turn and its empty thinking block are then not sent — leave it unset for a model whose template names its format." }
 S{ env = "MEMO_GEN_NCTX", key = "gen_n_ctx", type = "integer", implied = 4096, min = 1, group = "learning",
    doc = "Context size of the generative model." }
 S{ env = "MEMO_GEN_NGL", key = "gen_n_gpu", type = "integer", implied = 0, min = -1, group = "learning",

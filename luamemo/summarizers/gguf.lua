@@ -40,14 +40,19 @@ function M._parse(text)
     return (_common.summary_of(json.decode(s:sub(a, b))))
 end
 
+--- What summarize asks the model: the prompt for these memories, each body clipped to fit cfg's context, and the
+--- answer's token limit (eval/summarizer_bench.lua --full times exactly this request).
+function M.request(memories, cfg)
+    return _common.summary_prompt(memories, M._fit_clip(#memories, cfg and cfg.gen_n_ctx)), MAX_TOKENS
+end
+
 function M.summarize(memories, cfg, opts)
     if type(memories) ~= "table" or #memories == 0 then return nil, "gguf.summarize: no memories" end
     if not llm.available(cfg) then
         return nil, "gguf.summarize: no language model (set MEMO_GEN_MODEL; memo gguf status shows the runtime)"
     end
-    local clip = M._fit_clip(#memories, cfg and cfg.gen_n_ctx)
-    local out, err = llm.chat(_common.summary_prompt(memories, clip), cfg,
-        { max_tokens = MAX_TOKENS, deadline = opts and opts.deadline })
+    local prompt, max_tokens = M.request(memories, cfg)
+    local out, err = llm.chat(prompt, cfg, { max_tokens = max_tokens, deadline = opts and opts.deadline })
     if not out then return nil, "gguf.summarize: " .. tostring(err) end
     local parsed = M._parse(out)
     if not parsed then return nil, "gguf.summarize: the model's answer holds no {title, body} object" end
