@@ -181,6 +181,156 @@ section("the hooks' calls to memo, observed (a stub memo records them)", functio
 end)
 
 -- ---------------------------------------------------------------------------
+-- guard_live_db.sh: a command or a write that names one of luamemo's databases asks the person first (on 2026-12-02
+-- an ad-hoc `luajit -e …` made the live database a script's argument, and the script truncated it).
+local GUARD = REPO .. "/hooks/claude/guard_live_db.sh"
+section("guard_live_db.sh: naming a luamemo database asks first", function()
+    local home = path("guard-home")
+    local function decide(input, env)
+        local out = H.sh(("printf '%%s' %s | env -i HOME=%q PATH=%q %s sh %q"):format(q(json.encode(input)), home,
+            H.sys_path(), env or "", GUARD))
+        local d = json.decode(out ~= "" and out or "{}") or {}
+        return ((d.hookSpecificOutput or {}).permissionDecision) or "allow", out
+    end
+    local function bash(cmd) return { tool_name = "Bash", tool_input = { command = cmd } } end
+    local data = home .. "/.local/share/luamemo"
+    for label, cmd in pairs({
+        ["the incident's command"] = "luajit -e 'x' real.jsonl " .. data .. "/proj-e1e31762.db " .. data .. "/other-3dc5f61c.db",
+        ["~/"] = "cp ~/.local/share/luamemo/proj-e1e31762.db /tmp/x",
+        ["$HOME/"] = "sqlite3 $HOME/.local/share/luamemo/notes.db .tables",
+        ["${HOME}/"] = "cat ${HOME}/.local/share/luamemo/notes.db",
+        ["a -wal"] = "truncate -s 0 ~/.local/share/luamemo/proj-e1e31762.db-wal",
+        ["a -shm"] = "rm ~/.local/share/luamemo/proj-e1e31762.db-shm",
+        ["a backup"] = "sqlite3 ~/.local/share/luamemo/backups/proj-e1e31762-20261203-000732.db 'DELETE FROM x'",
+        ["a bare <name>-<hash>.db after cd"] = "cd ~/.local/share/luamemo && rm proj-e1e31762.db",
+        ["the whole directory"] = "rm -rf ~/.local/share/luamemo",
+        ["everything in it"] = "rm ~/.local/share/luamemo/*",
+        ["a find over it"] = "find ~/.local/share/luamemo -name '*' -delete",
+        ["the directory alone"] = "ls ~/.local/share/luamemo",
+        ["a plain database name in it"] = "cat ~/.local/share/luamemo/notes.db",
+        ["eval-data/.. back out of the exclusion"] = "cat ~/.local/share/luamemo/eval-data/../notes.db",
+        ["eval-data/, then .. elsewhere in the command"] = "cd ~/.local/share/luamemo/eval-data/ && rm -rf ../*",
+        ["eval-data/ with a brace expansion that leaves it"] = "cat ~/.local/share/luamemo/eval-data/{../proj.db,x}",
+        ["a brace expansion: eval-data/ beside a live database, no .."] =
+            "cat {~/.local/share/luamemo/eval-data/x.db,~/.local/share/luamemo/proj.db}",
+        ["eval-data/ and a live database joined by ':' (one name to the regex)"] =
+            "P=~/.local/share/luamemo/eval-data/a.db:~/.local/share/luamemo/notes.db; IFS=:; rm -f $P",
+        ["eval-data/ climbed out of with $(dirname \"$PWD\")"] =
+            "cd ~/.local/share/luamemo/eval-data/ && cd \"$(dirname \"$PWD\")\" && rm -f *.db",
+        ["eval-data/ climbed out of in a file's name"] = "cd ~/.local/share/luamemo/eval-data/ && rm -f \"$(dirname \"$PWD\")\"/notes.db",
+        ["find -execdir from eval-data/ (runs in its parent)"] =
+            "find ~/.local/share/luamemo/eval-data/ -maxdepth 0 -execdir sh -c \"rm -f *.db\" \\;",
+        ["eval-data/ itself, a cd target"] = "cd ~/.local/share/luamemo/eval-data/ && ls",
+        -- (each way out of eval-data/ on its own: the command has that one and no other)
+        ["eval-data/ left through $( )"] =
+            "rm -f $(echo ~/.local/share/luamemo/eval-data/x.db | sed s,eval-data/x,notes,)",
+        ["eval-data/ left through backquotes"] =
+            "rm -f `echo ~/.local/share/luamemo/eval-data/x.db | sed s,eval-data/x,notes,`",
+        ["eval-data/ left through $PWD"] =
+            "cd ~/.local/share/luamemo/eval-data/x && echo $PWD | sed s,/eval-data/x,, | xargs -I D rm -f D/notes.db",
+        ["eval-data/ left through dirname"] =
+            "dirname ~/.local/share/luamemo/eval-data/x | xargs dirname | xargs -I D rm -f D/luamemo/notes.db",
+        ["eval-data/ left through cd -"] = "cd ~/.local/share/luamemo/eval-data/x && cd - && rm -f *.db",
+        ["eval-data/ left through popd"] = "pushd ~/.local/share/luamemo/eval-data/x && popd && rm -f *.db",
+        -- (the exception needs a command of plain words: whatever in the command line can build another path asks)
+        ["two paths joined for IFS=Z"] =
+            "P=$HOME/.local/share/luamemo/eval-data/a.dbZ$HOME/.local/share/luamemo/notes.db; IFS=Z; rm -f $P",
+        ["an eval-data/ path rewritten through a pipe"] = "echo ~/.local/share/luamemo/eval-data/x.db | sed s,eval-data/x,notes, | xargs rm -f",
+        ["an eval-data/ path cut by ${…%…}"] = "P=~/.local/share/luamemo/eval-data/x; rm -f ${P%/eval-data/x}/notes.db",
+        ["a script given an eval-data/ path"] =
+            "python3 -c 'import os,sys; os.remove(sys.argv[1].rsplit(\"/\",2)[0]+\"/notes.db\")' ~/.local/share/luamemo/eval-data/x/y",
+        ["an eval-data/ name in quotes"] = "ls '~/.local/share/luamemo/eval-data/x.db'",
+        ["an eval-data/ name on one of several lines"] = "cd ~/.local/share/luamemo/eval-data/x\ncd -\nrm -f notes.db",
+        ['"$HOME"/ (quoted)'] = 'rm -rf "$HOME"/.local/share/luamemo',
+        ["${XDG_DATA_HOME:-…}/ (the default expansion)"] = "rm -rf ${XDG_DATA_HOME:-$HOME/.local/share}/luamemo",
+        ['"$XDG_DATA_HOME"/ (quoted)'] = 'cat "$XDG_DATA_HOME"/luamemo/notes.db',
+        ["another home's"] = "cat /home/other/.local/share/luamemo/notes.db",
+    }) do
+        local d, out = decide(bash(cmd))
+        check("asks: " .. label, d == "ask", out)
+    end
+    local d1, out1 = decide(bash("cp /data/luamemo-old/notes.db /tmp/x"), "XDG_DATA_HOME=/data")
+    check("passes: a file in $XDG_DATA_HOME outside its luamemo directory (another name that starts with it)", d1 == "allow", out1)
+    local d2, out2 = decide(bash("cat /data/luamemo/notes.db"), "XDG_DATA_HOME=/data")
+    check("asks: the data directory as $XDG_DATA_HOME sets it", d2 == "ask", out2)
+    local d2s, out2s = decide(bash("cat /data/luamemo/notes.db"), "XDG_DATA_HOME=/data//")
+    check("asks: … even when $XDG_DATA_HOME ends with slashes", d2s == "ask", out2s)
+    local d3, out3 = decide(bash("cat $XDG_DATA_HOME/luamemo/notes.db"), "XDG_DATA_HOME=/data")
+    check("asks: $XDG_DATA_HOME/luamemo written as a variable", d3 == "ask", out3)
+    -- (a redirection or a separator ends a name: an eval-data/ file and a live database are two names, not one)
+    for label, cmd in pairs({
+        ["> over a live database"] = "cat $XDG_DATA_HOME/luamemo/eval-data/x.db>$XDG_DATA_HOME/luamemo/notes.db",
+        ["a script's output > over it"] = "luajit conv.lua $XDG_DATA_HOME/luamemo/eval-data/in.db>$XDG_DATA_HOME/luamemo/notes.db",
+        ["; then < from it"] = "cat $XDG_DATA_HOME/luamemo/eval-data/x.db;cat<$XDG_DATA_HOME/luamemo/notes.db",
+    }) do
+        local d, out = decide(bash(cmd), "XDG_DATA_HOME=/data")
+        check("asks: an eval-data/ file, then " .. label, d == "ask", out)
+    end
+    for label, cmd in pairs({
+        ["eval-data's benchmark database"] = "ls ~/.local/share/luamemo/eval-data/bench-100k.db",
+        ["a benchmark run on an eval-data/ database"] = "MEMO_DB=~/.local/share/luamemo/eval-data/golden/x.db luajit eval/golden_run.lua",
+        ["a test run"] = "luajit eval/tests/run.lua --only cli",
+        ["a scratch database"] = "MEMO_DB=/tmp/scratch/doc.db memo doctor",
+        ["memo backup"] = "memo backup",
+        ["no .db at all"] = "git status",
+        ["another directory whose name starts like it"] = "ls ~/.local/share/luamemo-website/x",
+        ["a name that only starts like a database's"] = "cat proj-e1e31762.dbfoo",
+    }) do
+        local d, out = decide(bash(cmd))
+        check("passes: " .. label, d == "allow", out)
+    end
+    local dw = decide({ tool_name = "Write", tool_input = { file_path = data .. "/proj-e1e31762.db", content = "x" } })
+    check("asks: the Write tool aimed at a database", dw == "ask")
+    local dn = decide({ tool_name = "NotebookEdit", tool_input = { notebook_path = data .. "/notes.db", new_source = "x" } })
+    check("asks: NotebookEdit aimed at one (notebook_path)", dn == "ask")
+    local dc = decide({ tool_name = "Write", tool_input = { file_path = "/work/USAGE.md", content = "see ~/.local/share/luamemo/proj-e1e31762.db" } })
+    check("passes: a write whose CONTENT names a database — only the path is judged", dc == "allow")
+    -- (luamemo's JSON writes "/" as "\/", as JSON may; Claude Code writes it plain: both are read)
+    local plain_slashes = H.sh(("printf '%%s' %s | env -i HOME=%q PATH=%q sh %q"):format(
+        q('{"tool_name":"Bash","tool_input":{"command":"rm -rf ~/.local/share/luamemo"}}'), home, H.sys_path(), GUARD))
+    check("asks: the same command with its slashes written plain", plain_slashes:find('"ask"', 1, true) ~= nil, plain_slashes)
+    for _, xdg in ipairs({ "/data", "/data//" }) do
+        local raw = H.sh(("printf '%%s' %s | env -i HOME=%q XDG_DATA_HOME=%q PATH=%q sh %q"):format(
+            q('{"tool_name":"Bash","tool_input":{"command":"cat /data/luamemo/notes.db"}}'), home, xdg, H.sys_path(), GUARD))
+        check("asks: $XDG_DATA_HOME's directory, slashes written plain (XDG_DATA_HOME=" .. xdg .. ")",
+            raw:find('"ask"', 1, true) ~= nil, raw)
+    end
+    local _, two = decide(bash("cat ~/.local/share/luamemo/a.db>~/.local/share/luamemo/b.db"))
+    check("the reason names each file on its own (a redirection ends a name)", two:find("~/.local/share/luamemo/a.db ", 1, true) ~= nil
+        and two:find("~/.local/share/luamemo/b.db)", 1, true) ~= nil and not two:find("a.db>", 1, true), two)
+    local _, why = decide(bash("cp ~/.local/share/luamemo/proj-e1e31762.db /tmp/x"))
+    check("the reason names the file and what to use instead", why:find("proj-e1e31762.db", 1, true) ~= nil
+        and why:find("memo backup", 1, true) ~= nil, why)
+    local _, wal = decide(bash("truncate -s 0 ~/.local/share/luamemo/proj-e1e31762.db-wal"))
+    local _, shm = decide(bash("cd /x && rm other-3dc5f61c.db-shm"))
+    local _, plain = decide(bash("rm ~/.local/share/luamemo/notes.db-wal"))   -- (in the directory, not named like a project's)
+    check("… the exact file: its -wal or -shm, not just the database's name", wal:find("proj-e1e31762.db-wal", 1, true) ~= nil
+        and shm:find("other-3dc5f61c.db-shm", 1, true) ~= nil and plain:find("notes.db-wal", 1, true) ~= nil,
+        wal .. " / " .. shm .. " / " .. plain)
+    -- (a PATH of its own: cat and sed and the rest, but jq only as the test wants it — none, or a stand-in that leaves a mark)
+    local bin = path("guard-bin")
+    os.execute(("mkdir -p %q"):format(bin))
+    for _, tool in ipairs({ "cat", "sed", "grep", "awk", "sort", "head", "tr", "touch" }) do
+        local at = H.sh("command -v " .. tool)
+        os.execute(("ln -sf %q %q"):format(at, bin .. "/" .. tool))
+    end
+    local nojq = H.sh(("printf '%%s' %s | env -i HOME=%q PATH=%q /bin/sh %q; echo rc=$?"):format(
+        q(json.encode(bash("cat ~/.local/share/luamemo/proj-e1e31762.db"))), home, bin, GUARD))
+    check("without jq (cat there, so the hook reaches its jq check) it passes and never fails the session", nojq == "rc=0", nojq)
+    local mark = path("jq-ran")
+    put(bin .. "/jq", ("#!/bin/sh\ntouch %q\nexec %q \"$@\"\n"):format(mark, H.sh("command -v jq")))
+    os.execute(("chmod 755 %q"):format(bin .. "/jq"))
+    local function ran_jq(input)
+        os.remove(mark)
+        H.sh(("printf '%%s' %s | env -i HOME=%q PATH=%q /bin/sh %q"):format(q(json.encode(input)), home, bin, GUARD))
+        return H.sh(("test -e %q && echo yes"):format(mark)) == "yes"
+    end
+    check("an ordinary edit (its text says db.open, .db) starts no jq — before every edit, it costs a shell's case",
+        not ran_jq({ tool_name = "Edit", tool_input = { file_path = "/work/x.lua", old_string = "db.open(path) -- a.db", new_string = "db.open(p)" } }))
+    check("(control) a command that names the directory does start it", ran_jq(bash("ls ~/.local/share/luamemo")))
+end)
+
+-- ---------------------------------------------------------------------------
 section("the plugin's hooks.json wires both", function()
     local hooks = (json.decode(H.slurp(REPO .. "/hooks/hooks.json") or "{}") or {}).hooks or {}
     local function command(event) return (((hooks[event] or {})[1] or {}).hooks or {})[1] end
@@ -191,6 +341,11 @@ section("the plugin's hooks.json wires both", function()
         pre and hooks.PreToolUse[1].matcher == "Write|Edit|NotebookEdit" and pre.command:find("hooks/claude/block_file_memory.sh", 1, true) ~= nil
         and pre.command:find("^bash ") ~= nil)
     check("both have a short timeout (the session never waits on them)", up and pre and (up.timeout or 99) <= 10 and (pre.timeout or 99) <= 10)
+    local guard = ((hooks.PreToolUse or {})[2] or {})
+    local gh = (guard.hooks or {})[1] or {}
+    check("PreToolUse (Bash|Write|Edit|NotebookEdit) runs hooks/claude/guard_live_db.sh through bash, short timeout",
+        guard.matcher == "Bash|Write|Edit|NotebookEdit" and tostring(gh.command):find("hooks/claude/guard_live_db.sh", 1, true) ~= nil
+        and tostring(gh.command):find("^bash ") ~= nil and (gh.timeout or 99) <= 10, gh.command)
     -- SessionStart is the installer's script too, told it is the plugin's (a project without a .luamemorc gets the brief)
     local ss = command("SessionStart")
     check("SessionStart runs hooks/claude/session_start.sh through bash with LUAMEMO_ANY_PROJECT=1", ss and ss.type == "command"

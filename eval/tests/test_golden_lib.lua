@@ -2,7 +2,7 @@
 -- deterministic and stratified, pooling hides who found what, scoring notices a changed memory, the statistics
 -- match values worked out by hand, and a gate reports each line (and never calls "not run" a pass).
 --
---   luajit eval/tests/test_golden_lib.lua      (test_golden.lua is another test: the golden fixtures of the CLI and MCP routes)
+-- Run: luajit eval/tests/run.lua --only golden_lib   (only through the runner; test_golden.lua is another test: the golden fixtures of the CLI and MCP routes)
 
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local H = require("eval.tests._harness")

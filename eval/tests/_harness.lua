@@ -5,6 +5,8 @@
 --   local T = H.new("Federation client")          -- the results line's label
 --   local check, section = T.check, T.section     -- … T.finish() at the end
 
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
+
 local H = {}
 
 --- Result counting. check / pass / fail print [PASS] / [FAIL] lines (the suite

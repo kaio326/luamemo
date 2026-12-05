@@ -3,7 +3,7 @@
 -- deterministic permutation, JSON Lines errors name the bad line, the median is the median, and text for a terminal
 -- loses its escape sequences.
 --
---   luajit eval/tests/test_eval_lib.lua
+-- Run: luajit eval/tests/run.lua --only eval_lib   (only through the runner)
 
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local H = require("eval.tests._harness")

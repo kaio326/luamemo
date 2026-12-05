@@ -5,7 +5,7 @@
 -- in-process model's own flags are refused for another backend; and the plain prompt's JSON line is still the one
 -- summarizers/_common writes.
 --
---   luajit eval/tests/test_summarizer_bench.lua
+-- Run: luajit eval/tests/run.lua --only summarizer_bench   (only through the runner)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
 local H = require("eval.tests._harness")

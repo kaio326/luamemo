@@ -2,7 +2,7 @@
 -- a failing child, an empty stdout, a missing metric, too few rounds and a loaded machine are all refused,
 -- and the order of the variants alternates.
 --
---   luajit eval/tests/test_nn_bench.lua
+-- Run: luajit eval/tests/run.lua --only nn_bench   (only through the runner)
 
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local H = require("eval.tests._harness")

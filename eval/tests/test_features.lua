@@ -7,10 +7,10 @@
 --   Section 5: Temporal NLQ   (natural-language time-expression parsing + routing)
 --   Section 6: Embed Probe    (pure-Lua: dead embedder, skip_embed_probe, hash exempt)
 --
--- Usage (the test runner sets a new MEMO_DB per file):
---   MEMO_DB=/tmp/test_features.db luajit eval/tests/test_features.lua
+-- Run: luajit eval/tests/run.lua --only features   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local db     = require("luamemo.db")
 local memory = require("luamemo")

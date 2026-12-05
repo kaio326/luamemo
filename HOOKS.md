@@ -1,8 +1,9 @@
 # Claude Code hooks and the VS Code plugin
 
 Besides MCP, luamemo plugs into the agent's own events: the brief at session start,
-what you type reaching memory, conversation saved before compaction, and no file memory
-beside luamemo. A memory written in `session:<id>` is invisible to the next session;
+what you type reaching memory, conversation saved before compaction, no file memory
+beside luamemo, and a question before a command or write that names a luamemo database.
+A memory written in `session:<id>` is invisible to the next session;
 `memory_promote` folds a session scope into one summary in a long-term scope at the end
 — see [SESSION_CONTINUITY.md](SESSION_CONTINUITY.md), which also lists the conventions
 for capturing a conversation (scopes, kinds, dedup per kind).
@@ -56,6 +57,29 @@ already on. Without it, **`memo calibrate` sets everything up** (its last phase;
   in a project that has a `.luamemorc`, a write under `~/.claude/projects/*/memory/` is
   denied with a pointer to the luamemo tools — Claude Code's own file memory is invisible
   to luamemo's search, brief and learning. Projects without luamemo keep it.
+- **PreToolUse** (`hooks/claude/guard_live_db.sh`, matcher `Bash|Write|Edit|NotebookEdit`),
+  in every project: a command or a file write that names luamemo's data directory or
+  anything in it asks you first — the directory itself (`rm -rf <dir>`, `<dir>/*`,
+  `find <dir>`, `ls <dir>`), a database, a backup. The directory counts written out
+  (`$XDG_DATA_HOME/luamemo`, else `~/.local/share/luamemo`), as any path ending
+  `.local/share/luamemo` (`~/`, `"$HOME"/`, `${HOME}/`, another home) or through
+  `XDG_DATA_HOME` in any form (`"$XDG_DATA_HOME"/`, `${XDG_DATA_HOME:-…}/`). A file named
+  like a project's database (`<name>-<8 hex digits>.db`, `-wal`, `-shm`) counts anywhere.
+  Let through: a path that holds `/eval-data/<name>` (luamemo's `eval-data/` holds
+  benchmark databases; not `eval-data/` itself) in a command of plain words only —
+  letters, digits, `_ . / = ~ -` and spaces, one line, no `..` — so
+  `MEMO_DB=~/.local/share/luamemo/eval-data/x.db luajit eval/golden_run.lua` passes, and a
+  command with `$`, quotes, a pipe, `;`, `&`, a glob or brackets (the shell's ways to build
+  another path) asks. A name ends where the path does, and at a space, a quote or
+  `; | & < > ( )` (`luamemo-website`, `x.dbfoo` are other names). It is there to stop an
+  agent naming a live database by accident (the incident's shape), not a sandbox: it reads
+  the command's text, so a path built at run time — by the shell or by a program given an
+  `eval-data/` path —, a relative one after `cd`, `./` inside the path or a link to the
+  directory are not seen. Only `memo` and the MCP server open
+  those files:
+  an agent's ad-hoc command that names one can destroy it — on 2026-12-02 one made a live
+  database a script's argument, and the script truncated it. The reason it gives says what
+  to use instead (`memo`, or a copy from `memo backup`); you can still say yes.
 - **PreCompact** and **PostToolUse** (`hooks/claude/pre_compact.sh`, `post_message.sh`;
   wired by `memo agent install --with-transcripts`): save the last messages of the
   conversation into `session:<session id>` before Claude Code compacts the context, and

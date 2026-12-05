@@ -4,7 +4,7 @@
 -- larger than asked, answers are parsed strictly and saved at once, the in-process model is cached per model, and
 -- the report's numbers match values worked out by hand.
 --
---   luajit eval/tests/test_golden_turns.lua
+-- Run: luajit eval/tests/run.lua --only golden_turns   (only through the runner)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
 local H = require("eval.tests._harness")

@@ -9,10 +9,10 @@
 --      unrelated query (it gets a real 0 vector score)
 --   6. util.cosine is NULL-safe
 --
--- Requires MEMO_DB.
--- Run: luajit eval/tests/test_index_embedcost.lua
+-- Run: luajit eval/tests/run.lua --only index_embedcost   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local PASS, FAIL = 0, 0
 local function pass(m) PASS = PASS + 1; io.write("[PASS] " .. m .. "\n") end

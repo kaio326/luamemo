@@ -7,10 +7,11 @@
 --   5. index.status() shows correct counts
 --   6. Re-running index.ingest() is idempotent (no duplicate rows)
 --
--- Requires MEMO_DB (the database; the test runner sets a new one per file).
--- Run: luajit eval/tests/test_index_ingest.lua [--root <path>] [--scope codeindex:test]
+-- Run: luajit eval/tests/run.lua --only index_ingest   (only through the runner: it sets MEMO_DB, a new
+-- database per file; indexes this checkout into codeindex:test_ingest)
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local PASS, FAIL = 0, 0
 
@@ -29,14 +30,10 @@ local function assert_eq(a, b, label)
 end
 
 -- ---------------------------------------------------------------------------
--- Parse args and setup
+-- Setup
 -- ---------------------------------------------------------------------------
 local root  = "."
 local scope = "codeindex:test_ingest"
-for i, a in ipairs(arg or {}) do
-    if a == "--root"  and arg[i+1] then root  = arg[i+1] end
-    if a == "--scope" and arg[i+1] then scope = arg[i+1] end
-end
 
 -- Check MEMO_DB.
 local db_name = os.getenv("MEMO_DB")

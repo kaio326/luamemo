@@ -8,10 +8,11 @@
 --      with no MEMO_* environment and no sourced .luamemorc (memo reads it)
 --
 -- Drives the real ./cli/memo brief path (the same command the SessionStart hook
--- runs). Requires MEMO_DB + a POSIX shell with the `memo` CLI.
--- Run: luajit eval/tests/test_session_brief.lua
+-- runs). Needs a POSIX shell with the `memo` CLI.
+-- Run: luajit eval/tests/run.lua --only session_brief   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local PASS, FAIL = 0, 0
 local function pass(m) PASS = PASS + 1; io.write("[PASS] " .. m .. "\n") end

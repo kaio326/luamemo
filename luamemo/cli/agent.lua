@@ -10,6 +10,7 @@
 --           SessionStart      session_start.sh      the brief, injected into the session
 --           UserPromptSubmit  user_prompt.sh        what the user says → memo sense (corrections, rules)
 --           PreToolUse        block_file_memory.sh  no file memory in a project that uses luamemo
+--           PreToolUse        guard_live_db.sh      a command or write naming a luamemo database asks the person first
 --         (--with-transcripts also: PreCompact pre_compact.sh, PostToolUse post_message.sh — the
 --         conversation's last messages saved as tier-0 memories. They stay wired on later runs; --no-transcripts
 --         takes them out);
@@ -48,6 +49,7 @@ local HOOKS = {
     { event = "SessionStart",     script = "session_start.sh",     timeout = 10 },
     { event = "UserPromptSubmit", script = "user_prompt.sh",       timeout = 5 },
     { event = "PreToolUse",       script = "block_file_memory.sh", timeout = 5, matcher = "Write|Edit|NotebookEdit" },
+    { event = "PreToolUse",       script = "guard_live_db.sh",     timeout = 5, matcher = "Bash|Write|Edit|NotebookEdit" },
     { event = "PreCompact",       script = "pre_compact.sh",       timeout = 10, transcripts = true },
     { event = "PostToolUse",      script = "post_message.sh",      timeout = 10, matcher = "*", transcripts = true },
 }
@@ -655,7 +657,8 @@ Usage: memo agent install [--with-transcripts | --no-transcripts] [--dry-run] [-
        memo agent import-notes [--dir PATH] [--dry-run]
 
 Makes luamemo the agent's memory in Claude Code: hooks (the brief at session start; what you say
-→ corrections and standing rules reach memory; no file memory in a luamemo project) merged into
+→ corrections and standing rules reach memory; no file memory in a luamemo project; a command or
+write that names a luamemo database asks you first) merged into
 ~/.claude/settings.json, a luamemo block in ~/.claude/CLAUDE.md, and the project's existing
 Claude Code memory notes moved into luamemo. memo calibrate does it (without asking; skip it
 with memo calibrate --no-agent). See HOOKS.md.]]

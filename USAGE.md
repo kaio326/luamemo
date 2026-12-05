@@ -9,7 +9,7 @@ commands, settings and the codebase map. The MCP tools an agent calls are in
 | Path | What |
 |---|---|
 | `~/.local/share/luamemo/<name>.db` | one database per project (`$XDG_DATA_HOME/luamemo`; the directory is 0700, the files 0600). An org's projects on one machine share one. |
-| `~/.local/share/luamemo/backups/` | `memo backup`'s copies |
+| `~/.local/share/luamemo/backups/` | `memo backup`'s copies, and the daily automatic ones (`<name>-auto-<id>-<date-time>.db`, the newest 7 kept) |
 | `~/.config/luamemo/` | `vault.key` (the vault's key), `keyring.db` / `keyring.key` (this device's identity), `orgs.json` (which database each org uses), `trusted_rc` (settings files you trusted), `clients.json` (the MCP clients that started luamemo: names and versions) — `MEMO_FEDERATION_DIR` moves it |
 | `<project>/.luamemorc` | the project's settings: which database, which embedder (kept out of git) |
 | `~/.luamemorc` | settings for every project |
@@ -25,6 +25,43 @@ memo export > my-app.jsonl            # memories + facts as JSON Lines (vectors 
 memo import my-app.jsonl --db other   # into another database — re-embedded if its embedder differs
 ```
 
+Background maintenance also backs each database up on its own, at most once a day
+(`MEMO_BACKUP_INTERVAL_HOURS`, 24; 0 turns it off) and before it changes anything: the
+same copy as `memo backup`, opened again and checked (`PRAGMA integrity_check`) — a copy
+that fails is removed and the run reports it — keeping the newest `MEMO_BACKUP_KEEP` (7)
+of that database (`<name>-auto-<id>-<date-time>.db`; `<id>` tells two databases with one
+file name apart). When a backup holds less than half the memories an earlier one (taken
+since the last kept one) holds, the newest of those that still holds at least half is kept
+besides — whatever the rotation, or a count that grows back, says — until you delete it: a
+database emptied by mistake and noticed a week later still has its last good backup. Once
+a backup is kept, only backups taken after it are measured: emptied again after it grew
+back, the regrown database's newest backup is kept too, and deleting a kept one never makes
+an older, fuller one kept in its place. The session brief, `memo doctor` and `memo
+maintain` run by hand name each one until then (a background run's log line names them
+when it takes a backup); delete it once the smaller database is what you want.
+Maintenance never removes a backup you made with `memo backup`. With
+`MEMO_MAINTENANCE_BACKGROUND=false` no automatic backup is taken (there is no background
+run): run `memo maintain` or `memo backup` yourself. A copy whose process died is left
+under the backup's name plus `.partial-<random>`, never under a backup's name; the next
+automatic backup removes its own, and one of `memo backup`'s can simply be deleted. A backup keeps what the database held
+then — memories deleted since, and the vault's secrets (encrypted), stay in the automatic
+ones until they rotate out, about a week (a kept one: until you delete it).
+
+### Restore a backup
+
+1. If the database looks damaged, copy it first — the file and its `-wal` and `-shm`
+   beside it — while they are there: when the last program using a database closes it,
+   SQLite folds the `-wal` into the file and deletes it.
+2. Stop what uses the database: the agents' sessions (their MCP servers) and any
+   `memo maintain`.
+3. Move the database file and its `-wal` and `-shm` aside (keep them), and copy the
+   backup in under the database's name. All three go: an old `-wal` next to a restored
+   file would be replayed over it.
+4. Start a session (or `memo doctor`) and check it.
+
+To look into a backup without restoring it, copy it first and point `MEMO_DB` at the
+copy: an open database can change (maintenance runs on it), and the backup must not.
+
 A backup is the database alone: keep `~/.config/luamemo/vault.key` too, or the secrets
 in it can't be read. Importing the same export twice adds nothing. Moving to another
 embedder: `memo config set …` then `memo reembed --all` ([EMBEDDERS.md](EMBEDDERS.md)).
@@ -39,7 +76,9 @@ search hides tier 0 unless asked (`tier_min: 0`).
 Self-maintenance is on by default and runs beside the agent, never inside its calls: a
 write that makes it due starts `memo maintain` as a silent background process (so does
 the session brief, once a day, when a review is due or the usage log is to be pruned),
-and a search never waits on a language model. It does three things:
+and a search never waits on a language model. Each run first takes the daily checked
+backup when one is due (above, "Where your data lives"; not when maintenance runs inside
+the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
 
 - **The digest** promotes memories proven useful, folds related ones into observations
   and lets stale scratch notes fade.
@@ -80,7 +119,7 @@ and a search never waits on a language model. It does three things:
 | `memo maintain [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet] [--max-seconds N]` | The maintenance that runs beside the agent — the digest, one batch of summarizing, the review of folded memories whose grace period is over, the learned reranker's training, the usage log's retention. A write that makes it due starts it in the background, silent (`<database>.maintenance.log` has the result); run by hand it prints a line per scope, and what went wrong. `--max-seconds N` (default 900): no part is started after N seconds, for the whole run however many scopes `--all` takes, and the review stops there, and so does an in-process language model's answer in progress (a summary cut short is never stored: its memories stay as they were; an observation whose wording is cut short is made from its best member's text instead); N must be a positive number or it is a usage error. The in-process models compute with `MEMO_MAINTAIN_THREADS` threads (2) here, and a run a write starts has a lower priority (`nice -n 10`) |
 | `memo usage [--scope S] [--days N] [--gap SECONDS] [--json]` | What the usage log says about how your agent really uses memory — searches, follow-ups within `--gap` seconds (default 120: asked again / in other words), what was said afterwards, where a memory confirmed useful stood in the results. Needs `MEMO_FEEDBACK_ENABLED=true`; reads only |
 | `memo eval status / install / fetch / run / history / build-corpus` | The retrieval benchmarks on your machine — R@k, miss rate, bytes to the right memory — from an optional, checksum-checked kit ([eval/README.md](eval/README.md)) |
-| `memo ping` / `memo doctor` | Health check (libraries, database, embedder) / corpus health (truncation, row sizes), the GGUF runtime when the embedder is `gguf_ffi`, the language model's chat format (read from its file without loading it; exit 1 when it is one luamemo can't write), where the same-memory threshold comes from (a warning when the embedder was never measured), and MCP clients too old for something luamemo needs |
+| `memo ping` / `memo doctor` | Health check (libraries, database, embedder) / corpus health (truncation, row sizes), the GGUF runtime when the embedder is `gguf_ffi`, the language model's chat format (read from its file without loading it; exit 1 when it is one luamemo can't write), where the same-memory threshold comes from (a warning when the embedder was never measured), a backup kept because the database lost more than half its memories (a warning), and MCP clients too old for something luamemo needs |
 | `memo write` / `search` / `recent` / `get` / `update` | The memories, as the MCP tools do |
 | `memo delete ID` · `memo delete --scope S [--kind K] [--meta JSON] [--yes]` | Delete one (a `warning` in the answer when the observations made from it could not be removed), or preview a filter and delete it with `--yes` |
 | `memo context QUERY` | Search + current facts in one block, formatted for an agent |

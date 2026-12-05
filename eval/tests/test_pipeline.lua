@@ -4,10 +4,10 @@
 --   Section 2: Digest      (hippocampus digest: tier-0 processing, purge, dry_run)
 --   Section 3: MCP Tools   (memory_status, memory_reconnect, memory_diary_write/read)
 --
--- Usage (the test runner sets a new MEMO_DB per file):
---   MEMO_DB=/tmp/test_pipeline.db luajit eval/tests/test_pipeline.lua
+-- Run: luajit eval/tests/run.lua --only pipeline   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local db     = require("luamemo.db")
 local memory = require("luamemo")

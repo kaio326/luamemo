@@ -2,10 +2,10 @@
 -- Phase 9 — signal capture. Section 1: heuristic detector (pure, no DB).
 -- (Section 2 — the orchestrator — is DB-backed and appended below.)
 --
--- Usage (the test runner sets a new MEMO_DB per file):
---   MEMO_DB=/tmp/test_sensing.db luajit eval/tests/test_sensing.lua
+-- Run: luajit eval/tests/run.lua --only sensing   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local pass, fail = 0, 0
 local function check(l, ok, d) if ok then io.write("[PASS] " .. l .. "\n"); pass = pass + 1

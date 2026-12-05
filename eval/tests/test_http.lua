@@ -10,6 +10,7 @@
 -- Run: luajit eval/tests/run.lua --only http
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local http = require("luamemo.http")
 local util = require("luamemo.util")

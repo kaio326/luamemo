@@ -87,7 +87,8 @@
 #                   | uninstall | status
 #                   | import-notes [--dir PATH] [--dry-run]
 #                   (Claude Code: hooks in ~/.claude/settings.json — the brief at session start,
-#                    what you say reaches memory, no file memory in a luamemo project — a luamemo
+#                    what you say reaches memory, no file memory in a luamemo project, a command
+#                    or write that names a luamemo database asks you first — a luamemo
 #                    block in ~/.claude/CLAUDE.md, the project's Claude memory notes moved into
 #                    luamemo; memo calibrate does it, memo agent --help)
 #
@@ -107,7 +108,10 @@
 #
 #   memo backup     [PATH] [--force] [--db NAME|PATH]
 #                   (a consistent copy of the database, safe while luamemo is in
-#                    use; default ~/.local/share/luamemo/backups/<name>-<time>.db)
+#                    use, checked (PRAGMA integrity_check) before it is reported;
+#                    default ~/.local/share/luamemo/backups/<name>-<time>.db — where
+#                    maintenance also keeps its daily <name>-auto-*.db, the newest
+#                    MEMO_BACKUP_KEEP; a backup by hand is never removed)
 #
 #   memo export     [--scope SCOPE]... [--no-vectors] [--out FILE] [--db NAME|PATH]
 #   memo import     FILE|- [--dedup append|skip|update] [--scope SCOPE] [--dry-run]
@@ -210,7 +214,9 @@
 #
 #   memo maintain   [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet]
 #                   [--max-seconds N]
-#                   (the maintenance that runs beside the agent — the digest, one batch of
+#                   (the maintenance that runs beside the agent — first a checked backup of
+#                    the database when one is due (MEMO_BACKUP_INTERVAL_HOURS), whichever
+#                    parts are chosen, then the digest, one batch of
 #                    summarizing, the review of folded memories whose grace period is over, the
 #                    learned reranker's training. A write that makes it due starts it in the
 #                    background, silent (so does the session brief, once a day, for a review

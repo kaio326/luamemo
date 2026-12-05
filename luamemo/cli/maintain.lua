@@ -1,7 +1,9 @@
 -- luamemo.cli.maintain
 --
 -- `memo maintain [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet] [--max-seconds N]` — the
--- maintenance that runs beside the agent: the digest (tier promotion, observations), one bounded batch of summarizing,
+-- maintenance that runs beside the agent: first a checked backup of the database when one is due (luamemo.backup:
+-- MEMO_BACKUP_INTERVAL_HOURS, 24; <data dir>/backups/<name>-auto-…, the newest MEMO_BACKUP_KEEP kept; by hand it
+-- prints a "backup" line), then the digest (tier promotion, observations), one bounded batch of summarizing,
 -- the review of folded memories whose grace period is over (luamemo.fold) and the training of the scope's learned
 -- reranker when it is due (MEMO_LEARN_INTERVAL_DAYS; promoted only if it beats the current ranking on held-out
 -- data). A write that makes it due starts this as a background process, and so does the session brief, once a day,
@@ -59,6 +61,11 @@ end
 
 -- What one scope's run did, as lines on stdout
 local function report(maintenance, scope, res)
+    local b = res.backup
+    if b and b.path then
+        io.write(("%s: backup %s (%d memories, checked)%s\n"):format(scope, b.path, b.memories or 0,
+            (b.removed or 0) > 0 and (" · " .. b.removed .. " older removed") or ""))
+    end
     io.write(("%s: digest %s · summarized %s · review %s\n"):format(scope,
         digest_text(res.digest), summarize_text(res.summarize), review_text(res.review, res.digest ~= nil)))
     local problems = maintenance.problems(res)
@@ -68,6 +75,7 @@ local function report(maintenance, scope, res)
     end
     if res.learn then io.write(("%s: learned reranker %s\n"):format(scope, learn_text(res.learn))) end
 end
+M._report = report   -- (tests)
 
 local function usage() io.stderr:write(USAGE); os.exit(2) end
 
@@ -135,6 +143,11 @@ function M.run(argv)
                 end
                 local res = maintenance.run(scope, what, { deadline = deadline })
                 if not quiet then report(maintenance, scope, res) end
+            end
+            -- (a backup kept because the database shrank: said on every run by hand, until the person deletes it)
+            if not quiet then
+                local backup = require("luamemo.backup")
+                for _, k in ipairs(backup.kept()) do io.write(backup.kept_text(k), "\n") end
             end
         end)
         maintenance.unlock()

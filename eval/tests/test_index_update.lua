@@ -5,10 +5,10 @@
 --   3. Delete a file → all associated rows deleted
 --   4. Add a new file → new rows created
 --
--- Requires MEMO_DB to be set.
--- Run: luajit eval/tests/test_index_update.lua
+-- Run: luajit eval/tests/run.lua --only index_update   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local PASS, FAIL = 0, 0
 

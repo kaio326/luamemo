@@ -11,6 +11,7 @@
 -- Run: luajit eval/tests/run.lua --only index_multilang
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local PASS, FAIL = 0, 0
 local function pass(m) PASS = PASS + 1; io.write("[PASS] " .. m .. "\n") end

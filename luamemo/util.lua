@@ -429,6 +429,16 @@ function M.real_dir(dir)
     return p
 end
 
+--- A path that names the same file from any working directory → path | nil (the working directory can't be read).
+--- A relative one gets the working directory in front — its real path, as `pwd -P` gives it (a leading "./"
+--- dropped); the path itself is not resolved, and an absolute one is returned as it is.
+function M.absolute(p)
+    if type(p) ~= "string" or p == "" then return nil end
+    if p:sub(1, 1) == "/" then return p end
+    local cwd = M.real_dir(".")
+    return cwd and (cwd .. "/" .. p:gsub("^%./", "")) or nil
+end
+
 --- Does a file exist and open for reading?
 function M.exists(p)
     local f = type(p) == "string" and p ~= "" and io.open(p, "rb")
@@ -503,11 +513,8 @@ function M.is_writable(p) return path_test("-w", p) end
 local MAX_LINKS = (jit and (jit.os == "OSX" or jit.os == "BSD")) and 32 or 40
 function M.canonical(p)
     if type(p) ~= "string" or p == "" then return nil end
-    if p:sub(1, 1) ~= "/" then   -- relative: from the working directory, as the kernel starts (its links not counted)
-        local cwd = M.real_dir(".")
-        if not cwd then return nil end
-        p = cwd .. "/" .. p
-    end
+    p = M.absolute(p)   -- (relative: from the working directory, as the kernel starts — its links not counted)
+    if not p then return nil end
     local parts = {}
     for part in p:gmatch("[^/]+") do parts[#parts + 1] = part end
     -- a final "/" (the path's, or the target's of a link that ends it) names a directory: a file or nothing is no answer

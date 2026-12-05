@@ -5,10 +5,10 @@
 --   3. Affected symbols attributed in diff row metadata
 --   4. CLI round-trip: memo index diff --commit <sha> ingestable
 --
--- Requires MEMO_DB to be set.
--- Run: luajit eval/tests/test_index_diff.lua
+-- Run: luajit eval/tests/run.lua --only index_diff   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local PASS, FAIL = 0, 0
 

@@ -6,10 +6,10 @@
 --   Section 4: Promote      (memory.promote session-continuity helper)
 --   Section 5: Decay+Dedup+Summary (decay ranking, dedup merge, summarizer compaction)
 --
--- Usage (the test runner sets a new MEMO_DB per file):
---   MEMO_DB=/tmp/test_core.db luajit eval/tests/test_core.lua
+-- Run: luajit eval/tests/run.lua --only core   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local db     = require("luamemo.db")
 local memory = require("luamemo")

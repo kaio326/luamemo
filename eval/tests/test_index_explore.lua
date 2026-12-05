@@ -6,10 +6,11 @@
 --   4. Results are deduplicated (a symbol appears once across legs)
 --   5. all = matched ∪ callers ∪ callees with no duplicate ids
 --
--- Requires MEMO_DB. Builds a fresh index (needs Phase 4 KG facts).
--- Run: luajit eval/tests/test_index_explore.lua
+-- Builds a fresh index (needs Phase 4 KG facts).
+-- Run: luajit eval/tests/run.lua --only index_explore   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local PASS, FAIL = 0, 0
 

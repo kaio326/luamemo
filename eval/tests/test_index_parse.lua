@@ -4,9 +4,10 @@
 --   2. parser.parse_file() extracts ≥95% of real symbols with 0 crashes
 --   3. checksum.file() produces stable, collision-free hashes
 --
--- Run: luajit eval/tests/run.lua --only index_parse   (or luajit eval/tests/test_index_parse.lua --root <path>)
+-- Run: luajit eval/tests/run.lua --only index_parse   (only through the runner; walks this checkout)
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local walker   = require("luamemo.index.walker")
 local parser   = require("luamemo.index.parser")
@@ -24,12 +25,9 @@ local function assert_eq(a, b, label)
 end
 
 -- ---------------------------------------------------------------------------
--- Parse root from args
+-- The tree walked: this checkout
 -- ---------------------------------------------------------------------------
 local root = "."
-for i, a in ipairs(arg or {}) do
-    if a == "--root" and arg[i+1] then root = arg[i+1] end
-end
 
 -- ---------------------------------------------------------------------------
 -- Test 1: Walker

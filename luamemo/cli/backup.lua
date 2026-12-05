@@ -3,10 +3,16 @@
 -- `memo backup [PATH] [--force] [--db NAME|PATH]` — a consistent copy of this project's
 -- database (or --db's), safe
 -- while luamemo is in use (SQLite's VACUUM INTO copies one snapshot, other processes
--- go on reading and writing). PATH: a file, or a directory to put it in; default
--- <data dir>/backups/<name>-<UTC date-time>.db. --force replaces an existing PATH
--- (never the database itself). The copy is a complete luamemo database, 0600: to use
--- it, point MEMO_DB at it — or copy it over the database while nothing has it open.
+-- go on reading and writing), checked before it is reported (luamemo.backup.take: a copy
+-- that fails PRAGMA integrity_check is removed). PATH: a file, or a directory to put it in;
+-- default <data dir>/backups/<name>-<UTC date-time>.db. --force replaces an existing PATH
+-- (never the database itself). Background maintenance also takes backups on its own
+-- (MEMO_BACKUP_INTERVAL_HOURS, MEMO_BACKUP_KEEP): <name>-auto-<…>.db; these by hand are
+-- never removed by it. The copy is a complete luamemo database, 0600, written as
+-- <PATH>.partial-<random> and renamed only once it passed its check (a file that took PATH
+-- meanwhile is left as it is). To restore it: stop what uses the database, move it and its
+-- -wal and -shm aside, copy the backup in under the database's name (USAGE.md, "Restore a
+-- backup"); to look into it, point MEMO_DB at a copy of it.
 -- The vault's secrets are in it, encrypted: reading them needs this machine's vault
 -- key (by default ~/.config/luamemo/vault.key), which is not in it — nor is the
 -- federation keyring (~/.config/luamemo).
@@ -48,49 +54,34 @@ function M.run(argv)
     if src == ":memory:" then die("an in-memory database can't be backed up") end
     if not exists(src) then die("no database at " .. src .. " yet — nothing to back up") end
 
-    local name = src:match("([^/]+)%.db$") or src:match("([^/]+)$")
-    local file = name .. "-" .. os.date("!%Y%m%d-%H%M%S") .. ".db"
+    local backup = require("luamemo.backup")
     local target
-    if not path then
-        local dir = db.data_dir() .. "/backups"
-        db.private_dir(dir)
-        target = dir .. "/" .. file
-    elseif is_dir(path) then
-        target = path:gsub("/+$", "") .. "/" .. file
-    else
-        target = path
-    end
+    if not path then target = backup.target(src)
+    elseif is_dir(path) then target = path:gsub("/+$", "") .. "/" .. backup.file_name(src)
+    else target = path end
     if exists(target) then
         local rt = realpath(target)
         if rt and rt == realpath(src) then die(target .. " is the database itself") end
         if not force then die(target .. " exists — pick another path, or replace it with --force") end
-        for _, sfx in ipairs({ "", "-wal", "-shm" }) do os.remove(target .. sfx) end
+        backup.remove_copy(target)
     end
 
-    local vok, verr = db.vacuum_into(target)
-    if not vok then die(tostring(verr)) end
-
-    -- Read the copy back: it is a database luamemo can open, and holds what it should.
-    local b, berr = db.open(target, { readonly = true })
-    if not b then die("the copy can't be opened: " .. tostring(berr)) end
-    local n = tonumber(b.value("SELECT count(*) FROM lm_memories")) or 0
-    local secrets = tonumber(b.value("SELECT count(*) FROM lm_secrets")) or 0
-    b.close()
-    local f = io.open(target, "rb")
-    local size = f and f:seek("end") or 0
-    if f then f:close() end
+    -- (the copy is read back and checked — PRAGMA integrity_check — and removed if it fails: luamemo.backup)
+    local info, berr = backup.take(target)
+    if not info then die(tostring(berr)) end
 
     io.write(("backup:    %s\n"):format(target))
-    io.write(("size:      %s\n"):format(size_text(size)))
-    io.write(("memories:  %d\n"):format(n))
-    if secrets > 0 then
+    io.write(("size:      %s\n"):format(size_text(info.size)))
+    io.write(("memories:  %d (checked: integrity ok)\n"):format(info.memories))
+    if info.secrets > 0 then
         io.write(("secrets:   %d, encrypted — reading them needs this machine's vault key (by default "
-            .. "~/.config/luamemo/vault.key), which is not in the backup\n"):format(secrets))
+            .. "~/.config/luamemo/vault.key), which is not in the backup\n"):format(info.secrets))
     end
     if require("luamemo.federation.policy").role() ~= "solo" then
         io.write("keyring:   the federation keyring (~/.config/luamemo) is not in it — back it up separately\n")
     end
-    io.write("restore:   point MEMO_DB at the backup, or copy it over the database while nothing has it open\n")
+    io.write("restore:   stop what uses the database, move it and its -wal and -shm aside, copy the backup in under the "
+        .. "database's name (USAGE.md, \"Restore a backup\"); to look into it, point MEMO_DB at a copy of it\n")
 end
 
 return M

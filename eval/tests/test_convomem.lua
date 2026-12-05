@@ -9,11 +9,11 @@
 --   4. category_name passes through string categories.
 --   5. End-to-end run via convomem_run.lua against the fixture.
 --
--- Run (the end-to-end step uses the database MEMO_DB names; the test runner sets a
--- new one per file):
---   MEMO_DB=/tmp/test_convomem.db luajit eval/tests/test_convomem.lua
+-- Run: luajit eval/tests/run.lua --only convomem   (only through the runner: the end-to-end step uses the
+-- database MEMO_DB names, and the runner sets a new one per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local convomem = require("convomem")
 local cjson    = require("luamemo.json")

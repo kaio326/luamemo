@@ -8,10 +8,10 @@
 --   Section 3: single-scope search is unchanged (only that scope's rows)
 --   Section 4: resolve_scopes composes a deduped, nil-skipping set
 --
--- Usage (the test runner sets a new MEMO_DB per file):
---   MEMO_DB=/tmp/test_multiscope.db luajit eval/tests/test_multiscope.lua
+-- Run: luajit eval/tests/run.lua --only multiscope   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local db     = require("luamemo.db")
 local memory = require("luamemo")

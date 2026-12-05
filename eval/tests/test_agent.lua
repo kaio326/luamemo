@@ -90,8 +90,17 @@ section("install: merged into settings.json, nothing else disturbed", function()
     check("the earlier hand-made guard is replaced, not duplicated",
         table.concat(w.commands("PreToolUse"), "|"):find("block-file-memory.sh", 1, true) == nil)
     local pre = w.hooks().PreToolUse
-    check("the guard has its matcher Write|Edit|NotebookEdit", pre[#pre].matcher == "Write|Edit|NotebookEdit")
-    for _, f in ipairs({ "_project.sh", "session_start.sh", "user_prompt.sh", "block_file_memory.sh" }) do
+    local function matcher_of(script)
+        for _, e in ipairs(pre) do
+            for _, hk in ipairs(e.hooks or {}) do
+                if tostring(hk.command):find(script, 1, true) then return e.matcher end
+            end
+        end
+    end
+    check("the file-memory guard has its matcher Write|Edit|NotebookEdit", matcher_of("block_file_memory.sh") == "Write|Edit|NotebookEdit")
+    check("the database guard has its matcher Bash|Write|Edit|NotebookEdit", matcher_of("guard_live_db.sh") == "Bash|Write|Edit|NotebookEdit",
+        matcher_of("guard_live_db.sh"))
+    for _, f in ipairs({ "_project.sh", "session_start.sh", "user_prompt.sh", "block_file_memory.sh", "guard_live_db.sh" }) do
         local copy = w.data .. "/luamemo/hooks/claude/" .. f
         check("the copy of " .. f .. " is the shipped script, executable",
             slurp(copy) == slurp(REPO .. "/hooks/claude/" .. f) and H.sh(("test -x %q && echo x"):format(copy)) == "x")

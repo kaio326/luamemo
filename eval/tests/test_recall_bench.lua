@@ -3,7 +3,7 @@
 -- only a manual audit. The corpus and the result are written in this test's own temp directory (never eval/data or
 -- eval/results), into the database the runner gives this file.
 --
---   luajit eval/tests/test_recall_bench.lua
+-- Run: luajit eval/tests/run.lua --only recall_bench   (only through the runner)
 
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local H = require("eval.tests._harness")

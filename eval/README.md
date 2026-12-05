@@ -23,7 +23,14 @@ environment:
 - `MEMO_PROJECT` pointing at an empty directory, so the checkout's own
   `.luamemorc` never redirects a `memo` the tests run from the repository root;
 - every `MEMO_*` variable from your shell removed (the optional `MEMO_GGUF_*`,
-  `MEMO_GEN_*`, `MEMO_LIB_*` and `MEMO_LIVE_*` knobs are kept) and `MEMO_EMBEDDER=hash`.
+  `MEMO_GEN_*`, `MEMO_LIB_*` and `MEMO_LIVE_*` knobs are kept) and `MEMO_EMBEDDER=hash`;
+- `/dev/null` as its standard input.
+
+A test file run on its own (`luajit eval/tests/test_x.lua`) stops at once, exit 2:
+only the runner sets `LUAMEMO_TEST_RUNNER=1`, which every file checks first
+(`eval/tests/_isolated.lua`). Outside the runner a file would read the
+checkout's `.luamemorc`, which outranks an env `MEMO_DB`, and write to your real
+database. To run one file, use `--only`.
 
 It prints one line per file and the totals and exits 1 when anything fails; the
 logs of a failing run are kept and their directory is printed. Options:

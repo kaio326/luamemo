@@ -1,8 +1,9 @@
 -- luamemo.maintenance
 --
--- Maintenance that happens beside the agent, never in its way: the digest (tier promotion, observations), a
--- bounded batch of summarizing, the review of folded memories (luamemo.fold), the learned reranker's training and the
--- usage log's retention. A write used to run these inside itself — with a language model behind the summarizer that
+-- Maintenance that happens beside the agent, never in its way: first a checked backup of the database when one is due
+-- (luamemo.backup, once a day by default), then the digest (tier promotion, observations), a bounded batch of
+-- summarizing, the review of folded memories (luamemo.fold), the learned reranker's training and the usage log's
+-- retention. A write used to run these inside itself — with a language model behind the summarizer that
 -- is a call of tens of seconds in the middle of the agent's memory_write. Now the write only CLAIMS the slot (an
 -- atomic row, so at most one run per interval per scope) and starts `memo maintain` as a separate process: detached,
 -- its output thrown away (an MCP server's stdout is the protocol; nothing a background job says may reach it), and it
@@ -17,15 +18,18 @@
 --   dispatch(what, scope, opts)  run now (MEMO_MAINTENANCE_BACKGROUND=false) or start the process → result | false
 --   spawn(scope, what)           start `memo maintain` → true | false (spawn_command: the shell line, at nice 10)
 --   claim(tbl, key_col, stamp_col, key, interval_s)   an atomic "at most once per interval" slot → true for the one winner
+--   release_claim(tbl, key_col, stamp_col, key)       give such a slot back (due again at once: the backup's, on a failure)
 --   claim_slot(name, scope)      the same for a scope's "digest" / "summarize" slot; its interval is the slot's setting
 --                                (SLOTS says where each lives and which setting)
 --   release(what, scope)         give a claimed slot back (the process did not start)
 --   defer(what, scope)           try a claimed slot again in a couple of minutes (another run holds the lock)
---   run(scope, what, opts)       the work itself (what `memo maintain` does) → { scope, skipped | digest, summarize, review,
---                                learn, pruned, prune_error }; opts.max_seconds | opts.deadline: its time box
+--   run(scope, what, opts)       the work itself (what `memo maintain` does) → { scope, backup, skipped | digest,
+--                                summarize, review, learn, pruned, prune_error }; opts.max_seconds | opts.deadline: its
+--                                time box; opts.inline: inside a write (no backup)
 --   deadline(max_seconds)        the time a box of max_seconds (MAX_SECONDS, 900, when none) ends at — one for a whole
 --                                run of several scopes
---   problems(out)                what went wrong in a run (a part that raised, rows that failed, the usage log's prune)
+--   problems(out)                what went wrong in a run (the backup or a part that raised, rows that failed, the
+--                                usage log's prune)
 --                                → a list of texts | nil
 --   cloexec(sock)                keep a luasocket socket from the processes this one starts (a server's)
 --   learn(scope)                 train the scope's learned reranker if it is due (MEMO_LEARN_INTERVAL_DAYS)
@@ -92,6 +96,11 @@ function M.claim(tbl, key_col, stamp_col, key, interval_s)
         tbl, stamp_col, key_col),
         key, us_text(now), due_before)
     return row ~= nil   -- (nil: not due, or lost the race)
+end
+
+--- Give a slot taken with M.claim back: due again at once (the work it was taken for did not get done).
+function M.release_claim(tbl, key_col, stamp_col, key)
+    pcall(db.run, ("UPDATE %s SET %s = '0' WHERE %s = ?"):format(tbl, stamp_col, key_col), key)
 end
 
 -- The two slots a write can claim, per scope: where each is kept (table, and the column that holds the time of the
@@ -208,7 +217,12 @@ end
 --- { spawned = true }, or false when the process could not be started (the slot is given back).
 function M.dispatch(what, scope, opts)
     if not M.background() then
-        return M.run(scope, what, opts)
+        -- (inside the write that made it due: no backup there — it would copy the whole database inside the agent's
+        -- own call; a run by hand or in the background takes it)
+        local o = {}
+        for k, v in pairs(opts or {}) do o[k] = v end
+        o.inline = true
+        return M.run(scope, what, o)
     end
     if M.spawn(scope, what) then return { spawned = true } end
     M.release(what, scope)
@@ -340,7 +354,8 @@ end
 --- clusters that failed inside one (.errors), the reranker's training that failed, the usage log's prune that failed.
 function M.problems(out)
     local list = {}
-    for _, part in ipairs({ out.digest or false, out.summarize or false, out.review or false, out.learn or false }) do
+    for _, part in ipairs({ out.backup or false, out.digest or false, out.summarize or false, out.review or false,
+                            out.learn or false }) do
         if type(part) == "table" then
             if part.error then list[#list + 1] = tostring(part.error) end
             for _, e in ipairs(part.errors or {}) do list[#list + 1] = tostring(e) end
@@ -350,21 +365,49 @@ function M.problems(out)
     return #list > 0 and list or nil
 end
 
---- What `memo maintain` does for one scope. what: nothing given = all of it (digest, summarize, review, learn).
+-- The backup's part of a maintenance log entry, added to `entry` → entry.
+local function backup_fields(entry, b)
+    if type(b) == "table" then
+        entry.backup = b.path and b.path:match("[^/]+$") or nil
+        entry.backup_removed = b.removed
+        local kept = {}
+        for _, k in ipairs(b.kept or {}) do
+            kept[#kept + 1] = k.file .. " (the database went from " .. k.from .. " to " .. k.to .. " memories)"
+        end
+        entry.backup_kept = #kept > 0 and table.concat(kept, "; ") or nil
+        entry.backup_error = b.error
+    end
+    return entry
+end
+
+--- What `memo maintain` does for one scope — first a backup of the database when one is due (luamemo.backup.scheduled),
+--- then its parts. what: nothing given = all of it (digest, summarize, review, learn).
 --- opts.max_seconds (900) or opts.deadline (an os.time(): one box for several scopes): no part is started after that
 --- long, and the review stops at it; so does a local model's answer in progress (a summary, an observation's
 --- wording — cut short, it is not used: the batch stays as it was, and the summary slot is NOT given back, or a batch
 --- too slow for the box would be retried at every write); the digest's clustering in progress finishes.
 --- opts.digest: options handed to the digest run (a remote summarizer's `no_llm` is added to them).
---- → { scope, skipped | digest = result|{ error }, summarize = …, review = fold's result, learn, pruned, prune_error }
+--- opts.inline: run inside the write that made it due (MEMO_MAINTENANCE_BACKGROUND=false) — no backup then.
+--- → { scope, backup = luamemo.backup.scheduled's result (nil: none due), skipped | digest = result|{ error },
+---     summarize = …, review = fold's result, learn, pruned, prune_error }
 function M.run(scope, what, opts)
     opts = opts or {}
     if not what or not (what.digest or what.summarize or what.review or what.learn) then
         what = { digest = true, summarize = true, review = true, learn = true }
     end
     local out = { scope = scope }
+    -- the database's backup, before anything below changes it: once per MEMO_BACKUP_INTERVAL_HOURS per database,
+    -- whichever scope's run gets there first (luamemo.backup.scheduled; an org replica's run backs it up too — a copy
+    -- reads, it changes nothing). Not inside the write that made the run due (opts.inline: background maintenance off).
+    if not opts.inline then
+        local okb, bres = pcall(require("luamemo.backup").scheduled, cfg)
+        if okb then out.backup = bres else out.backup = { error = "backup: " .. tostring(bres) } end   -- (nil: none was due)
+    end
     out.skipped = policy.maintenance_skip(scope)
-    if out.skipped then return out end
+    if out.skipped then
+        if out.backup then fold.log(backup_fields({ run = "maintain", scope = scope, skipped = out.skipped }, out.backup)) end
+        return out
+    end
     local deadline = tonumber(opts.deadline) or M.deadline(opts.max_seconds)
     local remote = not M.local_model(cfg)   -- a remote summarizer is for what the user asks, not for this
     if what.digest then
@@ -392,7 +435,7 @@ function M.run(scope, what, opts)
     out.pruned = okp and pruned or nil
     if not okp then out.prune_error = tostring(pruned) elseif pruned == nil and perr then out.prune_error = tostring(perr) end
     local function n(t, k) return t and tonumber(t[k]) or 0 end
-    fold.log({ run = "maintain", scope = scope, digest = what.digest or nil, summarize = what.summarize or nil,
+    fold.log(backup_fields({ run = "maintain", scope = scope, digest = what.digest or nil, summarize = what.summarize or nil,
         remote_summarizer = (remote and what.summarize) or nil, log_pruned = out.pruned,
         digest_processed = n(out.digest, "processed"), digest_deleted = n(out.digest, "deleted"),
         summarised = n(out.summarize, "summarised"), reviewed = n(out.review, "reviewed"),
@@ -400,7 +443,7 @@ function M.run(scope, what, opts)
         kept = n(out.review, "kept"), held = n(out.review, "held"),
         learn = out.learn and (out.learn.decision or out.learn.skipped or out.learn.error) or nil,
         learn_new = out.learn and out.learn.new_score or nil, learn_incumbent = out.learn and out.learn.incumbent_score or nil,
-        errors = M.problems(out) })
+        errors = M.problems(out) }, out.backup))
     return out
 end
 

@@ -5,10 +5,10 @@
 --   Section 3: harvest joins reinforcements → (query, positive, negatives) triples
 --   Section 4: frequency without a reinforcement yields NO training positive
 --
--- Usage (the test runner sets a new MEMO_DB per file):
---   MEMO_DB=/tmp/test_feedback.db luajit eval/tests/test_feedback.lua
+-- Run: luajit eval/tests/run.lua --only feedback   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local db       = require("luamemo.db")
 local memory   = require("luamemo")

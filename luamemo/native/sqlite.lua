@@ -525,7 +525,11 @@ function DB:create_fts5_function(name, fn)
     local pp = ffi.new("fts5_api*[1]")
     local sp = ffi.new("sqlite3_stmt*[1]")
     if lib.sqlite3_prepare_v2(self.h, "SELECT fts5(?1)", -1, sp, nil) ~= 0 then
-        return nil, "sqlite: FTS5 is not available in this SQLite"
+        -- (only a missing fts5() function means FTS5 is missing: a file that is not a database, or a damaged one, fails
+        -- here too, and must say so — on 2026-12-02 a destroyed database was reported as "FTS5 is not available")
+        local msg = ffi.string(lib.sqlite3_errmsg(self.h))
+        if msg:find("no such function", 1, true) then return nil, "sqlite: FTS5 is not available in this SQLite" end
+        return nil, "sqlite: " .. msg
     end
     lib.sqlite3_bind_pointer(sp[0], 1, pp, "fts5_api_ptr", nil)
     lib.sqlite3_step(sp[0])

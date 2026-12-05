@@ -6,10 +6,10 @@
 --   Section 3: miss detection is inert when feedback_enabled = false
 --   Section 4: sensing reclassifies mistake -> miss when the target was never retrieved
 --
--- Usage (the test runner sets a new MEMO_DB per file):
---   MEMO_DB=/tmp/test_miss.db luajit eval/tests/test_miss.lua
+-- Run: luajit eval/tests/run.lua --only miss   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local db       = require("luamemo.db")
 local memory   = require("luamemo")

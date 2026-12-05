@@ -722,5 +722,421 @@ section("the time box reaches the digest's review", function()
         captured and captured.deadline and math.abs(captured.deadline - (os.time() + 60)) <= 2, captured and tostring(captured.deadline))
 end)
 
+-- ---------------------------------------------------------------------------------------------------------------
+-- Scheduled backups (plan Phase 16.3): on 2026-12-02 a database was destroyed and the newest backup was 40 days old.
+section("background maintenance backs the database up: checked, rotated, never a backup by hand", function()
+    setup({})
+    local backup = require("luamemo.backup")
+    local json = require("luamemo.json")
+    for i = 1, 4 do
+        assert(store.write({ scope = "repo:bk", title = "keep me " .. i, body = "a memory the backup must hold, number " .. i, dedup_strategy = "append" }))
+    end
+    local dir = db.data_dir() .. "/backups"
+    local src = db.path()
+    local name = backup.name_of(src)
+    local prefix = backup.auto_prefix(src)
+    check("the automatic backup's name: <name>-auto-<id of its path>-, then the time — the one prefix the rotation reads",
+        prefix == name .. "-auto-" .. backup.id_of(src) .. "-" and backup.file_name(src, "auto"):sub(1, #prefix) == prefix)
+    local function slot_back() maintenance.release_claim("lm_meta", "key", "value", backup.SLOT) end
+    local function autos() return (backup._autos(dir, prefix)) end
+    local function leftovers() return select(2, backup._autos(dir, prefix)) end
+    local function file(stamp) return dir .. "/" .. prefix .. stamp .. ".db" end
+    local real_date = os.date
+    -- (names hold the second: two backups within one second would share one — each call here gets a second of its own)
+    local function at(stamp, fn, ...)
+        return H.with(os, "date", function(fmt, ...) if fmt == backup.STAMP then return stamp end return real_date(fmt, ...) end, fn, ...)
+    end
+    os.execute("rm -rf " .. util.shell_quote(dir))
+    -- (the runs of the sections above took this database's backup already: the slot is handed back first)
+    assert(db.run("INSERT OR REPLACE INTO lm_meta (key, value) VALUES (?, '0')", backup.SLOT))
+
+    local cfg = { backup_interval_hours = 24, backup_keep = 3 }
+    local first = at("20990101-000000", backup.scheduled, cfg)
+    local live = n("SELECT count(*) FROM lm_memories")
+    check("due: a backup, in <data dir>/backups as <name>-auto-<id of its path>-<date-time>.db",
+        first and first.path == file("20990101-000000") and util.exists(first.path), first and (first.path or first.error))
+    if not (first and first.path) then return end
+    check("… private (0600), and no .partial-* left", H.mode(first.path) == "600" and #leftovers() == 0, H.mode(first.path))
+    -- a data directory the backup is the first to make (the database lives elsewhere): 0700, as luamemo makes it
+    local fresh = H.tmp_path("fresh_share_" .. (os.time() % 100000)) .. "/luamemo"
+    local _, made = H.with(db, "data_dir", function() return fresh end, backup.target, src)
+    check("… a data directory the backup makes is 0700, its backups/ too", made == fresh .. "/backups" and H.mode(fresh) == "700"
+        and H.mode(made) == "700", H.mode(fresh) .. " " .. H.mode(made or fresh))
+    local copy = assert(db.open(first.path, { readonly = true }))
+    check("… a whole database: integrity ok, every memory in it", copy.value("PRAGMA integrity_check") == "ok"
+        and tonumber(copy.value("SELECT count(*) FROM lm_memories")) == live and first.memories == live)
+    copy.close()
+    check("not due again at once: none", backup.scheduled(cfg) == nil and #autos() == 1)
+    -- the interval is in hours: taken 23 hours ago, not due; 25 hours ago, due
+    local function taken_ago(h)
+        assert(db.run("UPDATE lm_meta SET value = ? WHERE key = ?", ("%.0f"):format(util.now_us() - h * 3600 * 1000000), backup.SLOT))
+    end
+    taken_ago(23)
+    check("taken 23 hours ago: not due (MEMO_BACKUP_INTERVAL_HOURS counts hours)", at("20990101-000001", backup.scheduled, cfg) == nil)
+    taken_ago(25)
+    local again = at("20990101-000002", backup.scheduled, cfg)
+    check("taken 25 hours ago: due", again and again.path == file("20990101-000002"), again and (again.path or again.error))
+    slot_back()
+    check("MEMO_BACKUP_INTERVAL_HOURS=0: never, even when due", backup.scheduled({ backup_interval_hours = 0 }) == nil and #autos() == 2)
+
+    -- rotation: this database's newest backup_keep "-auto-" files stay; by hand, or another database's, never touched
+    for _, stamp in ipairs({ "20250101-000000", "20250102-000000", "20250103-000000", "20250104-000000" }) do
+        H.write_file(file(stamp), "an older automatic backup")
+    end
+    local by_hand = dir .. "/" .. name .. "-20240101-000000.db"
+    H.write_file(by_hand, "a backup made with memo backup")
+    -- (a database file with the same name at another path: a copy elsewhere — its rotation is its own)
+    local other = dir .. "/" .. name .. "-auto-" .. backup.id_of(TMP .. "/elsewhere/" .. name .. ".db") .. "-20200101-000000.db"
+    H.write_file(other, "another database's automatic backup")
+    slot_back()
+    local second = at("20990101-000003", backup.scheduled, cfg)
+    local left = autos()
+    check("rotation: this database's newest 3 automatic backups stay, the older removed",
+        second and second.removed == 4 and #left == 3 and left[1] == second.path:match("[^/]+$") and left[3] == file("20990101-000000"):match("[^/]+$"),
+        table.concat(left, ", "))
+    check("… another database's automatic backups (the same file name, another path) are not touched", util.exists(other))
+    check("… a backup made by hand is never removed", util.exists(by_hand))
+
+    -- a database that lost most of its memories (emptied without an error): the newest backup that still holds at least
+    -- half of the most is recorded and kept, run after run, whatever the rotation or a count that grows back says, and
+    -- told every session, until the person deletes it. (One memory fewer first, and a newest backup that holds none:
+    -- the backup kept is the newest that holds half, 000004 — not the one holding the most, 000003, nor the newest.)
+    local function kept_files(r)
+        local names = {}
+        for _, k in ipairs(r.kept or {}) do names[#names + 1] = k.file .. (k.new and "*" or "") end
+        return table.concat(names, " ")
+    end
+    assert(db.run("DELETE FROM lm_memories WHERE id = (SELECT max(id) FROM lm_memories)"))
+    slot_back()
+    local cleaned = at("20990101-000004", backup.scheduled, cfg) or {}
+    check("one memory fewer: not shrunk, rotated as usual", cleaned.path and #(cleaned.kept or { 0 }) == 0 and cleaned.removed == 1,
+        json.encode(cleaned))
+    local half = cleaned.path and cleaned.path:match("[^/]+$")
+    do   -- (a newest backup that holds less than half: an empty luamemo database)
+        local h = assert(db.open(file("20990101-000005")))
+        h.close()
+    end
+    assert(db.run("DELETE FROM lm_memories WHERE id NOT IN (SELECT id FROM lm_memories ORDER BY id LIMIT 1)"))
+    local runs = {}
+    for k, stamp in ipairs({ "20990101-000006", "20990101-000007", "20990101-000008", "20990101-000009", "20990101-000010" }) do
+        slot_back()
+        runs[k] = at(stamp, backup.scheduled, cfg) or {}
+    end
+    local k1 = (runs[1].kept or {})[1] or {}
+    check("emptied: its backup taken; the newest backup holding at least half of the most is kept, recorded this run",
+        kept_files(runs[1]) == half .. "*" and k1.from == live and k1.to == 1 and runs[1].removed == 2, json.encode(runs[1]))
+    local every = true
+    for k = 2, #runs do every = every and kept_files(runs[k]) == half end
+    check("… five runs later it is still kept (each run says so), beside the newest 3", every and util.exists(dir .. "/" .. half)
+        and #autos() == 4 and autos()[4] == half, table.concat(autos(), ", "))
+    for i = 1, live do
+        assert(store.write({ scope = "repo:bk", title = "written again " .. i, body = "written after the database was emptied, " .. i,
+            dedup_strategy = "append" }))
+    end
+    local regrown = {}
+    for k, stamp in ipairs({ "20990101-000011", "20990101-000012" }) do slot_back(); regrown[k] = at(stamp, backup.scheduled, cfg) or {} end
+    check("… still kept when the count has grown back past half (only the person lets it go)",
+        kept_files(regrown[1]) == half and kept_files(regrown[2]) == half and util.exists(dir .. "/" .. half), json.encode(regrown[2]))
+    local said = require("luamemo.brief").text("repo:bk")
+    check("the session brief names it, and that it is the user's to delete", said:find("backup: " .. dir .. "/" .. half .. " is kept", 1, true)
+        ~= nil and said:find("theirs to delete", 1, true) ~= nil, said)
+    local doctor = H.sh("./cli/memo doctor 2>&1")   -- (the runner starts each file from the repository root)
+    check("… and memo doctor warns of it, and does not call the database healthy",
+        doctor:find("[WARN] " .. dir .. "/" .. half .. " is kept", 1, true) ~= nil and not doctor:find("[OK] No issues", 1, true), doctor)
+    local maint = H.sh("./cli/memo maintain --scope repo:bk 2>&1")   -- (no backup due: the slot was just taken)
+    check("… and memo maintain names it on a run that takes no backup", maint:find(dir .. "/" .. half .. " is kept", 1, true) ~= nil
+        and not maint:find(": backup ", 1, true), maint)
+    -- emptied again, before the person deleted the first one: the newest backup of the regrown database is kept too
+    local regrown_file = regrown[2].path and regrown[2].path:match("[^/]+$")
+    assert(db.run("DELETE FROM lm_memories WHERE id NOT IN (SELECT id FROM lm_memories ORDER BY id LIMIT 1)"))
+    -- (first a run whose record can't be written: a problem of the run, and the backup it chose is still spared — with
+    -- MEMO_BACKUP_KEEP=1, where nothing but being chosen keeps 000012 from the rotation; 000011 put back afterwards)
+    local real_run = db.run
+    local older_full = file("20990101-000011")
+    local saved = H.tmp_path("older_full_" .. (os.time() % 100000) .. ".db")
+    assert(os.execute(("cp %s %s"):format(util.shell_quote(older_full), util.shell_quote(saved))))
+    slot_back()
+    local unrecorded = at("20990101-000013", H.with, db, "run", function(sql, ...)
+        if sql:find("INSERT OR REPLACE INTO lm_meta", 1, true) and select(1, ...) == backup.KEPT then return nil, "disk full" end
+        return real_run(sql, ...)
+    end, backup.scheduled, { backup_interval_hours = 24, backup_keep = 1 }) or {}
+    check("a kept backup whose record can't be written: a problem of the run, not said to be kept, spared this run",
+        tostring((unrecorded.errors or {})[1]):find("could not be recorded (disk full)", 1, true) ~= nil
+        and (maintenance.problems({ backup = unrecorded }) or {})[1] == unrecorded.errors[1]
+        and kept_files(unrecorded) == half and util.exists(dir .. "/" .. regrown_file) and unrecorded.removed == 2,
+        json.encode(unrecorded))
+    backup.remove_copy(file("20990101-000013"))
+    assert(os.execute(("cp %s %s"):format(util.shell_quote(saved), util.shell_quote(older_full))))
+    slot_back()
+    local emptied_again = at("20990101-000013", backup.scheduled, cfg) or {}
+    check("emptied again while one is kept: the regrown database's newest backup is kept as well",
+        kept_files(emptied_again) == half .. " " .. regrown_file .. "*" and util.exists(older_full), kept_files(emptied_again))
+    local function names_both(text) return text:find(dir .. "/" .. half .. " is kept", 1, true) ~= nil
+        and text:find(dir .. "/" .. regrown_file .. " is kept", 1, true) ~= nil end
+    check("… and the session brief, memo doctor and memo maintain each name both", names_both(require("luamemo.brief").text("repo:bk"))
+        and names_both(H.sh("./cli/memo doctor 2>&1")) and names_both(H.sh("./cli/memo maintain --scope repo:bk 2>&1")))
+    -- the person deletes the kept ones (the smaller database is right): no longer named at once, and the fuller backup
+    -- still in rotation (000011) is not kept in their place by the next run
+    os.remove(dir .. "/" .. half)
+    os.remove(dir .. "/" .. regrown_file)
+    check("… deleted: no longer named, before any run", #backup.kept() == 0
+        and not require("luamemo.brief").text("repo:bk"):find("is kept", 1, true))
+    slot_back()
+    local released = at("20990101-000014", backup.scheduled, cfg) or {}
+    check("… once the person deletes them: none kept, no older full backup kept instead, the rotation as usual, the brief silent",
+        released.path ~= nil and kept_files(released) == "" and #backup.kept() == 0 and #autos() == 3
+        and #((json.decode(db.value("SELECT value FROM lm_meta WHERE key = ?", backup.KEPT) or "{}") or {}).kept or { 0 }) == 0
+        and not require("luamemo.brief").text("repo:bk"):find("is kept", 1, true), json.encode(released))
+    -- the database seen at another path (moved, renamed, another XDG_DATA_HOME): its record travels with it, its backups
+    -- get another name — the floor is a time, so they are measured by when they were taken. (A path whose name sorts
+    -- before this one's: compared as names, none of its backups would ever be measured.)
+    -- (each candidate made before its prefix is read: the id hashes the resolved path, and /tmp may be a link)
+    local moved
+    for i = 1, 200 do
+        local p = TMP .. "/moved" .. i .. "/" .. name .. ".db"
+        assert(os.execute("mkdir -p " .. util.shell_quote(p:match("^(.*)/"))))
+        H.write_file(p, "")
+        if backup.auto_prefix(p) < prefix then moved = p; break end
+    end
+    local moved_prefix = moved and backup.auto_prefix(moved)
+    assert(moved_prefix and moved_prefix < prefix, "a path whose backups' names sort before this database's")
+    for i = 1, live do
+        assert(store.write({ scope = "repo:bk", title = "moved " .. i, body = "written at the new path, " .. i, dedup_strategy = "append" }))
+    end
+    slot_back()
+    local at_new = at("20990101-000015", H.with, db, "path", function() return moved end, backup.scheduled, cfg) or {}
+    assert(db.run("DELETE FROM lm_memories WHERE id NOT IN (SELECT id FROM lm_memories ORDER BY id LIMIT 1)"))
+    slot_back()
+    local moved_emptied = at("20990101-000016", H.with, db, "path", function() return moved end, backup.scheduled, cfg) or {}
+    check("a database at another path, emptied: its newest full backup there is kept (the floor is a time, not a name)",
+        at_new.path == dir .. "/" .. moved_prefix .. "20990101-000015.db"
+        and kept_files(moved_emptied) == moved_prefix .. "20990101-000015.db*", kept_files(moved_emptied))
+    local function at_moved(stamp, c) slot_back(); return at(stamp, H.with, db, "path", function() return moved end, backup.scheduled, c or cfg) or {} end
+    -- a record from before the floor was a time (a file name as its floor): ignored, never compared with times
+    assert(db.run("INSERT OR REPLACE INTO lm_meta (key, value) VALUES (?, ?)", backup.KEPT,
+        json.encode({ kept = {}, floor = moved_prefix .. "20990101-000099.db" })))
+    local old_record = at_moved("20990101-000017")
+    check("a record whose floor is a file name (older code): the floor ignored, the shrink still seen",
+        kept_files(old_record) == moved_prefix .. "20990101-000015.db*", kept_files(old_record))
+    -- the same database used under another data directory (another XDG_DATA_HOME — its own backups elsewhere): the kept
+    -- backup is where it was kept, so it is neither forgotten there nor removed by the rotation back here
+    local elsewhere = TMP .. "/other-share/luamemo"
+    local there = H.with(db, "data_dir", function() return elsewhere end, at_moved, "20990101-000018")
+    check("… a run under another data directory still holds it, at its own path", kept_files(there) == moved_prefix .. "20990101-000015.db"
+        and (there.kept or {})[1] and there.kept[1].path == dir .. "/" .. moved_prefix .. "20990101-000015.db", json.encode(there))
+    local keep1 = { backup_interval_hours = 24, backup_keep = 1 }
+    local back = at_moved("20990101-000019", keep1)
+    local kept15 = dir .. "/" .. moved_prefix .. "20990101-000015.db"
+    check("… and back here, with MEMO_BACKUP_KEEP=1, the rotation spares it", back.removed and back.removed >= 1
+        and util.exists(kept15), json.encode(back))
+    os.execute("rm -rf " .. util.shell_quote(TMP .. "/other-share"))
+    -- the same data directory spelled another way (a trailing slash in XDG_DATA_HOME gives ".../share//luamemo"): the
+    -- rotation knows the kept one by its name, so it still spares it (a path no resolution maps: the hard link below)
+    local data = db.data_dir()
+    local respelled = data:gsub("/luamemo$", "//luamemo")
+    local other_spelling = H.with(db, "data_dir", function() return respelled end, at_moved, "20990101-000020", keep1)
+    check("… the data directory spelled another way: the kept one is still known and spared, the other one rotated",
+        other_spelling.removed == 1 and not util.exists(dir .. "/" .. moved_prefix .. "20990101-000019.db")
+        and kept_files(other_spelling) == moved_prefix .. "20990101-000015.db" and util.exists(kept15), json.encode(other_spelling))
+    -- a kept entry written before entries had a path (this week's earlier code): found in the backups directory
+    assert(db.run("INSERT OR REPLACE INTO lm_meta (key, value) VALUES (?, ?)", backup.KEPT, json.encode({
+        kept = { { file = moved_prefix .. "20990101-000015.db", from = live, to = 1, at = 1 } }, floor = "20990101-000015" })))
+    local pathless = at_moved("20990101-000021", keep1)
+    check("… a kept entry with no recorded path: still named, at the backups directory, and spared",
+        kept_files(pathless) == moved_prefix .. "20990101-000015.db" and (pathless.kept or {})[1]
+        and pathless.kept[1].path == kept15 and util.exists(kept15) and pathless.removed == 1
+        and not util.exists(dir .. "/" .. moved_prefix .. "20990101-000020.db"), json.encode(pathless))
+    -- a kept entry recorded through a path no link resolution maps to this one (a bind mount; here a hard link in
+    -- another folder): the rotation knows it by its name, so it still spares it
+    -- (beside the data directory, in the runner's temp root: a hard link can't cross filesystems)
+    local alias_root = H.tmp_path("alias_" .. (os.time() % 100000))
+    local alias = alias_root .. "/backups/" .. moved_prefix .. "20990101-000015.db"
+    assert(os.execute(("mkdir -p %s && ln %s %s"):format(util.shell_quote(alias_root .. "/backups"), util.shell_quote(kept15),
+        util.shell_quote(alias))))
+    assert(db.run("INSERT OR REPLACE INTO lm_meta (key, value) VALUES (?, ?)", backup.KEPT, json.encode({
+        kept = { { file = moved_prefix .. "20990101-000015.db", path = alias, from = live, to = 1, at = 1 } }, floor = "20990101-000015" })))
+    local via_alias = at_moved("20990101-000022", keep1)
+    check("… a kept entry recorded through another mount of the same file: still spared here, the other one rotated",
+        via_alias.removed == 1 and util.exists(kept15) and not util.exists(dir .. "/" .. moved_prefix .. "20990101-000021.db"),
+        json.encode(via_alias))
+    os.execute("rm -rf " .. util.shell_quote(alias_root))
+    -- a relative data directory (a relative XDG_DATA_HOME, HOME unset): the kept entry is recorded with an absolute
+    -- path, so a run from another working directory still finds it
+    local ffi = require("luamemo.native.loader").ffi
+    pcall(ffi.cdef, "int chdir(const char *path);")
+    local home_cwd = util.real_dir(".")
+    local cwd_a, cwd_b = TMP .. "/cwd-a", TMP .. "/cwd-b"
+    assert(os.execute(("mkdir -p %s %s"):format(util.shell_quote(cwd_a), util.shell_quote(cwd_b))))
+    local function in_dir(where, stamp, c)
+        assert(ffi.C.chdir(where) == 0)
+        local ok, r = pcall(H.with, db, "data_dir", function() return "rel-share/luamemo" end, at_moved, stamp, c)
+        assert(ffi.C.chdir(home_cwd) == 0)
+        assert(ok, r)
+        return r
+    end
+    for i = 1, live do
+        assert(store.write({ scope = "repo:bk", title = "relative " .. i, body = "written before the relative run, " .. i, dedup_strategy = "append" }))
+    end
+    in_dir(cwd_a, "20990101-000023")
+    assert(db.run("DELETE FROM lm_memories WHERE id NOT IN (SELECT id FROM lm_memories ORDER BY id LIMIT 1)"))
+    local rel_kept = in_dir(cwd_a, "20990101-000024")
+    local rel_file = moved_prefix .. "20990101-000023.db"
+    local rel_entry
+    for _, k in ipairs(rel_kept.kept or {}) do if k.file == rel_file then rel_entry = k end end
+    check("a relative data directory: the kept backup is recorded with an absolute path",
+        rel_entry and rel_entry.new and rel_entry.path == (util.real_dir(cwd_a) or cwd_a) .. "/rel-share/luamemo/backups/" .. rel_file,
+        json.encode(rel_kept))
+    local from_b = in_dir(cwd_b, "20990101-000025")
+    local still = false
+    for _, k in ipairs(from_b.kept or {}) do still = still or k.file == rel_file end
+    check("… a run from another working directory still holds it", still and util.exists(cwd_a .. "/rel-share/luamemo/backups/" .. rel_file),
+        json.encode(from_b))
+    for _, f in ipairs((backup._autos(dir, moved_prefix))) do backup.remove_copy(dir .. "/" .. f) end
+    for _, f in ipairs(autos()) do backup.remove_copy(dir .. "/" .. f) end   -- (the sections below count from none)
+    assert(db.run("DELETE FROM lm_meta WHERE key = ?", backup.KEPT))
+
+    -- a backup already under that name: an error, and the one there is kept as it was
+    slot_back()
+    local existing = file("20990101-000005")
+    H.write_file(existing, "a backup already there")
+    local clash = at("20990101-000005", backup.scheduled, cfg)
+    check("a backup already under that name: an error, and that file kept as it was", clash and tostring(clash.error):find("exists already", 1, true)
+        and H.slurp(existing) == "a backup already there", clash and clash.error)
+    os.remove(existing)
+
+    -- a copy that is cut short or fails its check never carries a backup's name, and gives its slot back
+    slot_back()
+    local count = #autos()
+    local bad = at("20990101-000006", H.with, db, "vacuum_into", function(path) H.write_file(path, "not a database"); return true end,
+        backup.scheduled, cfg)
+    check("a copy that is not a database: 'failed its check', nothing under a backup's name, no .partial-* left",
+        bad and tostring(bad.error):find("failed its check", 1, true) and #autos() == count and not util.exists(file("20990101-000006"))
+        and #leftovers() == 0, bad and bad.error)
+    check("… and its message is the copy's, not the damaged-database instructions", not tostring(bad and bad.error):find("Change nothing", 1, true))
+    slot_back()
+    local cut = at("20990101-000007", H.with, db, "vacuum_into", function(path) H.write_file(path, "half a copy"); return nil, "disk full" end,
+        backup.scheduled, cfg)
+    check("a copy cut short (VACUUM INTO failed): its error, and what it wrote removed", cut and tostring(cut.error):find("disk full", 1, true)
+        and #leftovers() == 0 and not util.exists(file("20990101-000007")), cut and cut.error)
+    -- the process killed mid-copy (nothing of take's runs after the copy): what it wrote has no backup's name, is no
+    -- automatic backup, and the next scheduled backup removes it
+    slot_back()
+    count = #autos()
+    local died = at("20990101-000011", H.with, db, "vacuum_into", function(path) H.write_file(path, "half a copy"); error("killed") end,
+        pcall, backup.scheduled, cfg)
+    check("a copy whose process died: nothing under a backup's name, not counted among the automatic ones",
+        died == false and not util.exists(file("20990101-000011")) and #leftovers() == 1 and #autos() == count)
+    -- (others' unfinished copies in the same directory: another database's, a backup by hand's, and a name that is not
+    -- one of ours — none is this database's dead run's)
+    local foreign = {
+        dir .. "/" .. name .. "-auto-" .. backup.id_of(TMP .. "/elsewhere/" .. name .. ".db") .. "-20990101-000011.db.partial-abcd1234",
+        dir .. "/" .. name .. "-20990101-000011.db.partial-abcd1234",
+        file("20990101-000011") .. ".partial",
+    }
+    for _, f in ipairs(foreign) do H.write_file(f, "someone else's copy in progress") end
+    slot_back()
+    local retry = at("20990101-000012", backup.scheduled, cfg)
+    local spared = true
+    for _, f in ipairs(foreign) do spared = spared and util.exists(f) end
+    check("… the next backup removes this database's leftover and succeeds", retry and retry.path == file("20990101-000012")
+        and #leftovers() == 0, retry and retry.error)
+    check("… and leaves another database's, a backup by hand's and a foreign name's unfinished copies alone", spared)
+    for _, f in ipairs(foreign) do os.remove(f) end
+    -- take's copy has a name of its own run: a <PATH>.partial someone keeps is never touched, and a file that took the
+    -- target's name while the copy was made is never replaced
+    local mine = H.tmp_path("mine_" .. (os.time() % 100000) .. ".db")
+    H.write_file(mine .. ".partial", "a file the person keeps")
+    local taken = backup.take(mine)
+    check("take never touches a <PATH>.partial someone keeps", taken and taken.path == mine and H.slurp(mine .. ".partial") == "a file the person keeps")
+    local raced = H.tmp_path("raced_" .. (os.time() % 100000) .. ".db")
+    local real_vacuum = db.vacuum_into
+    local r, rerr = H.with(db, "vacuum_into", function(p) local ok, e = real_vacuum(p); H.write_file(raced, "another backup"); return ok, e end,
+        backup.take, raced)
+    check("a file that took the target's name while the copy was made: left as it is, the copy removed", r == nil
+        and tostring(rerr):find("appeared while the copy was made", 1, true) ~= nil and H.slurp(raced) == "another backup"
+        and H.sh("ls " .. util.shell_quote(H.tmp_path("")) .. " | grep -c '^raced_.*partial' || true") == "0", rerr)
+    local real_open = db.open
+    local function opened_as(answer)
+        return function(p, o)
+            local h = assert(real_open(p, o))
+            local value = h.value
+            h.value = function(sql, ...) local a = answer(sql); if a ~= nil then return a end return value(sql, ...) end
+            return h
+        end
+    end
+    slot_back()
+    local corrupt = at("20990101-000008", H.with, db, "open",
+        opened_as(function(sql) if sql == "PRAGMA integrity_check" then return "*** in database main ***" end end), backup.scheduled, cfg)
+    check("a copy that fails PRAGMA integrity_check: 'failed its check' with the verdict, removed", corrupt
+        and tostring(corrupt.error):find("failed its check (*** in database main ***)", 1, true) and not util.exists(file("20990101-000008")),
+        corrupt and corrupt.error)
+    slot_back()
+    -- (a real SQLite database without luamemo's tables: SQLite's own error is what the message carries)
+    local nomem = at("20990101-000009", H.with, db, "vacuum_into", function(path)
+        local h = assert(require("luamemo.native.sqlite").open(path))
+        assert(h:run("CREATE TABLE notes (x TEXT)", {}))
+        h:close()
+        return true
+    end, backup.scheduled, cfg)
+    check("a copy with no lm_memories: 'failed its check' with SQLite's error, removed", nomem
+        and tostring(nomem.error):find("failed its check", 1, true) and tostring(nomem.error):find("no such table: lm_memories", 1, true)
+        and not util.exists(file("20990101-000009")) and #leftovers() == 0, nomem and nomem.error)
+    check("… its slot given back: the next run tries again and succeeds", (at("20990101-000010", backup.scheduled, cfg) or {}).path ~= nil)
+
+    -- through maintenance.run: the backup comes first, the log line names it — a skipped scope's too
+    slot_back()
+    local order = {}
+    local out = H.with(digest, "run", function() order[#order + 1] = "digest"; return { processed = 0 } end, function()
+        return H.with(backup, "scheduled", function() order[#order + 1] = "backup"; return { path = "/x/" .. prefix .. "now.db", removed = 2, memories = 1 } end,
+            maintenance.run, "repo:bk", { digest = true })
+    end)
+    check("maintenance.run backs up before the digest changes anything", order[1] == "backup" and order[2] == "digest", table.concat(order, " "))
+    check("… and reports it", out.backup and out.backup.path ~= nil)
+    local line = json.decode(last_maintain_line("repo:bk")) or {}
+    check("… its log line names the backup and how many it removed", line.backup == prefix .. "now.db" and line.backup_removed == 2,
+        last_maintain_line("repo:bk"))
+    local skipped = H.with(backup, "scheduled", function() return { path = "/x/" .. prefix .. "skip.db", removed = 1 } end,
+        maintenance.run, "codeindex:bk", {})
+    local sline = json.decode(last_maintain_line("codeindex:bk")) or {}
+    check("a skipped scope (a code index): backed up all the same, and its log line says so", skipped.skipped and skipped.backup
+        and sline.backup == prefix .. "skip.db" and sline.backup_removed == 1, last_maintain_line("codeindex:bk"))
+    local called = false
+    H.with(backup, "scheduled", function() called = true end, maintenance.run, "repo:bk", { review = true }, { inline = true })
+    check("inside a write (opts.inline): no backup", not called)
+    local seen
+    H.with(maintenance, "background", function() return false end, H.with, maintenance, "run", function(_, _, o) seen = o; return {} end,
+        maintenance.dispatch, { digest = true }, "repo:bk", {})
+    check("… and dispatch with background maintenance off runs inline", seen and seen.inline == true)
+    local failed = H.with(backup, "scheduled", function() error("disk full") end, maintenance.run, "repo:bk", { review = true })
+    check("a backup that raises is a problem of the run, which goes on", failed.backup and tostring(failed.backup.error):find("disk full", 1, true)
+        and (maintenance.problems(failed) or {})[1]:find("disk full", 1, true) ~= nil and failed.review ~= nil, failed.backup and failed.backup.error)
+
+    -- a kept backup: the log line names it and the counts (a run that keeps none has no such field)
+    local big = { file = prefix .. "big.db", path = dir .. "/" .. prefix .. "big.db", from = 10, to = 1, at = 0 }
+    local bigger = { file = prefix .. "bigger.db", path = dir .. "/" .. prefix .. "bigger.db", from = 20, to = 2, at = 0 }
+    H.with(backup, "scheduled", function() return { path = "/x/" .. prefix .. "small.db", memories = 1, removed = 0,
+        kept = { big, bigger } } end, maintenance.run, "repo:bk", { review = true })
+    local shl = json.decode(last_maintain_line("repo:bk")) or {}
+    check("kept backups in the log line: each one's name, how many memories before and after",
+        shl.backup_kept == prefix .. "big.db (the database went from 10 to 1 memories); " .. prefix
+        .. "bigger.db (the database went from 20 to 2 memories)" and line.backup_kept == nil, last_maintain_line("repo:bk"))
+    check("what the person is told about one: the file, the counts, the day, that it is theirs to delete",
+        backup.kept_text(big) == big.path .. " is kept: the database went from 10 to 1 memories on 1970-01-01 (its automatic "
+        .. "backups would have pushed the last full one out). Delete it once the smaller database is what you want.",
+        backup.kept_text(big))
+    -- memo maintain's line for the backup (run by hand)
+    local report = require("luamemo.cli.maintain")._report
+    local function printed(res)
+        local out = {}
+        H.with(io, "write", function(...) for _, s in ipairs({ ... }) do out[#out + 1] = tostring(s) end end,
+            report, maintenance, "repo:bk", res)
+        return table.concat(out)
+    end
+    local p1 = printed({ backup = { path = "/x/b.db", memories = 3, removed = 2 } })
+    check("memo maintain prints the backup: its path, its memories, checked, how many older removed",
+        p1:find("repo:bk: backup /x/b.db (3 memories, checked) · 2 older removed\n", 1, true) ~= nil, p1)
+    check("… none when no backup was due", not printed({}):find("backup", 1, true))
+end)
+
 os.execute("rm -rf " .. TMP)
 finish()

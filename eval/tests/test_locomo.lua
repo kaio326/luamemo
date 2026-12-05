@@ -9,11 +9,11 @@
 --   4. qa_gold_sessions maps evidence dia_ids -> session id set.
 --   5. End-to-end run via the locomo_run.lua bench writes results JSON.
 --
--- Run (the end-to-end step uses the database MEMO_DB names; the test runner sets a
--- new one per file):
---   MEMO_DB=/tmp/test_locomo.db luajit eval/tests/test_locomo.lua
+-- Run: luajit eval/tests/run.lua --only locomo   (only through the runner: the end-to-end step uses the
+-- database MEMO_DB names, and the runner sets a new one per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local locomo = require("locomo")
 local cjson  = require("luamemo.json")

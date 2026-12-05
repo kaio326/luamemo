@@ -12,7 +12,7 @@
 --   5. Database files: a name lives in the data directory (0700), files are 0600.
 --   6. The vault: encrypted at rest, a value bound to its name, internal secrets,
 --      a separate store file (the keyring), two processes storing at once.
--- Run: MEMO_DB=/tmp/x.db luajit eval/tests/test_storage.lua   (the runner sets MEMO_DB)
+-- Run: luajit eval/tests/run.lua --only storage   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local H = require("eval.tests._harness")
@@ -326,6 +326,58 @@ section("the vault", function()
     check("two processes storing at once: every write kept", count("SELECT count(*) FROM lm_secrets WHERE name GLOB 'A*' OR name GLOB 'B*'") == 80,
         count("SELECT count(*) FROM lm_secrets WHERE name GLOB 'A*' OR name GLOB 'B*'"))
     setup()
+end)
+
+-- A file that is not a database (on 2026-12-02 a live one was overwritten with JSON lines) says so, with where the
+-- backups are — it used to fail as "exec: database disk image is malformed [PRAGMA journal_mode …]" read-write and as
+-- "FTS5 is not available in this SQLite" read-only.
+section("a damaged database file says so, and where its backups are", function()
+    local db = require("luamemo.db")
+    local dir = H.tmp_path("damaged_" .. (os.time() % 100000))
+    assert(os.execute("mkdir -p " .. require("luamemo.util").shell_quote(dir)))
+    local bad = dir .. "/proj-e1e31762.db"
+    local junk = '{"text":"Agent instructions"}\n{"text":"more"}\n'
+    H.write_file(bad, junk)
+    for _, ro in ipairs({ false, true }) do
+        local h, err = db.open(bad, { readonly = ro })
+        local e = tostring(err)
+        local copy_at, stop_at = e:find("First copy it", 1, true), e:find("then stop what uses it", 1, true)
+        check((ro and "read-only" or "read-write") .. ": refused, named damaged, with the backups' place and what to do first",
+            h == nil and e:find("is damaged or is not a database", 1, true) ~= nil and e:find(db.data_dir() .. "/backups", 1, true) ~= nil
+            and e:find("Change nothing", 1, true) ~= nil and not e:find("FTS5", 1, true), err)
+        check("… copy BEFORE stopping what uses it (closing it folds and deletes the -wal), and move all three aside to restore",
+            copy_at and stop_at and copy_at < stop_at and e:find("move the damaged file and its -wal and -shm aside", 1, true) ~= nil, err)
+    end
+    -- "malformed": a real database whose pages were damaged (the incident's own error), not only a foreign file
+    local broken = dir .. "/broken.db"
+    do
+        local good = assert(db.open(broken))
+        for i = 1, 300 do assert(good.run("INSERT INTO lm_meta (key, value) VALUES (?, ?)", "k" .. i, ("v"):rep(200))) end
+        good.close()
+    end
+    local f = assert(io.open(broken, "r+b"))
+    f:seek("set", 100)   -- (the 100-byte header stays a SQLite header; the schema's page after it is garbled)
+    f:write(("\13\255"):rep(1998))
+    f:close()
+    for _, sfx in ipairs({ "-wal", "-shm" }) do os.remove(broken .. sfx) end
+    for _, ro in ipairs({ false, true }) do
+        local h, err = db.open(broken, { readonly = ro })
+        if h then h.close() end
+        check((ro and "read-only" or "read-write") .. ": a malformed database is named damaged too", h == nil
+            and tostring(err):find("is damaged or is not a database", 1, true) ~= nil and tostring(err):find("malformed", 1, true) ~= nil, err)
+    end
+    check("… and the file is left as it was", H.slurp(bad) == junk)
+    -- FTS5's registration names SQLite's own error; "FTS5 is not available" only when fts5() is missing
+    local sqlite = require("luamemo.native.sqlite")
+    local conn = assert(sqlite.open(bad, { readonly = true }))
+    local ok, ferr = conn:create_fts5_function("lm_probe", function() return 0 end)
+    conn:close()
+    check("FTS5's registration on such a file: SQLite's error, not \"FTS5 is not available\"", not ok
+        and tostring(ferr):find("not a database", 1, true) ~= nil and not tostring(ferr):find("FTS5 is not available", 1, true), ferr)
+    local good = assert(sqlite.open(dir .. "/fine.db", {}))
+    check("(control) on a real database it registers", good:create_fts5_function("lm_probe", function() return 0 end) == true)
+    good:close()
+    os.execute("rm -rf " .. require("luamemo.util").shell_quote(dir))
 end)
 
 T.finish()

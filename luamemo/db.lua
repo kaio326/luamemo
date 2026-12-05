@@ -19,7 +19,8 @@
 -- Timestamps are integer microseconds (util.now_us).
 --
 --   db.open(path, opts) → another luamemo database (same methods + close()); opts.readonly
---                         opens without migrating (a source that must not change)
+--                         opens without migrating (a source that must not change); a damaged file → db.damaged's text
+--   db.damaged(path, why) → what to say about a file SQLite can't read as a database (copy first, then restore)
 --   db.path() → the configured file | nil, err     db.data_dir()     db.reset()
 --   db.vacuum_into(path) → a consistent copy of the database (new file, 0600)
 --   db.private_dir(dir) → creates dir (the last component 0700)
@@ -152,16 +153,38 @@ local function wrap(conn, path)
     return W
 end
 
+--- The message for a database file that SQLite can't read as one (`why`: SQLite's own words) — it names the file, says
+--- what to do before anything else touches it, and where the backups are. Copy FIRST: when the last program using the
+--- database closes it, SQLite folds its -wal into the file and deletes the -wal — the newest changes would be lost.
+function M.damaged(path, why)
+    return ("the database file %s is damaged or is not a database (%s). Change nothing. First copy it, with its -wal "
+        .. "and -shm files, somewhere safe while they are still there (they go when the last program using it closes); "
+        .. "then stop what uses it (the MCP servers, memo maintain); then restore a backup from %s/backups (memo "
+        .. "backup's, and the automatic <name>-auto-…db ones): move the damaged file and its -wal and -shm aside, and copy "
+        .. "the backup in under the database's name — USAGE.md, \"Restore a backup\"")
+        :format(path, (tostring(why):gsub("^sqlite: ", "")), M.data_dir())
+end
+
 --- Open a luamemo database file (not the configured one). → handle | nil, err
 --- opts.readonly: open without migrating. opts.migrations: another schema than
 --- luamemo's (e.g. luamemo.schema.SECRETS_MIGRATIONS for a secrets store file).
+--- A file that is not a database, or a damaged one, gives M.damaged's message.
 function M.open(path, opts)
     opts = opts or {}
     local p, perr = M.resolve(path)
     if not p then return nil, perr end
     if p ~= ":memory:" and not opts.readonly then M.private_dir(p:match("^(.*)/[^/]*$") or ".") end
+    -- A file that is not a database, or a damaged one, is said to be so, with where its backups are — not SQLite's
+    -- words alone, which name the first statement that happened to read it: a read-write open's journal-mode pragma,
+    -- or (read-only) this read of the schema, which reads page 1.
+    local function is_damage(e) return e and (e:find("not a database", 1, true) or e:find("malformed", 1, true)) end
     local conn, err = sqlite.open(p, { readonly = opts.readonly, busy_ms = opts.busy_ms })
-    if not conn then return nil, err end
+    if not conn then return nil, is_damage(err) and M.damaged(p, err) or err end
+    local _, serr = conn:value("SELECT count(*) FROM sqlite_master")
+    if is_damage(serr) then
+        conn:close()
+        return nil, M.damaged(p, serr)
+    end
     -- the FTS functions first: the schema's triggers call lm_fts_doc
     local rok, rerr = require("luamemo.fts").register(conn)
     if not rok then conn:close(); return nil, rerr end

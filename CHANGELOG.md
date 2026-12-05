@@ -9,7 +9,45 @@ same-memory threshold measured per embedder (0.90 for hash), a clearer `memo usa
 yields to the agent and stops a model on time (and runs detached under Debian's LuaJIT too), a language model
 prompted in its own chat format, no original deleted on a summary that reverses it, and no summary made of the
 prompt's placeholder; and, from plan Phase 4, Granite models prompted in their own format and a thinking model such
-as Qwen3.5 prompted with thinking off, as their templates do. The rest — the "Added" entries and the eval runners' shared helpers — is development tooling.
+as Qwen3.5 prompted with thinking off, as their templates do; and, after a database was destroyed (below), daily
+checked backups, a hook that asks before an agent's command names a luamemo database, and a damaged database that
+says so. The rest — the "Added" entries and the eval runners' shared helpers — is development tooling.
+
+- **Added: automatic backups, checked.** Background maintenance (`memo maintain`) now backs each database up at most
+  once a day (`MEMO_BACKUP_INTERVAL_HOURS`, 24; 0 turns it off), before it changes anything: the same copy as
+  `memo backup`, written under a temporary name, opened again and checked with `PRAGMA integrity_check`, and only
+  then named `<data dir>/backups/<name>-auto-<id>-<date-time>.db` (`<id>` from the database's full path, so two
+  databases with one name never share a rotation) — one that fails is removed and the run reports it. The newest
+  `MEMO_BACKUP_KEEP` (7) are kept. When a backup holds less than half the memories an earlier one holds, the newest
+  backup that still holds at least half is kept besides — whatever the rotation, or a count that grows back, says —
+  until you delete it: a database emptied by mistake and noticed a week later still has its last good backup. Emptied
+  again after it grew back, the regrown database's newest backup is kept too (once a backup is kept, only backups
+  taken after it are measured). The session brief, `memo doctor` and `memo maintain` run by hand name each one until
+  then; a background run's log line names them when it takes a backup. Not with
+  `MEMO_MAINTENANCE_BACKGROUND=false`: no background run, no automatic backup. A backup made with `memo backup` is
+  never removed, and `memo backup` now checks its copy the same way. Backups keep what the database held, deleted
+  memories (and encrypted secrets) included: about a week, or, for a kept one, until you delete it. Why: on
+  2026-12-02 an agent's ad-hoc command destroyed a project's database, and its newest backup was 40 days old.
+- **Added: an agent asks before a command names a luamemo database.** A PreToolUse hook (`hooks/claude/guard_live_db.sh`,
+  matcher `Bash|Write|Edit|NotebookEdit`; the plugin wires it, and so does `memo agent install`) holds any command or
+  file write that names luamemo's data directory or anything in it (`rm -rf <dir>`, `<dir>/*`, a database, a backup),
+  in the usual spellings (`~`, `"$HOME"`, `${HOME}`, another home's, `$XDG_DATA_HOME` in any form), or a file named like a
+  project's database (`<name>-<8 hex digits>.db`, `-wal`, `-shm`) anywhere, until you say yes, and says what to use
+  instead. A path holding `/eval-data/<name>` (benchmark databases) is let through in a command of plain words
+  (HOOKS.md says which). It stops an agent naming a live database by accident; it reads the command's text and is not
+  a sandbox (HOOKS.md lists what it cannot see). An ordinary command is answered without starting `jq`. The destroyed database: `luajit -e '…' out.jsonl ~/.local/share/luamemo/<db> …` made
+  it the script's first argument (`-e` does not leave `arg` unset), and the script truncated it.
+- **Fixed: a damaged database says so.** Opening a file that is not a database, or a malformed one, now gives "the
+  database file … is damaged or is not a database (…)", what to do in order (change nothing; copy it with its `-wal`
+  and `-shm` while they are still there; then stop what uses it; then restore a backup: USAGE.md, "Restore a
+  backup") and where the backups are, from `memo doctor` and the MCP tools alike. It used to give SQLite's words
+  for whichever statement read it first — read-only, "FTS5 is not available in this SQLite", because the FTS5
+  registration called any failure that.
+- **Fixed (tests): a test file runs only through the test runner.** Run on its own, a test file read the checkout's
+  `.luamemorc` — which outranks an environment `MEMO_DB` — and the real data directory, and wrote into the real
+  database (on 2026-12-01 one wrote a test scope's rows there and set off its maintenance). Every test file now stops
+  at once without the runner's mark (`eval/tests/_isolated.lua`), before it loads anything else;
+  `eval/tests/test_runner.lua` checks every file does.
 
 - **Changed: importance breaks near-ties instead of deciding the order, and a relevant core memory comes first.**
   Search multiplied a memory's score by `√importance` (`MEMO_IMPORTANCE_CURVE=sqrt`). With a dense embedder, whose

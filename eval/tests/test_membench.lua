@@ -18,10 +18,10 @@
 --      exit status, JSON output shape + metrics, rows written, and that its
 --      --scope-prefix keeps it off real benchmark scopes (mb:hash:*)
 --
--- Run (the test runner sets a new MEMO_DB per file):
---   MEMO_DB=/tmp/test_membench.db luajit eval/tests/test_membench.lua
+-- Run: luajit eval/tests/run.lua --only membench   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local cjson = require("luamemo.json")
 

@@ -8,6 +8,7 @@
 --   luajit eval/tests/run.lua --only rerank_learned
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local learned = require("luamemo.rerankers.learned")
 local trainer = require("luamemo.rerank_train")

@@ -12,7 +12,11 @@
 --     never redirects a `memo` a test runs from the repository root;
 --   * every MEMO_* variable inherited from the shell removed (optional test knobs
 --     MEMO_GGUF_* / MEMO_GEN_* / MEMO_LIB_* / MEMO_LIVE_* kept), and the PG* variables too;
---     MEMO_EMBEDDER=hash.
+--     MEMO_EMBEDDER=hash;
+--   * /dev/null as its stdin;
+--   * LUAMEMO_TEST_RUNNER=1: every test file checks it first (eval/tests/_isolated.lua) and
+--     stops (exit 2) without it — a file run on its own would read the checkout's .luamemorc,
+--     which outranks an env MEMO_DB, and write to the real database. One file: --only NAME.
 -- Prints one line per file and the totals, and exits 1 when any file fails. Logs of a
 -- failing run are kept (the path is printed). No credential is ever printed.
 -- Don't edit repository files while it runs: some tests index the live checkout.
@@ -182,6 +186,9 @@ setenv("MEMO_PROJECTION_W", tmp .. "/projection_w.json")
 setenv("LUA_PATH", child_path)
 setenv("LUA_CPATH", package.cpath)
 setenv("MEMO_TEST_TMP", tmp)
+-- (the mark every test file looks for, eval/tests/_isolated.lua: without it — a file run on its own — it stops before
+-- it can read the checkout's .luamemorc or the real data directory)
+setenv("LUAMEMO_TEST_RUNNER", "1")
 -- (maintenance is on by default and a write that makes it due starts `memo maintain`: no test starts a real process
 -- unless it says so — test_maintenance runs with this unset)
 setenv("MEMO_NO_MAINTENANCE", "1")

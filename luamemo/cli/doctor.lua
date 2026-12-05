@@ -138,8 +138,12 @@ function M.run(argv)
     end
     if format_warn then io.write("[WARN] " .. format_warn .. "\n") end
     if same_warn then io.write("[WARN] " .. same_warn .. "\n") end
+    -- a backup kept because the database lost more than half its memories (luamemo.backup): the person's to delete
+    local backup = require("luamemo.backup")
+    local kept = backup.kept()
+    for _, k in ipairs(kept) do io.write("[WARN] " .. backup.kept_text(k) .. "\n") end
     if #stats.warnings == 0 then
-        if exit_code == 0 and not format_warn and not same_warn then io.write("[OK] No issues detected.\n") end
+        if exit_code == 0 and not format_warn and not same_warn and #kept == 0 then io.write("[OK] No issues detected.\n") end
     else
         for _, w in ipairs(stats.warnings) do
             io.write("[WARN] " .. w .. "\n")

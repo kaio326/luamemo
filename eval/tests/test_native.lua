@@ -6,7 +6,8 @@
 --     scan(), user_version, busy timeout across two connections, new files 0600, and Lua
 --     FTS5 functions in a hot loop (the "bad callback" case).
 --   Sodium: RFC 8032 / 7748 / 5869 known answers, AEAD round trip + tampering, kx, size checks.
--- Needs LuaJIT, libsqlite3 and libsodium. No database server. Run: luajit eval/tests/test_native.lua
+-- Needs LuaJIT, libsqlite3 and libsodium. No database server.
+-- Run: luajit eval/tests/run.lua --only native   (only through the runner)
 
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local H = require("eval.tests._harness")

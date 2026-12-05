@@ -6,10 +6,10 @@
 --   4. opts.extensions={lua=true} narrows the walk back to Lua only
 --   5. Re-ingest is idempotent (file + symbol counts stable)
 --
--- Requires MEMO_DB.
--- Run: luajit eval/tests/test_index_fileindex.lua
+-- Run: luajit eval/tests/run.lua --only index_fileindex   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local PASS, FAIL = 0, 0
 local function pass(m) PASS = PASS + 1; io.write("[PASS] " .. m .. "\n") end

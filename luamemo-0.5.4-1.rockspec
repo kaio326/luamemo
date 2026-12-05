@@ -104,6 +104,7 @@ build = {
         ["luamemo.adapters.tei"]               = "luamemo/adapters/tei.lua",
         ["luamemo.adapters.voyage"]            = "luamemo/adapters/voyage.lua",
         ["luamemo.async"]                      = "luamemo/async.lua",
+        ["luamemo.backup"]                     = "luamemo/backup.lua",
         ["luamemo.brief"]                      = "luamemo/brief.lua",
         ["luamemo.cli._common"]                = "luamemo/cli/_common.lua",
         ["luamemo.cli.agent"]                  = "luamemo/cli/agent.lua",

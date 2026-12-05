@@ -7,10 +7,10 @@
 --   Section 2: the reranker loads per-scope promoted weights
 --   Section 3: promote.run decisions (skip / valid decision + audit / dry-run)
 --
--- Usage (the test runner sets a new MEMO_DB per file):
---   MEMO_DB=/tmp/test_promote.db luajit eval/tests/test_promote.lua
+-- Run: luajit eval/tests/run.lua --only promote   (only through the runner: it sets a new MEMO_DB per file)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local db      = require("luamemo.db")
 local memory  = require("luamemo")

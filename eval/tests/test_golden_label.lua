@@ -3,7 +3,7 @@
 -- saved at once, a session can stop and resume, proposals are imported strictly and reviewed by a person, and every
 -- label records where it came from.
 --
---   luajit eval/tests/test_golden_label.lua
+-- Run: luajit eval/tests/run.lua --only golden_label   (only through the runner)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
 local H = require("eval.tests._harness")

@@ -7,6 +7,7 @@
 --   luajit eval/tests/run.lua --only projection   (it sets MEMO_PROJECTION_W to a scratch path)
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
+require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 if not os.getenv("MEMO_PROJECTION_W") or os.getenv("MEMO_PROJECTION_W") == "" then
     io.stderr:write("set MEMO_PROJECTION_W to a scratch path before running\n"); os.exit(2)
 end

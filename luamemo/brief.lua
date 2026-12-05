@@ -1,7 +1,8 @@
 -- luamemo/brief.lua
 -- The session brief: a tiny, no-query digest (~5 lines) for the start of a session —
 -- what memory and what codebase map exist for the project, which tools to reach for,
--- and what waits for the user (org pairing, proposals). `memo brief` prints it for the
+-- and what waits for the user (org pairing, proposals, a backup kept after the database
+-- lost more than half its memories). `memo brief` prints it for the
 -- SessionStart hooks; the MCP tool memory_brief returns it to clients without hooks.
 -- Fail-soft: on any error it still returns a minimal block rather than throwing.
 
@@ -80,6 +81,14 @@ function M.text(scope, opts)
         else
             lines[#lines + 1] = ("map:    none for %s — build with: memo index ingest"):format(map_scope)
             lines[#lines + 1] = "tools:  memory_search (decisions/facts)"
+        end
+
+        -- A backup kept because the database lost more than half its memories: said every session until the person
+        -- deletes it (luamemo.backup.scheduled) — whether the smaller database is right is theirs to say.
+        local backup = require("luamemo.backup")
+        local okk, kept = pcall(backup.kept)
+        for _, k in ipairs(okk and kept or {}) do
+            lines[#lines + 1] = "backup: " .. backup.kept_text(k) .. " (Tell the user; it is theirs to delete.)"
         end
 
         -- Federation (dev): refresh a stale org replica (TTL-debounced, time-boxed
