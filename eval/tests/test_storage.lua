@@ -367,13 +367,17 @@ section("a damaged database file says so, and where its backups are", function()
             and tostring(err):find("is damaged or is not a database", 1, true) ~= nil and tostring(err):find("malformed", 1, true) ~= nil, err)
     end
     check("… and the file is left as it was", H.slurp(bad) == junk)
-    -- FTS5's registration names SQLite's own error; "FTS5 is not available" only when fts5() is missing
+    -- FTS5's registration names SQLite's own error; "FTS5 is not available" only when fts5() is missing. (Whether it
+    -- fails at all depends on the SQLite: 3.53 reads the schema to prepare `SELECT fts5(?1)` and answers "file is not
+    -- a database"; 3.45, Ubuntu 24.04's, prepares it without the schema and the registration succeeds — db.open's
+    -- schema probe, above, is what reports the damage either way.)
     local sqlite = require("luamemo.native.sqlite")
     local conn = assert(sqlite.open(bad, { readonly = true }))
     local ok, ferr = conn:create_fts5_function("lm_probe", function() return 0 end)
     conn:close()
-    check("FTS5's registration on such a file: SQLite's error, not \"FTS5 is not available\"", not ok
-        and tostring(ferr):find("not a database", 1, true) ~= nil and not tostring(ferr):find("FTS5 is not available", 1, true), ferr)
+    check("FTS5's registration on such a file: registered, or SQLite's own error — never \"FTS5 is not available\"",
+        ok == true or (tostring(ferr):find("not a database", 1, true) ~= nil and not tostring(ferr):find("FTS5 is not available", 1, true)),
+        ferr)
     local good = assert(sqlite.open(dir .. "/fine.db", {}))
     check("(control) on a real database it registers", good:create_fts5_function("lm_probe", function() return 0 end) == true)
     good:close()
