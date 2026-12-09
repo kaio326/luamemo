@@ -40,7 +40,9 @@ memo calibrate
 `memo calibrate`, run once per project:
 
 1. picks the best embedder that **answers a real embedding on this machine** — a
-   running Ollama or TEI, or the in-process GGUF model ([EMBEDDERS.md](EMBEDDERS.md));
+   running Ollama or TEI, or the in-process GGUF model ([EMBEDDERS.md](EMBEDDERS.md)).
+   When none of them is set up, it offers the static embedder's model (pure Lua,
+   29.5 MB, asking before it downloads) rather than settling for hash;
 2. creates the project's database (`~/.local/share/luamemo/my-app-<checksum>.db`)
    and records it in the project's `.luamemorc`, which it keeps out of git;
 3. reads what the project already knows into memories — agent instruction files,

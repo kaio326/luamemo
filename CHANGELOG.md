@@ -58,7 +58,8 @@ or "(tests)", and the eval runners' shared helpers, are development tooling.
   a model luamemo lists — **potion-base-8M** (Minish Lab, MIT, 256 dimensions, 29.5 MB) — or the path of a
   Model2Vec folder luamemo can read (one F32 table of rows and BERT's uncased WordPiece tokenizer; EMBEDDERS.md). `memo model install` downloads a listed model from a copy in luamemo's own GitHub releases, checks
   every file against the SHA-256 this install ships, and puts the folder in place by renaming it (never rewriting a
-  file a running process has mapped); `memo model status` shows what is listed and installed, every checksum checked.
+  file a running process has mapped; `--quiet`: only the download and its result); `memo model status` shows what is
+  listed and installed, every checksum checked.
   `memo calibrate` picks static after a set-up GGUF model or a running embedding service and before hash, records
   `MEMO_STATIC_MODEL` by name, and — when hash would be the pick — offers to install it, with its size, and asks
   first. Against hash with its new 0.5 / 0.5 blend (below; 95 % paired intervals): golden set of 46 real searches MRR
