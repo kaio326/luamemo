@@ -106,7 +106,14 @@ section("spec parsing", function()
     check("a spike model with the chunk flag", s.kind == "spike" and s.model == "bert" and s.dir == "/dl/minilm6" and s.chunk == true)
     local s2 = R.parse_spec("spike:static:/dl/potion8")
     check("a spike model without a flag (the directory's last name is not a flag)", s2.dir == "/dl/potion8" and s2.chunk == false)
-    for _, bad in ipairs({ "magic", "gguf:/m/y.gguf:384:loud", "gguf:/m/x.gguf", "spike:bert:/dl/m:fast", "spike:foo:/x", "spike:bert::chunk" }) do
+    local st = R.parse_spec("static:/models/potion-base-8M")
+    check("luamemo's static embedder: Model2Vec's cut by default", st.kind == "static" and st.dir == "/models/potion-base-8M"
+        and st.nocap == false)
+    local stn = R.parse_spec("static:/models/potion-base-8M:nocap")
+    check("… nocap: every token", stn.kind == "static" and stn.dir == "/models/potion-base-8M" and stn.nocap == true)
+    check("… a path with a colon in it is a path, not a flag", R.parse_spec("static:/m/a:b").dir == "/m/a:b")
+    for _, bad in ipairs({ "magic", "gguf:/m/y.gguf:384:loud", "gguf:/m/x.gguf", "spike:bert:/dl/m:fast", "spike:foo:/x",
+        "spike:bert::chunk", "static::nocap" }) do
         check("refused: " .. bad, R.parse_spec(bad) == nil)
     end
 end)
@@ -256,6 +263,30 @@ return M
         bcode == 1 and bout:find("encode exploded", 1, true) ~= nil and scratch_left() == "", bout .. " | " .. scratch_left())
     check("nothing is left behind", scratch_left() == "", scratch_left())
     os.execute("rm -rf " .. q(spike)); os.remove(out_file)
+end)
+
+section("rank: the static embedder, as a project runs it and without its token cut", function()
+    local model = H.static_model(path("static_model"))
+    local res, code, why = R.rank({ db = real_db, queries = queries_file, spec = "static:" .. model, name = "st",
+        out = path("st.json") })
+    local cfg = require("luamemo").config
+    check("static:<folder>: ranked with luamemo's static embedder at the model's size", res ~= nil
+        and cfg.embedder_local == "static" and cfg.static_model == model and cfg.embed_dim == H.STATIC.DIM,
+        tostring(why) .. " " .. tostring(cfg.embedder_local))
+    res, code, why = R.rank({ db = real_db, queries = queries_file, spec = "static:" .. model .. ":nocap", name = "stn",
+        out = path("stn.json") })
+    cfg = require("luamemo").config
+    check("static:<folder>:nocap: ranked with the model put in the gguf_ffi slot (no setting names it), at its size",
+        res ~= nil and cfg.embedder_local == "gguf_ffi" and cfg.embed_dim == H.STATIC.DIM, tostring(why))
+    package.preload["luamemo.embedders.gguf_ffi"], package.loaded["luamemo.embedders.gguf_ffi"] = nil, nil
+    res, code, why = R.rank({ db = real_db, queries = queries_file, spec = "static:" .. model .. "/nowhere", name = "x",
+        out = path("x.json") })
+    check("static:<a folder that isn't there>: nil, exit 1, the reason; no rankings written", res == nil and code == 1
+        and tostring(why):find("doesn't load", 1, true) ~= nil and tostring(why):find("is not a folder", 1, true) ~= nil
+        and not io.open(path("x.json")), why)
+    require("luamemo.embedders.static").reset()
+    for _, f in ipairs({ "st.json", "stn.json" }) do os.remove(path(f)) end
+    os.execute("rm -rf " .. q(model))
 end)
 
 section("rank: a ranking run leaves no trace in the usage log", function()

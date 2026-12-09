@@ -58,14 +58,21 @@ local NOT_CONFIG = {
     root           = "federation/identity.lua's own options table",
     max_tokens     = "sensing generation length — the sense call's own options (default 256)",
 }
+-- ... and names exempt in one file only (a file name there, not a config key read anywhere else):
+local MODEL_CONFIG = "config.json — a Model2Vec folder's own file, not luamemo's settings"
+local NOT_CONFIG_IN = {
+    ["luamemo/embedders/static.lua"] = { json = MODEL_CONFIG .. " (read there)" },
+    ["luamemo/models.lua"]           = { json = MODEL_CONFIG .. " (a pinned model's file list)" },
+    ["luamemo/settings.lua"]         = { json = MODEL_CONFIG .. " (MEMO_STATIC_MODEL's description)" },
+}
 local files = io.popen("ls luamemo/*.lua luamemo/adapters/*.lua luamemo/rerankers/*.lua luamemo/summarizers/*.lua "
     .. "luamemo/embedders/*.lua luamemo/embedders/native/*.lua luamemo/sensing/*.lua luamemo/index/*.lua "
     .. "luamemo/federation/*.lua"):read("*a")
 local missing, seen = {}, {}
 for path in files:gmatch("[^\n]+") do
-    local text = assert(slurp(path))
+    local text, here = assert(slurp(path)), NOT_CONFIG_IN[path] or {}
     local function see(key)
-        if not settings.get(key) and not NOT_CONFIG[key] and not seen[key] then
+        if not settings.get(key) and not NOT_CONFIG[key] and not here[key] and not seen[key] then
             seen[key] = true
             missing[#missing + 1] = key .. " (" .. path .. ")"
         end

@@ -444,8 +444,8 @@ check("memo tune-weights: the blends, the one in force marked, the verdict", cod
          or txt:find("is the best", 1, true) ~= nil), txt)
 local rep = memo_json("", "tune-weights --scope " .. S .. " --samples 12 --json")
 local report = rep.report or {}
-check("--json: the report (11 blends — 0.7 / 0.3 is on the grid — best, in force)", rep.ok == true
-    and #(report.blends or {}) == 11 and (report.in_force or {}).vector == 0.7 and report.best ~= nil
+check("--json: the report (11 blends — hash's own 0.5 / 0.5 is on the grid — best, in force)", rep.ok == true
+    and #(report.blends or {}) == 11 and (report.in_force or {}).vector == 0.5 and report.best ~= nil
     and rep.text == nil, json.encode(rep):sub(1, 400))
 local off = memo_json([[MEMO_HYBRID_WEIGHTS='{"vector":0.65,"fts":0.35}']],
     "tune-weights --scope " .. S .. " --samples 12 --json")

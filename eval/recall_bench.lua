@@ -105,7 +105,7 @@ local CI_BASELINE = {
     ["recall@5"]   = 0.87878787878788,
     ["recall@10"]  = 0.96969696969697,
     ["recall@20"]  = 1.0,
-    mrr            = 0.74782162282162,
+    mrr            = 0.74740074740075,   -- (2026-12-05: hash's blend became 0.5 / 0.5, plan 5.6; was 0.74782162282162)
     median_rank    = 1,
     tail_misses    = 0,
 }
@@ -140,37 +140,11 @@ if args.paraphrase ~= "none" then
     paraphrase = require("utils")
 end
 
--- --- embedder config -----------------------------------------------------
-local setup_opts = {
+-- --- embedder and prompts (eval/lib.lua's runner_setup, shared by the runners) ---
+local setup_opts = require("eval.lib").runner_setup({
     skip_embed_probe = true,
     default_scope    = "bench:" .. args.embedder,
-}
-if args.embedder == "hash" then
-    setup_opts.embedder_local = "hash"
-    setup_opts.embed_dim      = 384
-elseif args.embedder == "ollama" then
-    setup_opts.embedder_url     = os.getenv("OLLAMA_URL")
-        or "http://127.0.0.1:11434/api/embeddings"
-    setup_opts.embedder_adapter = "ollama"
-    setup_opts.embedder_model   = os.getenv("OLLAMA_MODEL") or "nomic-embed-text"
-    setup_opts.embed_dim        = tonumber(os.getenv("OLLAMA_DIM") or "768")
-elseif args.embedder == "openai" then
-    local key = os.getenv("OPENAI_API_KEY")
-    if not key or key == "" then
-        io.stderr:write("OPENAI_API_KEY required for --embedder openai\n")
-        os.exit(2)
-    end
-    setup_opts.embedder_url     = os.getenv("OPENAI_URL")
-        or "https://api.openai.com/v1/embeddings"
-    setup_opts.embedder_adapter = "openai"
-    setup_opts.embedder_model   = os.getenv("OPENAI_MODEL") or "text-embedding-3-small"
-    setup_opts.embedder_headers = { Authorization = "Bearer " .. key }
-    setup_opts.embed_dim        = tonumber(os.getenv("OPENAI_DIM") or "1536")
-else
-    io.stderr:write("unknown --embedder: " .. tostring(args.embedder) .. "\n")
-    os.exit(2)
-end
-
+}, args)
 memory.setup(setup_opts)
 
 -- --- load + cap corpus ---------------------------------------------------

@@ -247,6 +247,23 @@ function M.gguf_model_settings(path)
     return { max_chars = 8000 }
 end
 
+--- The static embedder (pure Lua, luamemo.embedders.static): can it run RIGHT NOW? → { ready, name, dim, size,
+--- reason }. The model is the one MEMO_STATIC_MODEL names, else the listed default; ready when it is installed
+--- (or a folder) and one real embedding succeeds in this process — the loader is safe on any file, and nothing native
+--- is loaded. size: the listed model's download in bytes (what calibrate offers when it is not installed).
+function M.static_ready()
+    local static = require("luamemo.embedders.static")
+    local dir, why, spec = static.locate({})
+    local e = require("luamemo.models").get(spec)
+    local out = { name = spec, size = e and require("luamemo.models").size(e) or nil }
+    if not dir then out.reason = why; return out end
+    local cfg = { static_model = spec }
+    local ok, err = static.selftest(cfg)
+    if not ok then out.reason = "selftest failed: " .. tostring(err); return out end
+    out.ready, out.dim = true, static.dim(cfg)
+    return out
+end
+
 -- Directory holding the luamemo/ module tree this file was loaded from, so a
 -- luajit subprocess resolves the same modules.
 local function module_root()

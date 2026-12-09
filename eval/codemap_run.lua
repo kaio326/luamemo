@@ -42,25 +42,8 @@ if not root then
     root = init:match("^(.*)/init%.lua$")
 end
 
--- The embedder, as the other runners set it up.
-local setup = { skip_embed_probe = true }
-if args.embedder == "hash" then
-    setup.embedder_local, setup.embed_dim = "hash", 384
-elseif args.embedder == "gguf" then
-    setup.embedder_local = "gguf_ffi"
-    setup.embedder_model = os.getenv("MEMO_GGUF_MODEL") or (os.getenv("HOME") .. "/models/embeddinggemma-300M-Q8_0.gguf")
-    setup.embed_dim = tonumber(os.getenv("MEMO_GGUF_DIM") or "768")
-elseif args.embedder == "ollama" or args.embedder == "tei" then
-    local up = args.embedder:upper()
-    setup.embedder_adapter = args.embedder
-    setup.embedder_url = os.getenv(up .. "_URL") or (args.embedder == "ollama"
-        and "http://127.0.0.1:11434/api/embeddings" or "http://127.0.0.1:8081/embed")
-    setup.embedder_model = os.getenv(up .. "_MODEL") or (args.embedder == "ollama" and "nomic-embed-text" or "BAAI/bge-m3")
-    setup.embed_dim = tonumber(os.getenv(up .. "_DIM") or (args.embedder == "ollama" and "768" or "1024"))
-else
-    io.stderr:write("unknown --embedder: " .. tostring(args.embedder) .. "\n"); os.exit(2)
-end
-setup.embed_prompts = os.getenv("EMBED_PROMPTS")   -- none | auto | JSON (luamemo.embed)
+-- The embedder and prompts, as the other runners set them up (eval/lib.lua's runner_setup).
+local setup = lib.runner_setup({ skip_embed_probe = true }, args)
 local memory = require("luamemo")
 memory.setup(setup)
 local index, format = require("luamemo.index"), require("luamemo.index.format")

@@ -1,7 +1,7 @@
 -- eval/tests/test_eval_lib.lua — the helpers every eval runner shares (eval/lib.lua): the seeded generator gives the
 -- same numbers as the copies it replaced (results that depend on a seed must not move), the shuffle is a
--- deterministic permutation, JSON Lines errors name the bad line, the median is the median, and text for a terminal
--- loses its escape sequences.
+-- deterministic permutation, JSON Lines errors name the bad line, the median is the median, text for a terminal
+-- loses its escape sequences, and every runner's --embedder is set up one way (embedder_setup).
 --
 -- Run: luajit eval/tests/run.lua --only eval_lib   (only through the runner)
 
@@ -98,6 +98,80 @@ section("text for a terminal", function()
     check("UTF-8 C1 control characters become '?'", c1 == "a?2J?0;pwn???b", c1)
     check("non-breaking space and UTF-8 are unchanged", lib.screen("a\194\160b café — naïve") == "a\194\160b café — naïve")
     check("nil is an empty string", lib.screen(nil) == "")
+end)
+
+section("the runners' --embedder (one setup for all of them)", function()
+    local function setup(name, vars)
+        return H.with(os, "getenv", function(k) return (vars or {})[k] end, lib.embedder_setup, name, { keep = 1 })
+    end
+    local s = setup("hash")
+    check("hash: in process at 384, the caller's own settings kept", s and s.embedder_local == "hash" and s.embed_dim == 384
+        and s.keep == 1)
+    s = setup("gguf", { MEMO_GGUF_MODEL = "/m/x.gguf", MEMO_GGUF_DIM = "512" })
+    check("gguf: MEMO_GGUF_MODEL at MEMO_GGUF_DIM", s and s.embedder_local == "gguf_ffi" and s.embedder_model == "/m/x.gguf"
+        and s.embed_dim == 512)
+    s = setup("tei", { TEI_URL = "" })
+    check("tei: an empty variable counts as unset; the defaults and the long timeout", s and s.embedder_adapter == "tei"
+        and s.embedder_url == "http://127.0.0.1:8081/embed" and s.embed_dim == 1024 and s.embed_timeout_ms == 120000)
+    s = setup("ollama", { OLLAMA_MODEL = "m", OLLAMA_DIM = "64" })
+    check("ollama: its _MODEL and _DIM", s and s.embedder_adapter == "ollama" and s.embedder_model == "m" and s.embed_dim == 64)
+    local none, why = setup("openai")
+    check("openai without OPENAI_API_KEY: refused", none == nil and tostring(why):find("OPENAI_API_KEY", 1, true) ~= nil, why)
+    none, why = setup("static", { MEMO_STATIC_MODEL = "/nowhere/model" })
+    check("static whose model isn't there: refused, said", none == nil and tostring(why):find("--embedder static", 1, true) ~= nil
+        and tostring(why):find("not a folder", 1, true) ~= nil, why)
+    local b = lib.blend_setup({ keep = 1 }, "0.5")
+    check("--weights 0.5: vector 0.5, fts 0.5, the caller's settings kept", b and b.hybrid_weights.vector == 0.5
+        and b.hybrid_weights.fts == 0.5 and b.keep == 1)
+    local bad, bwhy = lib.blend_setup({}, "1.5")
+    check("--weights outside 0..1 (or not a number): refused", bad == nil and lib.blend_setup({}, "x") == nil
+        and lib.blend_setup({}, "-0.1") == nil and tostring(bwhy):find("from 0 to 1", 1, true) ~= nil, bwhy)
+    none, why = setup("word2vec")
+    check("an unknown name: refused, the known ones named", none == nil
+        and tostring(why):find("hash, static, gguf, ollama, tei, openai", 1, true) ~= nil, why)
+end)
+
+section("a SPEC's embedder as a project runs it (spec_setup; the grammar is test_golden_run's)", function()
+    local s = lib.spec_setup(lib.parse_spec("hash"), { keep = 1 })
+    check("hash: as --embedder hash, the caller's own kept", s and s.embedder_local == "hash" and s.embed_dim == 384 and s.keep == 1)
+    s = lib.spec_setup(lib.parse_spec("gguf:/m/x.gguf:512:auto"), { embed_prompts = "none" })
+    check("gguf: the model, its dimension, the SPEC's prompts", s and s.embedder_local == "gguf_ffi"
+        and s.embedder_model == "/m/x.gguf" and s.embed_dim == 512 and s.embed_prompts == "auto")
+    local none, why = lib.spec_setup(lib.parse_spec("static:/nowhere/model"), {})
+    check("static whose model isn't there: refused with resolve's reason", none == nil
+        and tostring(why):find("doesn't load", 1, true) ~= nil and tostring(why):find("not a folder", 1, true) ~= nil, why)
+    none, why = lib.spec_setup(lib.parse_spec("static:/m/potion:nocap"), {})
+    check("static:…:nocap is no setting: refused, named", none == nil and tostring(why):find("nocap", 1, true) ~= nil, why)
+    none, why = lib.spec_setup(lib.parse_spec("spike:bert:/m/minilm"), {})
+    check("a spike model is no setting: refused, named", none == nil and tostring(why):find("spike", 1, true) ~= nil, why)
+end)
+
+section("a runner's whole setup (runner_setup): a refused value exits 2 with the reason", function()
+    local function run(args, vars)
+        local exited
+        local s = H.with(lib, "usage_exit", function(why) exited = why; return nil end, function()
+            return H.with(os, "getenv", function(k) return (vars or {})[k] end, lib.runner_setup, { keep = 1 }, args)
+        end)
+        return s, exited
+    end
+    local s, exited = run({ embedder = "hash", weights = "0.6", summarizer_model = "qwen" },
+        { EMBED_PROMPTS = "none", OLLAMA_SUMMARIZER_URL = "http://h:1/g" })
+    check("embedder, prompts, summarizer and blend, the caller's own kept", exited == nil and s and s.embedder_local == "hash"
+        and s.embed_prompts == "none" and s.summarizer_adapter == "ollama" and s.summarizer_url == "http://h:1/g"
+        and s.summarizer_model == "qwen" and s.hybrid_weights.vector == 0.6 and s.keep == 1)
+    s = run({ embedder = "hash" }, { EMBED_PROMPTS = "" })
+    check("no --weights, no --summarizer-model, an empty EMBED_PROMPTS: none of them set", s and s.hybrid_weights == nil
+        and s.summarizer_model == nil and s.embed_prompts == nil)
+    s, exited = run({ embedder = "static" }, { MEMO_STATIC_MODEL = "/nowhere/model" })
+    check("a refused --embedder: usage_exit with the reason", s == nil and tostring(exited):find("--embedder static", 1, true) ~= nil,
+        exited)
+    s, exited = run({ embedder = "hash", weights = "2" })
+    check("a refused --weights: usage_exit with the reason", s == nil and tostring(exited):find("from 0 to 1", 1, true) ~= nil,
+        exited)
+    local out, code = H.sh("MEMO_STATIC_MODEL=/nowhere/model " .. H.lua_bin() .. " eval/clustering_probe.lua --embedder static"
+        .. " --db /nowhere/bench.db </dev/null")
+    check("clustering_probe: a refused --embedder static exits 2 with the reason (not the corpus' embedder)", code == 2
+        and out:find("--embedder static", 1, true) ~= nil, out)
 end)
 
 T.finish()

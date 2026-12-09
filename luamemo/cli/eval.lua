@@ -48,7 +48,8 @@ usage: memo eval status [--json] [--data DIR]
               convomem, longmemeval_oracle; full = + membench, longmemeval_s, perf
               corpus = scale, task_cost, multiscope, maintenance, learned (on the corpus that
               build-corpus makes; runs alone, not part of the others)
-  embedders:  mine (the one this project uses), hash, gguf, ollama, tei — default mine,hash
+  embedders:  mine (the one this project uses), hash, static[:<model>], gguf[:<model>], ollama, tei —
+              default mine,hash
   rerankers:  noop, learned, cross_encoder, ollama:<model> (e.g. ollama:gemma4:e4b)
   prompts:    auto — the embedder's task prompts (MEMO_EMBED_PROMPTS); a label of their own
 ]=]
@@ -157,13 +158,7 @@ local function data_home() return require("luamemo.db").data_dir() end
 function M.kit_dir(v) return data_home() .. "/eval-kit/" .. (v or version()) end
 function M.default_data() return data_home() .. "/eval-data" end
 
-local function read_json(path)
-    local f = io.open(path, "rb")
-    if not f then return nil end
-    local text = f:read("*a"); f:close()
-    local ok, v = pcall(json.decode, text)
-    return ok and type(v) == "table" and v or nil
-end
+local read_json = util.read_json
 
 local function write_file(path, text)
     local f, err = io.open(path, "wb")
@@ -172,49 +167,17 @@ local function write_file(path, text)
     return true
 end
 
-local function file_size(path)
-    local f = io.open(path, "rb")
-    if not f then return nil end
-    local n = f:seek("end"); f:close()
-    return n
-end
+local file_size = util.file_size
 
 local function mkdir_p(dir) os.execute("mkdir -p " .. shq(dir)) end
 
--- rm -rf, only under luamemo's own eval directories (a wrong path never goes further).
-local function remove_tree(path)
-    local home = data_home() .. "/eval-"
-    if path:sub(1, #home) ~= home or path:find("/%.%./") then return false end
-    return util.exec_ok(os.execute("rm -rf " .. shq(path)))
-end
+-- rm -rf, only of a folder directly under the eval kit's directory (each kit, each staging folder).
+local function remove_tree(path) return util.remove_under(data_home() .. "/eval-kit", path) end
 
-local function size_text(n)
-    if n >= 1048576 then return ("%.1f MB"):format(n / 1048576) end
-    if n >= 1024 then return ("%.1f KB"):format(n / 1024) end
-    return n .. " bytes"
-end
+local size_text = util.size_text
 
--- The file's SHA-256, hex: sha256sum / shasum (they stream), else in process (libsodium).
-local function sha256_file(path)
-    for _, cmd in ipairs({ "sha256sum", "shasum -a 256" }) do
-        if sh("command -v " .. cmd:match("^%S+")) ~= "" then
-            local hex = sh(cmd .. " " .. shq(path)):match("^(%x+)")
-            if hex and #hex == 64 then return hex:lower() end
-        end
-    end
-    local f = io.open(path, "rb")
-    if not f then return "" end
-    local data = f:read("*a"); f:close()
-    local ok, digest = pcall(require("luamemo.native.sodium").sha256, data or "")
-    return ok and util.to_hex(digest):lower() or ""
-end
-
--- HTTPS only, redirects too (file:// only when a test points REPO_URL at a directory).
-local function download(url, dest)
-    local file = url:match("^file://") ~= nil
-    local proto = file and "--proto =file" or "--proto =https --proto-redir =https --tlsv1.2"
-    return util.exec_ok(os.execute(("curl -fsSL %s --retry 2 -o %s %s"):format(proto, shq(dest), shq(url))))
-end
+local fetch = require("luamemo.fetch")   -- (HTTPS only; a download is kept only when its checksum matches)
+local sha256_file = fetch.sha256_file
 
 -- ── the kit ──────────────────────────────────────────────────────────────────
 
@@ -260,21 +223,14 @@ function M.install_release(v, say)
         return nil, ("this luamemo (%s) ships no eval kit checksum — a checkout: memo eval install "
             .. "--from <the checkout>"):format(v)
     end
-    for _, cmd in ipairs({ "curl", "tar" }) do
-        if sh("command -v " .. cmd) == "" then return nil, cmd .. " is needed to download the eval kit" end
-    end
+    if sh("command -v tar") == "" then return nil, "tar is needed to unpack the eval kit" end
     local parent = data_home() .. "/eval-kit"
     mkdir_p(parent)
-    local tmp = parent .. "/." .. entry.asset .. ".part"
+    local tmp = parent .. "/." .. entry.asset
     local url = ("%s/releases/download/v%s/%s"):format(M.REPO_URL, v, entry.asset)
     say("downloading " .. url)
-    if not download(url, tmp) then os.remove(tmp); return nil, "download failed: " .. url end
-    local got = sha256_file(tmp)
-    if got ~= entry.sha256:lower() then
-        os.remove(tmp)
-        return nil, ("the download doesn't match the checksum this release ships (got %s, want %s) — "
-            .. "not installed"):format(got ~= "" and got or "?", entry.sha256:lower())
-    end
+    local ok, ferr = fetch.get_release(url, tmp, entry.sha256)
+    if not ok then return nil, ferr end
     local stage = parent .. "/." .. v .. ".new"
     remove_tree(stage); mkdir_p(stage)
     local tok = os.execute(("tar -xzf %s -C %s"):format(shq(tmp), shq(stage)))
@@ -406,7 +362,6 @@ function M.fetch(kit, names, opts)
     if big > M.BIG and not opts.yes then
         return nil, ("that is %s to download — rerun with --yes to fetch it"):format(size_text(big))
     end
-    if sh("command -v curl") == "" then return nil, "curl is needed to download the datasets" end
     mkdir_p(data)
     for _, p in ipairs(plan) do
         for _, f in ipairs(p.ds.files) do
@@ -416,15 +371,11 @@ function M.fetch(kit, names, opts)
                 say("  " .. f.path .. ": already there")
             else
                 say("  " .. f.path .. ": downloading " .. size_text(tonumber(f.bytes) or 0))
-                local part = dest .. ".part"
-                if not download(f.url, part) then os.remove(part); return nil, "download failed: " .. f.url end
-                local got = sha256_file(part)
-                if got ~= f.sha256 then
-                    os.remove(part)
-                    return nil, ("%s differs from the copy the baselines were measured on (sha256 %s, want %s) — "
-                        .. "not kept"):format(f.url, got, f.sha256)
+                local ok, ferr, kind = fetch.get(f.url, dest, f.sha256)
+                if not ok then
+                    return nil, kind == "checksum" and ("%s differs from the copy the baselines were "
+                        .. "measured on: it %s — not kept"):format(f.url, ferr) or ferr
                 end
-                os.rename(part, dest)
             end
         end
         if p.ds.build == "convomem" and not exists(data .. "/" .. BUILT.convomem) then
@@ -453,14 +404,15 @@ local function mine()
         local a = cfg.embedder_adapter
         if a == "ollama" or a == "tei" then return a, cfg, env end
         return nil, ("this project's embedder is an HTTP API (%s) — memo eval runs local embedders only "
-            .. "(hash, gguf, ollama, tei)"):format(tostring(a))
+            .. "(hash, static, gguf, ollama, tei)"):format(tostring(a))
     end
     if cfg.embedder_local == "gguf_ffi" then return "gguf", cfg, env end
+    if cfg.embedder_local == "static" then return "static", cfg, env end
     return "hash", cfg, env   -- hash, hash_learned, projected: the base (a learned part is the user's)
 end
 
---- An embedder for the runners: { name, label, env } | nil, why. name: hash, gguf,
---- ollama, tei or mine.
+--- An embedder for the runners: { name, label, env } | nil, why. name: hash, static[:<model>],
+--- gguf[:<model>], ollama, tei or mine.
 function M.embedder(name)
     local cfg, env = {}, {}
     if name == "mine" then
@@ -469,6 +421,16 @@ function M.embedder(name)
         name, cfg, env = n, c, e
     end
     if name == "hash" then return { name = "hash", label = "hash", env = {} } end
+    -- static[:<model>]: the static embedder with this project's MEMO_STATIC_MODEL, or the one named — a listed name
+    -- (installed: memo model install) or a Model2Vec folder's path; its dimension is the model's own.
+    local spick = name:match("^static:(.+)$")
+    if name == "static" or spick then
+        local probe_cfg = { embedder_local = "static", static_model = spick or cfg.static_model }
+        local dir, why, spec = require("luamemo.embedders.static").locate(probe_cfg)
+        if not dir then return nil, why .. " — memo model status" end
+        local label = require("luamemo.embed").model_name({ embedder_local = "static", static_model = spec })
+        return { name = "static", label = "static:" .. label, env = { MEMO_STATIC_MODEL = spec } }
+    end
     -- gguf:<model>: another GGUF embedding model than the configured one — a path, or a
     -- name in ~/models (gguf:embeddinggemma-2-Q8_0); its dimension is the model's own.
     local pick = name:match("^gguf:(.+)$")
@@ -511,7 +473,8 @@ function M.embedder(name)
                  env = { [up .. "_URL"] = url, [up .. "_MODEL"] = model, [up .. "_DIM"] = dim,
                          EMBED_MAX_CHARS = max_chars } }
     end
-    return nil, ("unknown embedder %q (mine, hash, gguf, gguf:<model>, ollama, tei)"):format(tostring(name))
+    return nil, ("unknown embedder %q (mine, hash, static, static:<model>, gguf, gguf:<model>, ollama, tei)")
+        :format(tostring(name))
 end
 
 --- The embedder a benchmark database was built with, as "<model>" (its lm_meta bench_embedder), or nil.

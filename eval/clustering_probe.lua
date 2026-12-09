@@ -1,7 +1,7 @@
 -- eval/clustering_probe.lua — what a similarity threshold means for the two ways luamemo groups memories.
 --
 --   MEMO_NO_MAINTENANCE=1 luajit eval/clustering_probe.lua --db bench-100k.db [--out probe.json] [--thresholds 0.75,0.8,0.85,0.9,0.95]
---        [--embedder hash] [--min-chars 300] [--max-chars N]
+--        [--embedder hash|static] [--min-chars 300] [--max-chars N]      (static: MEMO_STATIC_MODEL, else the listed one)
 --
 -- --min-chars / --max-chars: which notes, by the length of their body (default: 300 characters and more — a short
 -- note is measured apart: with hash, two short notes that share most words lie close together).
@@ -36,11 +36,15 @@ do
         elseif a == "--min-chars" then args.min_chars = tonumber(arg[i + 1]) or usage_error("--min-chars N")
         elseif a == "--max-chars" then args.max_chars = tonumber(arg[i + 1]) or usage_error("--max-chars N")
         elseif a == "--embedder" then args.embedder = arg[i + 1]
-            if args.embedder ~= "hash" then io.stderr:write("--embedder takes hash (unset: the corpus' own)\n"); os.exit(2) end
+            if args.embedder ~= "hash" and args.embedder ~= "static" then
+                io.stderr:write("--embedder takes hash or static (MEMO_STATIC_MODEL; unset: the corpus' own)\n"); os.exit(2)
+            end
         else io.stderr:write("unknown arg: " .. tostring(a) .. "\n"); os.exit(2) end
         i = i + 2
     end
 end
+-- --embedder: set up before any work; a refused one exits 2 with the reason (never the corpus' own in its place)
+local setup = args.embedder and require("eval.lib").runner_setup({}, { embedder = args.embedder }) or nil
 assert(args.db, "--db is required")
 local ok, why = require("corpus.build").is_bench_path(args.db)
 if not ok then io.stderr:write(tostring(why), "\n"); os.exit(1) end
@@ -64,8 +68,7 @@ assert(#originals > 20, "too few memories in " .. args.scopes)
 -- a scratch database in the corpus' embedding space
 local scratch = os.tmpname(); os.remove(scratch)
 scratch = scratch .. "-probe.db"
-local corpus = require("corpus.build")
-local setup = assert(args.embedder and corpus.embedder_setup({ embedder = args.embedder }) or corpus.embedder_from_meta(args.db, {}))
+setup = setup or assert(require("corpus.build").embedder_from_meta(args.db, {}))
 setup.db, setup.skip_embed_probe, setup.dedup_enabled, setup.patterns_enabled = scratch, true, false, false
 local memory = require("luamemo")
 memory.setup(setup)

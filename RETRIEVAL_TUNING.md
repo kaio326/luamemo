@@ -13,7 +13,7 @@ The candidates are the exact vector top-N **plus** the full-text top-N (N = the 
 of 50 and the limit). Text is ranked by cover density — how closely the query's words
 occur together (the method of PostgreSQL's `ts_rank_cd`, reimplemented as an FTS5
 function in [luamemo/fts.lua](luamemo/fts.lua); BM25 measured worse here). The two
-scores are normalised and blended (`MEMO_HYBRID_WEIGHTS`, 0.7 / 0.3), multiplied by the age
+scores are normalised and blended (`MEMO_HYBRID_WEIGHTS`: 0.5 / 0.5 with hash, 0.7 / 0.3 otherwise), multiplied by the age
 decay `e^(−decay_rate × days)` and by an importance factor, then boosted for quoted phrases,
 names and time expressions. A question that names a time adds a third list, by date, fused
 with the others by rank (see *Priority 3 — time filters* below). Last, a relevant core
@@ -125,8 +125,10 @@ over, the ones nearest its middle; for any period that includes now ("today",
 ## Priority 4 — tune the search blend
 
 Every search blends a vector score and a full-text score:
-`MEMO_HYBRID_WEIGHTS='{"vector": 0.7, "fts": 0.3}'` by default. **That blend is
-a guess**, and the right one depends on the corpus:
+`MEMO_HYBRID_WEIGHTS='{"vector": 0.7, "fts": 0.3}'` by default, and `{"vector": 0.5, "fts": 0.5}` with the hash
+embedder (plan Phase 5.6, measured per question against 0.7 / 0.3: the golden set of 46 real searches MRR +0.043 and
+LongMemEval `_s` R@1 +1.0, both clearly better; LoCoMo, ConvoMem and the personalization set not worse; for the static
+embedder 0.7 / 0.3 stayed best). **A default is still a guess for your corpus**, and the right blend depends on it:
 
 - lots of exact tokens — codes, ids, product names, file names — want more `fts`;
 - free-form prose — chat, notes, docs — wants more `vector`.

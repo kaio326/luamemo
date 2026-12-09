@@ -174,13 +174,20 @@ function M.iso_to_us(v)
     return us
 end
 
---- Read a file and return its contents, or nil if the file cannot be opened.
+--- Read a file → its contents | nil, why (io.open's reason) when it cannot be opened.
 function M.read_file(path)
-    local f = io.open(path, "r")
-    if not f then return nil end
+    local f, err = io.open(path, "r")
+    if not f then return nil, err end
     local c = f:read("*a")
     f:close()
     return c
+end
+
+--- A JSON file's object → table | nil (missing, unreadable, not JSON, or not an object).
+function M.read_json(path)
+    local text = M.read_file(path)
+    local v = text and require("luamemo.json").decode(text)
+    return type(v) == "table" and v or nil
 end
 
 --- Coerce a value to boolean.
@@ -446,9 +453,38 @@ function M.exists(p)
     return false
 end
 
+--- A file's size in bytes → n | nil (it can't be opened).
+function M.file_size(p)
+    local f = type(p) == "string" and p ~= "" and io.open(p, "rb")
+    if not f then return nil end
+    local n = f:seek("end"); f:close()
+    return n
+end
+
+--- A size for people: "29.5 MB", "667.6 KB", "202 bytes".
+function M.size_text(n)
+    if n >= 1048576 then return ("%.1f MB"):format(n / 1048576) end
+    if n >= 1024 then return ("%.1f KB"):format(n / 1024) end
+    return n .. " bytes"
+end
+
 --- Did os.execute's command succeed? Its first result: 0 on LuaJIT, true when it is built with Lua 5.2
 --- compatibility (Debian's /usr/bin/luajit) — a test of `== 0` alone is false there for every command.
 function M.exec_ok(r) return r == 0 or r == true end
+
+--- rm -rf PATH, only when it is a direct child of ROOT (not ROOT itself, not "." or "..", nothing deeper; never
+--- under "/"): a wrong path never goes further. → true | false.
+function M.remove_under(root, path)
+    if type(root) ~= "string" or type(path) ~= "string" then return false end
+    root = root:gsub("/+$", "")
+    if root == "" then return false end
+    root = root .. "/"
+    local rest = path:sub(#root + 1)
+    if path:sub(1, #root) ~= root or rest == "" or rest:find("/", 1, true) or rest:find("^%.%.?$") then
+        return false
+    end
+    return M.exec_ok(os.execute("rm -rf " .. M.shell_quote(path)))
+end
 
 -- `test FLAG path` → true / false.
 local function path_test(flag, p)
@@ -591,6 +627,13 @@ function M.data_dir()
     return base .. "/luamemo"
 end
 
+--- Why luamemo's data directory can't hold what luamemo loads code or weights from (the GGUF runtime, a model)
+--- → text | nil: it is relative to the working directory when HOME is unset or XDG_DATA_HOME is relative.
+function M.data_dir_refusal()
+    if M.data_dir():sub(1, 1) == "/" then return nil end
+    return "HOME is not set, or XDG_DATA_HOME is not an absolute path"
+end
+
 --- Create a directory and its missing parents; a directory created here is 0700, and
 --- with `own` (luamemo's own: the keyring, the vault key) an existing one is made 0700
 --- too. Otherwise a directory that already exists is left as it is — a database's
@@ -617,6 +660,20 @@ function M.private_dir(dir, own)
         end
     end
     if own then C.chmod(dir, tonumber("700", 8)) end
+end
+
+--- A seeded generator (Lehmer / MINSTD, multiplier 48271, modulus 2^31 − 1): step() → the next integer in
+--- 1 .. 2^31 − 2. The same seed gives the same sequence on every machine, with no shared math.random state — for
+--- training that must repeat (luamemo.nn.head) and the eval runners (eval/lib.lua). Never for anything secret.
+M.LEHMER_MODULUS = 2147483647
+function M.lehmer(seed)
+    local P = M.LEHMER_MODULUS
+    local state = (tonumber(seed) or 1) % P
+    if state == 0 then state = 1 end                               -- (0 would stay 0 forever)
+    return function()
+        state = (state * 48271) % P
+        return state
+    end
 end
 
 --- n random bytes as 2n hex digits: /dev/urandom, else math.random (never for keys — the

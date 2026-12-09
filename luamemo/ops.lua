@@ -254,7 +254,7 @@ end
 --- Which hybrid_weights blend finds `scope`'s memories best → report | nil, err.
 function M.tune_weights(p, scope)
     return require("luamemo.tune_weights").recommend({ scope = scope, samples = p.samples,
-        metric = p.metric, in_force = require("luamemo").config.hybrid_weights })
+        metric = p.metric, in_force = require("luamemo.settings").hybrid_weights(require("luamemo").config) })
 end
 
 -- ── What an agent receives of a memory ───────────────────────────────────────

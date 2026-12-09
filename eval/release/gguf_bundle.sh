@@ -64,6 +64,9 @@ else
 fi
 printf '%s\n' "llama.cpp $TAG, built $(date -u +%Y-%m-%d) for $os-$arch by eval/release/gguf_bundle.sh" \
     > "$STAGE/BUILD_INFO"
+# the runtime's licence travels with it (llama.cpp and the ggml it carries: MIT)
+cp "$LL/LICENSE" "$STAGE/LICENSE.llama.cpp"
+if [[ -f "$LL/ggml/LICENSE" ]]; then cp "$LL/ggml/LICENSE" "$STAGE/LICENSE.ggml"; fi
 
 # It must load on its own: from the bundle's directory, nothing from the build tree.
 mv "$LL" "$WORK/llama.cpp.moved"

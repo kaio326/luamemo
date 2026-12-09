@@ -158,6 +158,121 @@ function H.write_file(path, text)
     return true
 end
 
+--- Little-endian u64 of a Lua number (or of a uint64_t cdata) as 8 bytes: a safetensors file's header length.
+function H.u64(v)
+    local ffi = require("luamemo.native.loader").ffi
+    return ffi.string(ffi.cast("const char *", ffi.new("uint64_t[1]", v)), 8)
+end
+
+--- A safetensors file's bytes: the header (a table, encoded; or a string, written as is), its length before it, and
+--- the data after it. Hostile files are made by passing a string header or data that doesn't match it.
+function H.safetensors(header, data)
+    local h = type(header) == "string" and header or require("luamemo.json").encode(header)
+    return H.u64(#h) .. h .. (data or "")
+end
+
+--- A Model2Vec folder written at test time (luamemo.embedders.static): an 8-token BERT vocabulary (H.STATIC.VOCAB,
+--- ids 0..7) whose rows are known — row i is H.STATIC.row(i) = { i, 2i, -i, 1 } (H.STATIC.DIM = 4) — so every vector
+--- can be worked out by hand. opts.tensors: { name = { dtype, rows, dim, shape? } } instead of the one F32
+--- "embeddings" table; opts.vocab: another token list; opts.config: config.json's table (default normalize = true),
+--- false for none. → dir
+H.STATIC = { VOCAB = { "[PAD]", "[UNK]", "[CLS]", "[SEP]", "the", "memory", "store", "##s" }, DIM = 4,
+             row = function(id) return { id, 2 * id, -id, 1 } end }
+function H.static_model(dir, opts)
+    opts = opts or {}
+    local ffi, json = require("luamemo.native.loader").ffi, require("luamemo.json")
+    local S = H.STATIC
+    assert(os.execute("mkdir -p " .. require("luamemo.util").shell_quote(dir)))
+    local tensors = opts.tensors or { embeddings = { dtype = "F32", rows = #S.VOCAB, dim = S.DIM } }
+    local header, blobs, offset = {}, {}, 0
+    for tname, t in pairs(tensors) do
+        local n = t.rows * t.dim
+        local width = t.dtype == "F32" and 4 or 2
+        local buf = ffi.new("uint8_t[?]", n * width)
+        if t.dtype == "F32" then
+            local f = ffi.cast("float *", buf)
+            for r = 0, t.rows - 1 do
+                local v = S.row(r)
+                for c = 0, t.dim - 1 do f[r * t.dim + c] = v[c + 1] or 0 end
+            end
+        end
+        header[tname] = { dtype = t.dtype, shape = t.shape or { t.rows, t.dim }, data_offsets = { offset, offset + n * width } }
+        blobs[#blobs + 1] = ffi.string(buf, n * width)
+        offset = offset + n * width
+    end
+    local f = assert(io.open(dir .. "/model.safetensors", "wb"))
+    f:write(H.safetensors(header, table.concat(blobs)))
+    f:close()
+    local vocab = {}
+    for i, t in ipairs(opts.vocab or S.VOCAB) do vocab[t] = i - 1 end
+    local added = {}
+    for _, s in ipairs({ "[PAD]", "[UNK]", "[CLS]", "[SEP]" }) do
+        added[#added + 1] = { content = s, normalized = false, lstrip = false, rstrip = false, single_word = false }
+    end
+    H.write_file(dir .. "/tokenizer.json", json.encode({
+        normalizer = { type = "BertNormalizer", clean_text = true, handle_chinese_chars = true, lowercase = true },
+        pre_tokenizer = { type = "BertPreTokenizer" },
+        model = { type = "WordPiece", vocab = vocab, unk_token = "[UNK]", continuing_subword_prefix = "##",
+            max_input_chars_per_word = 100 },
+        added_tokens = added }))
+    if opts.config ~= false then H.write_file(dir .. "/config.json", json.encode(opts.config or { normalize = true })) end
+    return dir
+end
+
+--- A file's SHA-256 (hex, lower case) from libsodium directly: the tests' expected sums, not fetch.sha256_file (the
+--- function under test).
+function H.sha256_file(path)
+    local util = require("luamemo.util")
+    return util.to_hex(require("luamemo.native.sodium").sha256(assert(util.read_file(path)))):lower()
+end
+
+--- A listed model for tests, "tiny-model": the files of `model_dir` (H.static_model) pinned by size and SHA-256
+--- (libsodium's, not the function under test), published in a file:// models release at `release_root` under their
+--- asset names (models.asset_name). → entry, repo_url ("file://" .. release_root), publish(entry) (copies the files
+--- there again — after a test removed or replaced them)
+function H.models_fixture(model_dir, release_root)
+    local util, models = require("luamemo.util"), require("luamemo.models")
+    local dl = release_root .. "/releases/download/" .. models.RELEASE
+    assert(util.exec_ok(os.execute("mkdir -p " .. util.shell_quote(dl))))
+    local entry = { name = "tiny-model", kind = "static", dim = H.STATIC.DIM, source = "https://example.invalid/tiny",
+        revision = ("ab12cd3"):rep(5) .. "abcde", licence = "MIT", notice = "tiny-model notice\n", files = {} }
+    for _, name in ipairs({ "model.safetensors", "tokenizer.json", "config.json" }) do
+        local path = model_dir .. "/" .. name
+        entry.files[#entry.files + 1] = { name = name, size = util.file_size(path), sha256 = H.sha256_file(path) }
+    end
+    local function publish(e)
+        for _, f in ipairs(e.files) do
+            assert(util.exec_ok(os.execute(("cp %s %s"):format(util.shell_quote(model_dir .. "/" .. f.name),
+                util.shell_quote(dl .. "/" .. models.asset_name(e, f))))))
+        end
+    end
+    publish(entry)
+    return entry, "file://" .. release_root, publish
+end
+
+--- A models release as another process sees it (memo model install, calibrate's offer, eval/release/model_assets.lua):
+--- LUA_INIT runs `file` first in every luajit of that command; it wraps require, so luamemo.models gets `entry` in its
+--- list and `repo_url` (a file:// folder) as its release when it loads; opts.default: `entry` is also the static
+--- embedder's default model (what calibrate offers) — nothing else is changed. → the shell assignment
+--- LUA_INIT='@file', for an env prefix
+function H.models_release(file, entry, repo_url, opts)
+    H.write_file(file, ([[
+local real_require, patched = require, false
+function require(name)
+    local m = real_require(name)
+    if name == "luamemo.models" and not patched then
+        patched = true
+        local e = real_require("luamemo.json").decode(%q)
+        m.REPO_URL = %q
+        m.LIST[#m.LIST + 1] = e
+        if %s then m.DEFAULT_STATIC = e.name end
+    end
+    return m
+end
+]]):format(require("luamemo.json").encode(entry), repo_url, tostring(opts and opts.default == true)))
+    return "LUA_INIT=" .. require("luamemo.util").shell_quote("@" .. file)
+end
+
 --- The directory of the Lua interpreter the tests run under (a narrowed PATH must still find it) — "/usr/bin" when unknown.
 function H.lua_dir()
     return (H.sh("command -v " .. H.lua_bin())):match("^(.*)/[^/]+$") or "/usr/bin"

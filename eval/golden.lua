@@ -344,9 +344,16 @@ function M.bootstrap(a, b, opts)
         for _ = 1, n do s = s + diff[rng(n)] end
         means[r] = s / n
     end
-    table.sort(means)
-    local function pct(p) return means[math.max(1, math.min(B, math.floor(p * B + 0.5)))] end
-    return { mean = mean, lo = pct(0.025), hi = pct(0.975), n = n }
+    local lo, hi = M.interval95(means)
+    return { mean = mean, lo = lo, hi = hi, n = n }
+end
+
+--- The 95 % percentile interval of resampled values (sorted here, in place) → lo, hi: every bootstrap's one rule.
+function M.interval95(values)
+    table.sort(values)
+    local B = #values
+    local function pct(p) return values[math.max(1, math.min(B, math.floor(p * B + 0.5)))] end
+    return pct(0.025), pct(0.975)
 end
 
 --- Wilson score interval for k successes of n → { p, lo, hi } (95 %).

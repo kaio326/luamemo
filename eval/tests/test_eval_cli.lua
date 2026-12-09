@@ -166,8 +166,9 @@ section("install from a release asset (file://)", function()
 
     package.loaded["luamemo.evalkit"] = { version = VERSION, sha256 = ("0"):rep(64), asset = asset }
     dir, why = ev.install_release(VERSION)
-    check("a download that doesn't match the rock's checksum: refused", dir == nil
-        and tostring(why):find("doesn't match", 1, true), tostring(why))
+    check("a download that doesn't match the rock's checksum: refused, said as that (fetch.get_release)", dir == nil
+        and tostring(why):find("doesn't match", 1, true)
+        and tostring(why):find("the checksum this release ships; not installed", 1, true), tostring(why))
     check("… the installed kit stays, nothing left behind", ev.kit(VERSION) ~= nil
         and (H.sh("ls -A " .. q(ev.kit_dir(VERSION):match("^(.*)/[^/]+$")))) == VERSION)
     package.loaded["luamemo.evalkit"] = { version = "9.9.9", sha256 = sum, asset = asset }
@@ -203,7 +204,8 @@ section("fetch", function()
     ok, why = ev.fetch(kit, { "changed" }, { data = data, say = say })
     check("a file that differs from the measured copy: refused, not kept", not ok
         and tostring(why):find("differs from the copy the baselines were measured on", 1, true)
-        and not util.exists(data .. "/changed.json") and not util.exists(data .. "/changed.json.part"), tostring(why))
+        and not util.exists(data .. "/changed.json")
+        and not (H.sh("ls -A " .. util.shell_quote(data))):find("changed%.json%.part"), tostring(why))
     os.remove(data .. "/sub/tiny.json")
     local big = ev.BIG
     ev.BIG = 10
@@ -267,6 +269,26 @@ section("embedders", function()
     ffi.C.unsetenv("EMBED_MAX_CHARS")
     local e, why = ev.embedder("openai")
     check("an API embedder is not one memo eval runs", e == nil and tostring(why):find("unknown embedder", 1, true))
+    -- static[:<model>], and mine when this project's embedder is static
+    local model = H.static_model(H.tmp_path("eval_static_model"))
+    local s = ev.embedder("static:" .. model)
+    check("static:<folder>: labelled by the folder's name, MEMO_STATIC_MODEL handed to the runner", s and s.name == "static"
+        and s.label == "static:eval_static_model" and s.env.MEMO_STATIC_MODEL == model, s and s.label)
+    e, why = ev.embedder("static:" .. model .. "/nowhere")
+    check("static:<a folder that isn't there>: refused, why, and where to look", e == nil
+        and tostring(why):find("is not a folder", 1, true) ~= nil and tostring(why):find("memo model status", 1, true) ~= nil, why)
+    ffi.C.unsetenv("MEMO_STATIC_MODEL")
+    e, why = ev.embedder("static")
+    check("static with nothing set: the listed default, refused while not installed (the install command)", e == nil
+        and tostring(why):find("memo model install potion-base-8M", 1, true) ~= nil, why)
+    ffi.C.setenv("MEMO_EMBEDDER", "static", 1)
+    ffi.C.setenv("MEMO_STATIC_MODEL", model, 1)
+    local m = ev.embedder("mine")
+    ffi.C.unsetenv("MEMO_EMBEDDER")
+    ffi.C.unsetenv("MEMO_STATIC_MODEL")
+    check("mine, this project's embedder static: the static embedder with this project's model", m and m.name == "static"
+        and m.env.MEMO_STATIC_MODEL == model and m.label == "static:eval_static_model", m and m.label)
+    os.execute("rm -rf " .. require("luamemo.util").shell_quote(model))
 end)
 
 section("compare against the baseline", function()
@@ -390,7 +412,8 @@ section("run (quick tier, hash)", function()
     out, code = memo("eval run personalization --tier quick")
     check("benchmarks and a tier: exit 2", code == 2, out)
     out, code = memo("eval run --embedder nope")
-    check("an unknown embedder: exit 1, the known ones named", code == 1 and out:find("mine, hash, gguf", 1, true), out)
+    check("an unknown embedder: exit 1, the known ones named", code == 1
+        and out:find("mine, hash, static, static:<model>, gguf", 1, true), out)
 end)
 
 section("kinds of benchmarks: their tables, changes and baselines", function()

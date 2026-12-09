@@ -197,8 +197,17 @@
 #                    release's prebuilt one for this machine, checked against the checksum
 #                    the install ships)
 #
+#   memo model      [status | install [NAME] [--quiet]]
+#                   (the models luamemo lists — potion-base-8M, the static embedder's: size,
+#                    licence, source, installed and intact or not; install downloads one from
+#                    luamemo's GitHub releases into ~/.local/share/luamemo/models/, every file
+#                    checked against the SHA-256 the install ships, and prints the settings that
+#                    switch a project to it — nothing is switched for you; --quiet: only the
+#                    download and the result, as memo calibrate's offer shows it)
+#
 #   memo eval       status [--json] | install [--from CHECKOUT] | fetch NAME… [--yes]
 #                   | run [BENCH…] [--tier quick|standard|full|corpus] [--embedder E[,E…]] [--n N]
+#                     (E: mine — this project's —, hash, static[:MODEL], gguf[:MODEL], ollama, tei)
 #                   [--rerank R] [--prompts auto] [--out DIR] [--data DIR] [--keep-db] [--no-smoke]
 #                   | history [BENCH…] [--embedder LABEL[,LABEL…]] [--json]
 #                   | build-corpus [--stage …] [--out bench-NAME.db] …
@@ -1557,13 +1566,33 @@ EOF
     # the embedder settings are read back from it.
     local _probe_tmp; _probe_tmp=$(mktemp /tmp/luamemo_probe_XXXXXX)
     _lua_run "$lua" calibrate --root "$root" ${lua_extra_args[@]+"${lua_extra_args[@]}"} --write "$_probe_tmp"
-    local _probe_embed_dim _probe_eloc _probe_eadp _probe_eurl _probe_emdl _probe_emxc
+    # The static embedder's model, offered when hash would be the pick (asked first; never with --probe-only,
+    # --dry-run or --keep-embedder): installed (memo model install), then the probe runs again and finds it.
+    local _offer _offer_size
+    _offer=$(_rc_get "$_probe_tmp" MEMO_OFFER_STATIC_MODEL)      # (not settings: never saved)
+    _offer_size=$(_rc_get "$_probe_tmp" MEMO_OFFER_STATIC_SIZE)
+    if [[ -n "$_offer" && "$probe_only" != true && "$dry_run" != true && "${keep_embedder:-false}" != true ]]; then
+        echo ""
+        echo "Static embedder: $_offer ($_offer_size) runs in pure Lua — no service, no native code — and"
+        echo "  finds memories by meaning better than hash. From github.com/kaio326/luamemo/releases, checked"
+        echo "  against the checksum in this install (memo model status: its licence and source)."
+        if _confirm_yn "Download and install it?"; then
+            if _lua_run "$lua" model install "$_offer" --quiet; then
+                echo ""
+                _lua_run "$lua" calibrate --root "$root" ${lua_extra_args[@]+"${lua_extra_args[@]}"} --write "$_probe_tmp"
+            else
+                echo "  Not installed — the recommendation above stands."
+            fi
+        fi
+    fi
+    local _probe_embed_dim _probe_eloc _probe_eadp _probe_eurl _probe_emdl _probe_emxc _probe_esm
     _probe_embed_dim=$(_rc_get "$_probe_tmp" MEMO_EMBED_DIM)
     _probe_eloc=$(_rc_get "$_probe_tmp" MEMO_EMBEDDER)
     _probe_eadp=$(_rc_get "$_probe_tmp" MEMO_EMBEDDER_ADAPTER)
     _probe_eurl=$(_rc_get "$_probe_tmp" MEMO_EMBEDDER_URL)
     _probe_emdl=$(_rc_get "$_probe_tmp" MEMO_EMBEDDER_MODEL)
     [[ -n "$_probe_emdl" ]] || _probe_emdl=$(_rc_get "$_probe_tmp" MEMO_GGUF_MODEL)
+    _probe_esm=$(_rc_get "$_probe_tmp" MEMO_STATIC_MODEL)
     _probe_emxc=$(_rc_get "$_probe_tmp" MEMO_EMBED_MAX_CHARS)
     [[ -n "$_probe_embed_dim" ]] || _probe_embed_dim=384
     rm -f "$_probe_tmp"
@@ -1634,6 +1663,8 @@ EOF
         # from what .luamemorc already had, or (b) this is a FRESH .luamemorc
         # (no local prior value to compare) on a database that already has rows
         # for this scope — e.g. a project joining a database another one fills.
+        # (no static-model comparison: the probe reads this project's .luamemorc, so a static model set there is
+        # the one it recommends — they never differ)
         local _old_eloc="" _old_emdl=""
         if [[ -f "$_MEMO_PROJECT_DIR/.luamemorc" ]]; then
             _old_eloc=$(_rc_get "$_MEMO_PROJECT_DIR/.luamemorc" MEMO_EMBEDDER)
@@ -1683,6 +1714,7 @@ EOF
                 _save_rc_key_if_absent "$_MEMO_PROJECT_DIR/.luamemorc" "MEMO_EMBEDDER_MODEL" "$_probe_emdl"
             fi
         fi
+        [[ -n "$_probe_esm" ]] && _save_rc_key_if_absent "$_MEMO_PROJECT_DIR/.luamemorc" "MEMO_STATIC_MODEL" "$_probe_esm"
         _save_rc_key_if_absent "$_MEMO_PROJECT_DIR/.luamemorc" "MEMO_EMBED_DIM" "$_probe_embed_dim"
         [[ -n "$_probe_emxc" ]] && _save_rc_key_if_absent "$_MEMO_PROJECT_DIR/.luamemorc" "MEMO_EMBED_MAX_CHARS"  "$_probe_emxc"
         # (Self-maintaining memory — a debounced digest, in the background, on writes — is on by default now:
@@ -2335,6 +2367,7 @@ case "$sub" in
     mcp)     cmd_mcp "$@" ;;
     agent)   cmd_agent "$@" ;;
     gguf)    cmd_gguf "$@" ;;
+    model)   cmd_local_lua model "$@" ;;
     backup)  cmd_local_lua backup "$@" ;;
     export)  cmd_local_lua export "$@" ;;
     import)  cmd_local_lua import "$@" ;;

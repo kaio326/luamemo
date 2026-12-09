@@ -62,7 +62,9 @@ local b = bundle.available()
 local ok_cpu = bundle.cpu_ok(platform)
 if not b then io.write("[SKIP] ", select(2, bundle.available()) or "", "\n"); return end
 local shim, why = bundle.install()
-check("mismatch → refused, named", shim == nil and tostring(why):find("doesn't match the checksum", 1, true) ~= nil, why)
+check("mismatch → refused, named as against the checksum this release ships (fetch.get_release)", shim == nil
+    and tostring(why):find("doesn't match the checksum", 1, true) ~= nil
+    and tostring(why):find("the checksum this release ships; not installed", 1, true) ~= nil, why)
 check("… and nothing unpacked, no partial file", H.slurp(b.shim) == nil
     and sh(("ls -A %q"):format(b.dir)) == "", sh(("ls -A %q"):format(b.dir)))
 ship({ [platform] = { sha256 = sha(DL), asset = ASSET } })

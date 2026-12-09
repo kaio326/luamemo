@@ -23,19 +23,8 @@ end
 --- re-embedded locally, so a mismatch costs time, never correctness.
 function M.embedder_sig(cfg)
     cfg = cfg or {}
-    local name, model
-    if cfg.embedder_local then
-        name = cfg.embedder_local
-        if name == "gguf_ffi" then
-            local p = require("luamemo.settings").gguf_model(cfg) or ""   -- (the embedder's own rule)
-            model = p:match("[^/\\]+$") or p
-        else
-            model = cfg.embedder_model or ""
-        end
-    else
-        name  = cfg.embedder_adapter or "generic"
-        model = cfg.embedder_model or ""
-    end
+    local name = cfg.embedder_local or cfg.embedder_adapter or "generic"
+    local model = require("luamemo.embed").model_name(cfg)   -- (gguf_ffi / static: the model the embedder runs)
     local dim = tonumber(cfg.embed_dim) or ((name == "hash") and 384) or 0
     -- Task prompts change every vector (luamemo.embed.prompts): their own space. Without
     -- them the signature is what it always was.

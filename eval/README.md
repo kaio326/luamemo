@@ -106,8 +106,10 @@ needs a writable directory; a link that cannot be followed (a loop, a missing di
 The write is not atomic. The tests are `eval/tests/test_nn_bench.lua`.
 
 The small helpers every runner shares — the seeded random generator and shuffle, the JSON Lines reader (a corrupt
-line is an error naming it), the median, and text made safe for a terminal — are in `eval/lib.lua`, part of the
-kit `memo eval` installs. Seeded results come out the same as before they were shared for all non-zero seeds
+line is an error naming it), the median, text made safe for a terminal, every runner's setup from its arguments
+(`runner_setup`: `--embedder`, `EMBED_PROMPTS`, `--summarizer-model`, `--weights`; a refused value exits 2) and the
+embedder SPEC grammar golden_run and sentiment_head share (`parse_spec`, `spec_setup`) — are in `eval/lib.lua`, part
+of the kit `memo eval` installs. Seeded results come out the same as before they were shared for all non-zero seeds
 (modulo `2^31 - 1`; `eval/golden.lua` with `seed = 0` now maps to state `1` like the corpus runners, and
 `test_eval_lib` checks the sequences against the old copies).
 
@@ -278,8 +280,9 @@ MEMO_NO_MAINTENANCE=1 MEMO_DB=bench TEI_URL=http://127.0.0.1:8081/embed TEI_DIM=
   luajit eval/longmemeval_run.lua --embedder tei --corpus eval/data/longmemeval_s.json --out /tmp/lme_tei.json
 ```
 
-`longmemeval_run.lua` flags: `--embedder` (`hash`, `ollama`, `tei`, `openai`,
-`gguf`), `--corpus`, `--out`, `--n N` (the first N questions), `--k-max`
+`longmemeval_run.lua` flags: `--embedder` (`hash`, `static`, `ollama`, `tei`, `openai`,
+`gguf` — one setup every runner shares, `eval/lib.lua`'s `embedder_setup`), `--weights V` (the search blend:
+vector V, fts 1 − V; also in `locomo_run.lua`, `convomem_run.lua` and `personalization_run.lua`), `--corpus`, `--out`, `--n N` (the first N questions), `--k-max`
 (20), `--rerank` with `--rerank-adapter` (`noop`, `ollama`, `openai`,
 `cross_encoder`) and `--rerank-top-n`, `--sweep-weights 0.25,0.5,0.75` (vector
 weights to compare), `--with-observations` / `--skip-temporal` /
@@ -291,7 +294,8 @@ ConvoMem also lacks `--skip-observations`, which is its default);
 `personalization_run.lua` takes `--embedder`, `--out`, `--corpus`, `--queries` and
 the `--rerank*` flags.
 
-Environment the runners read: `OLLAMA_URL` / `OLLAMA_MODEL` / `OLLAMA_DIM`,
+Environment the runners read: `MEMO_STATIC_MODEL` (static: a listed model, installed, or a
+Model2Vec folder's path luamemo can read — EMBEDDERS.md says which; default potion-base-8M; its own dimension), `OLLAMA_URL` / `OLLAMA_MODEL` / `OLLAMA_DIM`,
 `TEI_URL` / `TEI_MODEL` / `TEI_DIM`, `OPENAI_URL` / `OPENAI_MODEL` /
 `OPENAI_DIM` / `OPENAI_API_KEY`, `MEMO_GGUF_MODEL` / `MEMO_GGUF_DIM`,
 `RERANK_URL` / `RERANK_MODEL` / `RERANK_API_KEY` (cross-encoder),
@@ -317,28 +321,39 @@ truncates at its 2048-token context).
 | Benchmark | Embedder | R@1 | R@5 | R@10 | MRR | Miss rate | Bytes to hit mean / median / p90 | ≈ Tokens |
 |---|---|---|---|---|---|---|---|---|
 | Project personalization (36) | hash | 58.3 | 88.9 | 94.4 | 0.702 | 5.6 % | 1,117 / 564 / 2,495 | 279 |
+| | static (potion-base-8M)³ | 61.1 | 80.6 | 94.4 | 0.716 | 5.6 % | 1,135 / 541 / 3,540 | 284 |
 | | EmbeddingGemma (GGUF) | 94.4 | 100 | 100 | 0.964 | 0 % | 583 / 512 / 573 | 146 |
 | | nomic-embed-text | 80.6 | 100 | 100 | 0.881 | 0 % | 711 / 514 / 1,090 | 178 |
 | | bge-m3 (TEI) | 94.4 | 100 | 100 | 0.965 | 0 % | 568 / 511 / 572 | 142 |
 | LongMemEval oracle (500) | hash | 100 | 100 | 100 | 1.000 | 0 % | 2,235 / 2,240 / 2,256 | 559 |
+| | static (potion-base-8M)³ | 100 | 100 | 100 | 1.000 | 0 % | 2,237 / 2,242 / 2,260 | 559 |
 | | EmbeddingGemma (GGUF) | 100 | 100 | 100 | 1.000 | 0 % | 2,234 / 2,239 / 2,256 | 558 |
 | | nomic-embed-text | 100 | 100 | 100 | 1.000 | 0 % | 2,236 / 2,241 / 2,259 | 559 |
 | | bge-m3 (TEI) | 100 | 100 | 100 | 1.000 | 0 % | 2,233 / 2,238 / 2,255 | 558 |
-| LoCoMo (1,986) | hash | 45.3 | 68.9 | 82.6 | 0.565 | 17.4 % | 5,983 / 2,222 / 15,521 | 1,496 |
+| LoCoMo (1,986)² | hash | 45.7 | 69.0 | 82.6 | 0.569 | 17.4 % | 5,940 / 2,222 / 15,518 | 1,485 |
+| | static (potion-base-8M)³ | 49.1 | 73.7 | 84.5 | 0.606 | 15.5 % | 5,267 / 2,223 / 13,324 | 1,317 |
 | | EmbeddingGemma (GGUF) | 59.0 | 84.6 | 93.1 | 0.702 | 6.9 % | 4,676 / 2,220 / 11,092 | 1,169 |
 | | nomic-embed-text | 53.2 | 79.3 | 88.4 | 0.649 | 11.6 % | 4,910 / 2,223 / 12,383 | 1,228 |
 | | bge-m3 (TEI) | 58.5 | 84.6 | 92.3 | 0.699 | 7.7 % | 4,619 / 2,219 / 11,077 | 1,155 |
 | ConvoMem (2,478)¹ | hash | 82.9 | 96.5 | 96.5 | 0.892 | 3.5 % | 2,489 / 2,211 / 4,420 | 622 |
+| | static (potion-base-8M)³ | 82.4 | 96.5 | 96.5 | 0.888 | 3.5 % | 2,499 / 2,214 / 4,426 | 625 |
 | | EmbeddingGemma (GGUF) | 91.8 | 96.5 | 96.5 | 0.940 | 3.5 % | 2,228 / 2,211 / 2,217 | 557 |
 | | nomic-embed-text | 90.9 | 96.5 | 96.5 | 0.935 | 3.5 % | 2,261 / 2,213 / 2,219 | 565 |
 | | bge-m3 (TEI) | 92.5 | 96.5 | 96.5 | 0.944 | 3.5 % | 2,213 / 2,210 / 2,215 | 553 |
-| MemBench (8,500) | hash | 42.7 | 73.0 | 83.8 | 0.560 | 16.2 % | 894 / 517 / 2,194 | 224 |
-| LongMemEval `_s` (500) | hash | 54.2 | 73.6 | 83.4 | 0.632 | 16.6 % | 5,070 / 2,250 / 13,401 | 1,267 |
+| MemBench (8,500)² | hash | 42.8 | 73.0 | 83.8 | 0.560 | 16.2 % | 895 / 509 / 2,198 | 224 |
+| | static (potion-base-8M)³ | 51.7 | 81.2 | 89.7 | 0.645 | 10.3 % | 772 / 419 / 1,803 | 193 |
+| LongMemEval `_s` (500)² | hash | 55.2 | 73.6 | 83.4 | 0.638 | 16.6 % | 5,023 / 2,249 / 13,404 | 1,256 |
+| | static (potion-base-8M)³ | 72.6 | 91.0 | 94.4 | 0.810 | 5.6 % | 3,482 / 2,248 / 6,684 | 871 |
 
 ¹ ConvoMem was re-measured on 2026-11-22 with the unreleased code after 0.5.4, in which a question about
 a period that is still running ranks the newest memories first (CHANGELOG `[Unreleased]`). Its sessions carry no dates, so the order they
 were written in breaks some ties: R@1 moved by 0.1–0.2 points, R@5, R@10 and the miss rate not at all.
 The GPU table further down is older and was not re-measured.
+² Re-measured with hash on 2026-12-05, when hash's search blend became 0.5 / 0.5 (plan Phase 5.6, "The search blend"
+below): LoCoMo R@1 +0.4, LongMemEval `_s` R@1 +1.0, MemBench R@1 +0.1; ConvoMem, personalization and LongMemEval oracle
+rank every question as before.
+³ The static embedder (plan Phase 5.4), measured 2026-12-05 with `memo eval run --embedder static:<the model's
+folder>` (its own blend, 0.7 / 0.3). On the code map: R@1 42.5 %, miss 17.5 % (hash 37.5 % and 27.5 % on today's tree).
 
 ### Other things the agent pays for (0.5.2, 2026-10-23)
 
@@ -713,19 +728,99 @@ copies):
 | EmbeddingGemma 2 (`gguf_ffi`) | 0.95 | 0.7 % | 100 % | 100 % | **0.95** |
 | hash | 0.95 | 0.5 % | 100 % | 51.1 % | |
 | hash | 0.90 | 0.7 % | 100 % | 97.8 % | **0.90** |
+| static, potion-base-8M (plan Phase 5.4, 2026-12-05) | 0.93 | 2.3 % | 100 % | 100 % | |
+| static, potion-base-8M | 0.95 | 0.7 % | 100 % | 100 % | **0.95** |
+| static, potion-base-8M | 0.97 | 0.5 % | 100 % | 62.2 % | |
 
 Short notes (40–299 characters) are measured apart, with `--min-chars 40 --max-chars 300`: there no threshold meets the
-rule for either embedder (hash wrongly matches 1.2 % at every threshold — identical texts in the corpus — and finds
-88–94 % of the copies at 0.90 against 18–29 % at 0.95; EmbeddingGemma 2 wrongly matches 2.4 % at 0.95), and 0.90
-still serves hash better. An embedder with no entry gets 0.95 and `memo doctor` warns; to measure one:
+rule for any embedder (hash wrongly matches 1.2 % at every threshold — identical texts in the corpus — and finds
+88–94 % of the copies at 0.90 against 18–29 % at 0.95; EmbeddingGemma 2 wrongly matches 2.4 % at 0.95; static
+1.2 % from 0.90 up, its snapshots found 94 % at 0.90 and 41 % at 0.95), and 0.90 still serves hash better. An embedder with no entry gets 0.95 and `memo doctor` warns; to measure one:
 
 ```bash
 MEMO_NO_MAINTENANCE=1 luajit eval/clustering_probe.lua --db bench-100k.db \
-    --thresholds 0.85,0.88,0.9,0.92,0.95,0.97      # the corpus' own embedder; --embedder hash re-embeds every row
+    --thresholds 0.85,0.88,0.9,0.92,0.95,0.97      # the corpus' own embedder; --embedder hash|static re-embeds every row
 # --scopes repo:luamemo,repo:portfolio (the default: the notes of two projects) · --min-chars 300 · --max-chars N
 ```
 
 and add its value to `settings.SAME_MEMORY` (with its match rule and what was measured).
+
+### The search blend and the learned projection on static vectors (plan Phase 5.6)
+
+**The blend** (`MEMO_HYBRID_WEIGHTS`, meaning vs words), swept on the golden set (`golden_run rank --set`, 46 usable
+real searches) and LongMemEval `_s` (`--sweep-weights`, 500 questions), 2026-12-05:
+
+| vector / fts | golden MRR, static | golden MRR, hash | LongMemEval `_s` R@1 / MRR, static | hash |
+|---|---|---|---|---|
+| 0.3 / 0.7 | 0.808 | 0.784* | 74.0 % / 0.818 | 55.4 % / 0.639 |
+| 0.5 / 0.5 (hash's default since) | 0.819 | 0.784* | 73.6 % / 0.816 | 55.2 % / 0.638 |
+| **0.7 / 0.3** (the default before; static's and every other embedder's still) | **0.821** | 0.741 | 72.6 % / 0.810 | 54.2 % / 0.632 |
+| 0.9 / 0.1 | 0.804 | 0.758 | 68.2 % / 0.780 | 46.4 % / 0.577 |
+| 1.0 / 0 | 0.789 | 0.781 | | |
+
+\* clearly better than 0.7 / 0.3 (MRR +0.043, +0.004 to +0.094). For static 0.7 / 0.3 is right: the golden set is flat
+from 0.5 to 0.8 and no point is clearly different, and LongMemEval moves by at most 0.008 MRR, so static keeps it.
+For hash the golden set prefers 0.5 / 0.5, so all four public sets were run at 0.5 / 0.5 and 0.7 / 0.3 (the runners'
+`--weights`) and compared per question: LongMemEval `_s` R@1 +1.0 (+0.2 to +2.0) and MRR +0.006 (+0.001 to +0.012),
+LoCoMo R@1 +0.4 (−0.1 to +0.9) and R@10 +0.1, ConvoMem and the personalization set identical on every question. None
+is worse, two are clearly better: **hash's default became 0.5 / 0.5** (owner, 2026-12-05; `settings.BLEND`), every
+other embedder keeps 0.7 / 0.3.
+
+**The learned projection** (`eval/projection_bench.lua --embedder static`, 4-fold cross-validation on the
+personalization set, 36 queries): on static (256 dimensions) R@1 50.0 → 55.6 % (+5.6), MRR 0.653 → 0.695 (+0.042); on
+hash (128) R@1 41.7 → 44.4 % (+2.8), MRR 0.557 → 0.542. The gain grows on the better base, but 36 queries can't show it
+clearly (one question is 2.8 points). A score from a head as a learned-reranker feature was not tried: no scope on this
+machine has the reranker training data (none has promoted one).
+
+### A sentiment head on frozen vectors (`eval/nn/sentiment_head.lua`, plan Phase 5.5)
+
+`luamemo/nn/head.lua` is a small classifier — multinomial logistic regression trained by SGD in pure Lua, soft targets,
+a temperature fitted on held-out data — whose saved weights carry the embedding space they were trained in and are
+refused in any other. Its first use is Phase 1's signal strength: how strongly a turn expresses a feeling. It learns
+from public rated data (the owner's choice): **GoEmotions** (Google, Apache-2.0; 58,009 Reddit comments, 3–5 raters
+each) and **DynaSent** v1.1 (Stanford, CC BY 4.0; about 120,000 sentences, 5 raters each, round 1 from Yelp reviews).
+A text's target is how its raters split over negative / neutral / positive. The satisfaction ratings first planned
+(USS) state no licence and are not used. The data lives in `eval-data/sentiment/` (DATA) with its checksums and
+provenance; the script prints scores and counts, never a text. It writes only under DATA: a relative `--out`,
+`--save` or `compare` path is taken under DATA, any other is refused before the work starts. `owner` also reads
+`eval-data/golden-turns/`.
+
+```bash
+luajit eval/nn/sentiment_head.lua prepare                       # → prepared.jsonl (splits, rater targets, gold)
+luajit eval/nn/sentiment_head.lua embed p8 static:potion-base-8M      # every text's vector (golden_run's SPEC: hash, static:DIR, gguf:PATH:DIM)
+luajit eval/nn/sentiment_head.lua run p8 [--n 20000] [--on dev] [--out run_p8.json] [--save head_p8.json]
+                                                                # train, temperature on dev, scores on test
+luajit eval/nn/sentiment_head.lua curve p8 [--sizes 10,100,1000] [--seeds 5]   # accuracy by training size
+luajit eval/nn/sentiment_head.lua compare run_a.json run_b.json # paired bootstrap of two runs' accuracy (eval/golden.lua's)
+luajit eval/nn/sentiment_head.lua owner p8 static:potion-base-8M      # the owner's labelled turns: scored, never trained on
+```
+
+Training (`run`, `curve`, `owner`) takes `--epochs`, `--lr`, `--decay` and `--l2` (`luamemo/nn/head.lua`'s defaults
+when unset; `--epochs` defaults to more passes for fewer texts, 10 to 200). An unknown flag, or a flag's value that
+is not a number, is a usage error (exit 2).
+
+Measured 2026-12-05 (test: 10,098 texts, 9,487 with a gold class; three classes, chance 0.33; training settings chosen
+on the dev split):
+
+| input | accuracy, 20,000 texts (5 seeds) | accuracy, all 159,398 | strength vs share of raters who felt something (ρ) |
+|---|---|---|---|
+| hash | 0.523 (seed 1) | 0.534 | 0.36 |
+| static, potion-base-8M | 0.609 (0.596–0.616) | 0.614 | 0.49 |
+| static, potion-base-32M | 0.632 (0.620–0.638) | 0.639 | 0.52 |
+| EmbeddingGemma 2 (gguf) | 0.667 (0.644–0.677) | not embedded | 0.58 |
+
+Paired on the same rows (seed 1): potion-32M − potion-8M +2.0 points (+1.3 to +2.7), EmbeddingGemma 2 − potion-8M +3.0
+(+1.9 to +4.0), EmbeddingGemma 2 − potion-32M +1.0 (−0.0 to +2.0). Learning curve, potion-8M: 10 texts 0.37, 50 0.45,
+150 0.51, 500 0.56, 1,000 0.58, 5,000 0.60 — most of what it learns, it learns by 1,000; EmbeddingGemma 2 needs about
+150 before it learns at all, then climbs further (500 0.61, 1,000 0.64). Training 20,000 texts × 10 epochs on one core:
+0.4 s (256 dimensions) to 1.0 s (768). Scoring a turn, potion-8M on one core: ready 16 ms, a short turn 1.0 ms, 270
+words 3.8 ms; the head itself costs microseconds.
+
+On the owner's 165 labelled turns ("should luamemo keep this?", 87 yes) — a test set only — the strength separates keep
+from don't-keep with AUC 0.68 (0.60–0.76) for potion-8M (0.63 for potion-32M, 0.62 for EmbeddingGemma 2, 0.78 for hash,
+whose strength follows length most). **The turn's length alone separates them with AUC 0.92 (0.87–0.95)**, and within
+each half by length no head's strength is clearly better than chance: on these turns, sentiment adds nothing shown
+beyond length. Phase 1 weighs that before it builds the score.
 
 ## Notes
 

@@ -368,4 +368,45 @@ section("the prompt's own placeholder is no summary, in every adapter", function
     end
 end)
 
+section("the search blend: one setting, a default measured per embedder (plan 5.6)", function()
+    local hash, static = { embedder_local = "hash" }, { embedder_local = "static", static_model = "potion-base-8M" }
+    local hv, he = settings.blend_default(hash)
+    check("hash: 0.5 / 0.5, measured", hv.vector == 0.5 and hv.fts == 0.5 and he and he.name == "hash")
+    local sv, se = settings.blend_default(static)
+    check("any other embedder: 0.7 / 0.3 (static, gguf, an HTTP one)", sv.vector == 0.7 and sv.fts == 0.3 and se == nil
+        and settings.blend_default({ embedder_local = "gguf_ffi" }).vector == 0.7 and settings.blend_default({}).vector == 0.7)
+    hv.vector = 0.99
+    check("the default handed out is a copy (changing it changes nothing)", settings.BLEND[1].value.vector == 0.5
+        and settings.blend_default(hash).vector == 0.5)
+    local set = { embedder_local = "hash", hybrid_weights = { vector = 0.8, fts = 0.2 } }
+    check("MEMO_HYBRID_WEIGHTS, when set, wins for every embedder", settings.hybrid_weights(set).vector == 0.8
+        and settings.hybrid_weights(hash).vector == 0.5 and settings.hybrid_weights(static).vector == 0.7)
+    check("no fixed default (a set value is told from the measured one); the embedder's is shown as implied",
+        settings.get("MEMO_HYBRID_WEIGHTS").default == nil and settings.defaults().hybrid_weights == nil
+        and settings.implied(settings.get("MEMO_HYBRID_WEIGHTS"), hash).vector == 0.5
+        and settings.implied(settings.get("MEMO_HYBRID_WEIGHTS"), static).vector == 0.7)
+    -- search takes its blend from the one rule (a call's own hybrid_weights still wins)
+    setup({ embedder_local = "hash", embed_dim = DIM })
+    luamemo.write({ scope = "blend:t", kind = "fact", title = "blend probe", body = "the deploy goes through staging" })
+    local seen
+    H.with(settings, "hybrid_weights", function(cfg) seen = cfg.embedder_local; return { vector = 0.5, fts = 0.5 } end,
+        function() luamemo.search({ scope = "blend:t", query = "deploy staging" }) end)
+    check("search reads the blend through settings.hybrid_weights", seen == "hash", tostring(seen))
+    seen = nil
+    H.with(settings, "hybrid_weights", function(_, call) seen = call; return { vector = 0.5, fts = 0.5 } end,
+        function() luamemo.search({ scope = "blend:t", query = "deploy", hybrid_weights = { vector = 1, fts = 0 } }) end)
+    check("… a call's own blend goes to the same rule", type(seen) == "table" and seen.vector == 1 and seen.fts == 0)
+    -- the rule merges: the embedder's default, then MEMO_HYBRID_WEIGHTS, then the call — each only where it gives a number
+    local m = settings.hybrid_weights(hash, { vector = 0.9 })
+    check("a call that gives only vector keeps the default fts", m.vector == 0.9 and m.fts == 0.5)
+    m = settings.hybrid_weights({ embedder_local = "hash", hybrid_weights = { fts = 0.1 } }, { vector = 0.6 })
+    check("set fts + the call's vector: both apply, the rest from the default", m.vector == 0.6 and m.fts == 0.1)
+    m = settings.hybrid_weights(set, { fts = 0.4 })
+    check("the call wins over MEMO_HYBRID_WEIGHTS where it gives a value", m.vector == 0.8 and m.fts == 0.4)
+    m = settings.hybrid_weights(static, { vector = "x", fts = false })
+    check("a call's non-numbers are ignored", m.vector == 0.7 and m.fts == 0.3)
+    m = settings.hybrid_weights(static, "0.9")
+    check("a call blend that is not a table is ignored", m.vector == 0.7 and m.fts == 0.3)
+end)
+
 finish()

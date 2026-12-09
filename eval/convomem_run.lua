@@ -55,6 +55,7 @@ do
         elseif a == "--n"        then args.n = tonumber(arg[i + 1]); i = i + 2
         elseif a == "--k-max"    then args.k_max = tonumber(arg[i + 1]); i = i + 2
         elseif a == "--out"      then args.out = arg[i + 1]; i = i + 2
+        elseif a == "--weights"  then args.weights = arg[i + 1]; i = i + 2
         elseif a == "--corpus"   then args.corpus = arg[i + 1]; i = i + 2
         elseif a == "--rerank"   then args.rerank = true; i = i + 1
         elseif a == "--rerank-adapter" then args.rerank_adapter = arg[i + 1]; i = i + 2
@@ -86,60 +87,11 @@ local memory   = require("luamemo")
 local db       = require("luamemo.db")
 local convomem = require("convomem")
 
-local setup_opts = {
+-- (embedder, prompts, summarizer, blend: eval/lib.lua's runner_setup, shared by the runners)
+local setup_opts = require("eval.lib").runner_setup({
     skip_embed_probe = true,
     default_scope    = "convomem:" .. args.embedder,
-}
-if args.embedder == "hash" then
-    setup_opts.embedder_local = "hash"
-    setup_opts.embed_dim      = 384
-elseif args.embedder == "ollama" then
-    setup_opts.embedder_url     = os.getenv("OLLAMA_URL")
-        or "http://127.0.0.1:11434/api/embeddings"
-    setup_opts.embedder_adapter = "ollama"
-    setup_opts.embedder_model   = os.getenv("OLLAMA_MODEL") or "nomic-embed-text"
-    setup_opts.embed_dim        = tonumber(os.getenv("OLLAMA_DIM") or "768")
-elseif args.embedder == "openai" then
-    local key = os.getenv("OPENAI_API_KEY")
-    if not key or key == "" then
-        io.stderr:write("OPENAI_API_KEY required for --embedder openai\n")
-        os.exit(2)
-    end
-    setup_opts.embedder_url     = os.getenv("OPENAI_URL")
-        or "https://api.openai.com/v1/embeddings"
-    setup_opts.embedder_adapter = "openai"
-    setup_opts.embedder_model   = os.getenv("OPENAI_MODEL") or "text-embedding-3-small"
-    setup_opts.embedder_headers = { Authorization = "Bearer " .. key }
-    setup_opts.embed_dim        = tonumber(os.getenv("OPENAI_DIM") or "1536")
-elseif args.embedder == "tei" then
-    -- HuggingFace text-embeddings-inference (TEI) sidecar.
-    setup_opts.embedder_url     = os.getenv("TEI_URL")
-        or "http://127.0.0.1:8081/embed"
-    setup_opts.embedder_adapter = "tei"
-    setup_opts.embedder_model   = os.getenv("TEI_MODEL") or "BAAI/bge-m3"
-    setup_opts.embed_dim        = tonumber(os.getenv("TEI_DIM") or "1024")
-    -- CPU TEI can take 30-90 s per request; override the library default.
-    setup_opts.embed_timeout_ms = tonumber(os.getenv("EMBED_TIMEOUT_MS") or "120000")
-elseif args.embedder == "gguf" then
-    -- In-process GGUF embedder (EmbeddingGemma via LuaJIT FFI). Run under `luajit`.
-    setup_opts.embedder_local = "gguf_ffi"
-    setup_opts.embedder_model = os.getenv("MEMO_GGUF_MODEL")
-        or (os.getenv("HOME") .. "/models/embeddinggemma-300M-Q8_0.gguf")
-    setup_opts.embed_dim      = tonumber(os.getenv("MEMO_GGUF_DIM") or "768")
-else
-    io.stderr:write("unknown --embedder: " .. tostring(args.embedder) .. "\n")
-    os.exit(2)
-end
-
--- Summarizer config for consolidation synthesis.
-if args.summarizer_model then
-    setup_opts.summarizer_adapter = "ollama"
-    setup_opts.summarizer_url     = os.getenv("OLLAMA_SUMMARIZER_URL")
-        or "http://127.0.0.1:11434/api/generate"
-    setup_opts.summarizer_model   = args.summarizer_model
-end
-
-setup_opts.embed_prompts = os.getenv("EMBED_PROMPTS")   -- none | auto | JSON (luamemo.embed)
+}, args)
 memory.setup(setup_opts)
 
 if args.rerank then

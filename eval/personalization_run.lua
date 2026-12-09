@@ -34,6 +34,7 @@ do
         local a = arg[i]
         if     a == "--embedder" then args.embedder = arg[i + 1]; i = i + 2
         elseif a == "--out"      then args.out      = arg[i + 1]; i = i + 2
+        elseif a == "--weights"  then args.weights  = arg[i + 1]; i = i + 2
         elseif a == "--corpus"   then args.corpus   = arg[i + 1]; i = i + 2
         elseif a == "--queries"  then args.queries  = arg[i + 1]; i = i + 2
         elseif a == "--rerank"   then args.rerank   = true; i = i + 1
@@ -54,32 +55,8 @@ local queries = load_jsonl(args.queries)
 local memory = require("luamemo")
 local db     = require("luamemo.db")
 
-local setup_opts = {
-    skip_embed_probe = true,
-}
-if args.embedder == "hash" then
-    setup_opts.embedder_local = "hash"; setup_opts.embed_dim = 384
-elseif args.embedder == "ollama" then
-    setup_opts.embedder_url     = os.getenv("OLLAMA_URL") or "http://127.0.0.1:11434/api/embeddings"
-    setup_opts.embedder_adapter = "ollama"
-    setup_opts.embedder_model   = os.getenv("OLLAMA_MODEL") or "nomic-embed-text"
-    setup_opts.embed_dim        = tonumber(os.getenv("OLLAMA_DIM") or "768")
-elseif args.embedder == "tei" then
-    setup_opts.embedder_url     = os.getenv("TEI_URL") or "http://127.0.0.1:8081/embed"
-    setup_opts.embedder_adapter = "tei"
-    setup_opts.embedder_model   = os.getenv("TEI_MODEL") or "BAAI/bge-m3"
-    setup_opts.embed_dim        = tonumber(os.getenv("TEI_DIM") or "1024")
-    setup_opts.embed_timeout_ms = tonumber(os.getenv("EMBED_TIMEOUT_MS") or "120000")
-elseif args.embedder == "gguf" then
-    -- In-process GGUF embedder (EmbeddingGemma via LuaJIT FFI), as the other runners.
-    setup_opts.embedder_local = "gguf_ffi"
-    setup_opts.embedder_model = os.getenv("MEMO_GGUF_MODEL")
-        or (os.getenv("HOME") .. "/models/embeddinggemma-300M-Q8_0.gguf")
-    setup_opts.embed_dim      = tonumber(os.getenv("MEMO_GGUF_DIM") or "768")
-else
-    io.stderr:write("unknown --embedder: " .. tostring(args.embedder) .. "\n"); os.exit(2)
-end
-setup_opts.embed_prompts = os.getenv("EMBED_PROMPTS")   -- none | auto | JSON (luamemo.embed)
+-- (embedder, prompts, blend: eval/lib.lua's runner_setup, shared by the runners)
+local setup_opts = require("eval.lib").runner_setup({ skip_embed_probe = true }, args)
 memory.setup(setup_opts)
 if args.rerank then   -- as the other runners: the endpoint from OLLAMA_RERANK_* / RERANK_*
     memory.config.rerank_enabled = true

@@ -5,9 +5,11 @@
 -- Runs in two modes depending on the flags passed:
 --
 --   Probe mode (default):
---     Probes GPU / RAM / Docker / Ollama / TEI / the in-process GGUF embedder and
---     prints the best-fit embedder as MEMO_* settings — the bash wrapper records
---     them in the project's .luamemorc (it reads them from --write PATH).
+--     Probes GPU / RAM / Docker / Ollama / TEI / the in-process GGUF embedder / the
+--     static embedder and prints the best-fit embedder as MEMO_* settings — the bash
+--     wrapper records them in the project's .luamemorc (it reads them from --write PATH,
+--     with MEMO_OFFER_STATIC_MODEL=<model> when hash is the pick and a static model could
+--     be installed: the wrapper asks, installs it, and probes again).
 --
 --   Scan mode (--scan flag, called by the bash wrapper internally):
 --     Scans the project for architectural knowledge and outputs one JSON
@@ -330,7 +332,9 @@ end
 -- ---------------------------------------------------------------------------
 
 -- The recommendation as MEMO_* settings: { { NAME, value }, … } — gguf_ffi takes
--- its model file as MEMO_GGUF_MODEL, an HTTP embedder its model as MEMO_EMBEDDER_MODEL.
+-- its model file as MEMO_GGUF_MODEL, static its model as MEMO_STATIC_MODEL (written even
+-- when it is the default: the database records only a vector size, so a later default
+-- must not change a project's model), an HTTP embedder its model as MEMO_EMBEDDER_MODEL.
 local function rec_settings(rec)
     local s, out = rec.setup_keys, {}
     local function add(name, v) if v ~= nil then out[#out + 1] = { name, tostring(v) } end end
@@ -338,10 +342,24 @@ local function rec_settings(rec)
     add("MEMO_EMBEDDER_ADAPTER", s.embedder_adapter)
     add("MEMO_EMBEDDER_URL", s.embedder_url)
     add(s.embedder_local == "gguf_ffi" and "MEMO_GGUF_MODEL" or "MEMO_EMBEDDER_MODEL", s.embedder_model)
+    add("MEMO_STATIC_MODEL", s.static_model)
     add("MEMO_EMBED_DIM", s.embed_dim)
     add("MEMO_EMBED_MAX_CHARS", s.embed_max_chars)
     add("MEMO_EMBED_PROMPTS", s.embed_prompts)
     return out
+end
+
+--- What --write hands the wrapper, as lines: the recommendation's MEMO_*='value' settings, then — not settings, and
+--- never written to a settings file — MEMO_OFFER_STATIC_MODEL / MEMO_OFFER_STATIC_SIZE when hash is the pick and a
+--- listed static model could be installed (cli/memo asks, installs it, and probes again).
+function M.write_lines(rec)
+    local lines = {}
+    for _, kv in ipairs(rec_settings(rec)) do lines[#lines + 1] = kv[1] .. "=" .. shell_quote(kv[2]) end
+    if rec.static_offer then
+        lines[#lines + 1] = "MEMO_OFFER_STATIC_MODEL=" .. shell_quote(rec.static_offer.name)
+        lines[#lines + 1] = "MEMO_OFFER_STATIC_SIZE=" .. shell_quote(rec.static_offer.size_text)
+    end
+    return lines
 end
 
 -- ---------------------------------------------------------------------------
@@ -513,6 +531,11 @@ function M.run(argv)
         if ollama.ok then ollama_state = probe.ollama_ready(ollama.value); ollama_state.checked = true end
         if docker.ok then tei_state = probe.tei_ready(); tei_state.checked = true end
     end
+    -- The static embedder (pure Lua): checked when neither the GGUF embedder nor a service is in play.
+    local static_state = { checked = false }
+    if not gguf_state.ready and not ollama_state.ready and not tei_state.ready then
+        static_state = probe.static_ready(); static_state.checked = true
+    end
     local scan   = probe.scan_project(flags.root)
 
     io.write(string.format("  GPU:    %s\n",
@@ -556,6 +579,12 @@ function M.run(argv)
             .. gguf_state.reason
     end
     io.write(string.format("  GGUF:   %s\n", gguf_line))
+    local static_line
+    if not static_state.checked then static_line = "not checked (a better embedder is ready)"
+    elseif static_state.ready then
+        static_line = ("ready — %s answered (dim %d)"):format(static_state.name, static_state.dim)
+    else static_line = "not set up — " .. tostring(static_state.reason) end
+    io.write(string.format("  Static: %s\n", static_line))
 
     io.write("\nProject scan (root=" .. flags.root .. "):\n")
     if #scan.ext_census == 0 then
@@ -598,6 +627,10 @@ function M.run(argv)
         tei_ready      = tei_state.ready
             and { url = tei_state.url, model = tei_state.model, dim = tei_state.dim,
                   container = tei_state.container } or nil,
+        static_ready   = static_state.ready and { name = static_state.name, dim = static_state.dim } or nil,
+        -- (a listed model not installed yet: offered, never downloaded without asking)
+        static_offer   = (static_state.checked and not static_state.ready and static_state.size)
+            and { name = static_state.name, size_text = util.size_text(static_state.size) } or nil,
     }
 
     local rec, err = recommend.decide(profile)
@@ -632,7 +665,7 @@ function M.run(argv)
                 .. flags.write .. ": " .. tostring(ferr) .. "\n")
             os.exit(1)
         end
-        for _, kv in ipairs(recommended) do f:write(kv[1], "=", shell_quote(kv[2]), "\n") end
+        for _, line in ipairs(M.write_lines(rec)) do f:write(line, "\n") end
         f:close()
     end
 

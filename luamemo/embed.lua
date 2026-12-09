@@ -120,11 +120,28 @@ end
 -- The prompts are part of the embedding space (federation.common.embedder_sig): turning
 -- them on needs memo reembed --all.
 -- ---------------------------------------------------------------------------
+-- Each entry names the embedders that run its model: `http` (an embedding service, by MEMO_EMBEDDER_MODEL) and the
+-- in-process ones by MEMO_EMBEDDER (gguf_ffi: by the .gguf path). An embedder no entry names — hash, static — gets
+-- none: its model was not trained with prompts, and a leftover MEMO_EMBEDDER_MODEL must not give it another model's.
 local AUTO = {
-    { local_embedder = "gguf_ffi", model = "embeddinggemma",
+    { embedders = { gguf_ffi = true }, model = "embeddinggemma",
       query = "task: search result | query: {text}", document = "title: none | text: {text}" },
-    { model = "nomic%-embed", query = "search_query: {text}", document = "search_document: {text}" },
+    { embedders = { http = true, gguf_ffi = true }, model = "nomic%-embed",
+      query = "search_query: {text}", document = "search_document: {text}" },
 }
+
+--- The model a config's embedder runs, as a name → text ("" when it names none): gguf_ffi the .gguf file's name,
+--- static its MEMO_STATIC_MODEL (a listed name, or the folder's name), any other the embedder model setting. The
+--- name the embedding-space signature (federation.common.embedder_sig), the task prompts and memo embed use.
+function M.model_name(c)
+    c = c or {}
+    local settings = require("luamemo.settings")
+    local p
+    if c.embedder_local == "gguf_ffi" then p = settings.gguf_model(c) or ""
+    elseif c.embedder_local == "static" then p = settings.static_model(c):gsub("/+$", "")
+    else return c.embedder_model or "" end
+    return p:match("[^/\\]+$") or p
+end
 
 --- The prompts in force for a config: { query, document, id } | nil (none).
 function M.prompts(c)
@@ -142,10 +159,12 @@ function M.prompts(c)
         return { query = p.query, document = p.document, id = "custom:" .. util.djb2_hex(p.query .. "\0" .. p.document) }
     end
     if p ~= "auto" then return nil end
+    -- (gguf_ffi: the whole path, as always — a model whose folder, not file, says embeddinggemma keeps its prompts)
     local model = (c.embedder_local == "gguf_ffi" and (require("luamemo.settings").gguf_model(c) or "")
-        or (c.embedder_model or "")):lower()
+        or M.model_name(c)):lower()
+    local runs = c.embedder_local or "http"
     for _, a in ipairs(AUTO) do
-        if (not a.local_embedder or a.local_embedder == c.embedder_local) and model:find(a.model) then
+        if a.embedders[runs] and model:find(a.model) then
             return { query = a.query, document = a.document, id = "auto:" .. a.model:gsub("%%", "") }
         end
     end
@@ -197,8 +216,8 @@ local function embed_impl(text, wait_fn, purpose)
     if not vec then return nil, err end
 
     if cfg.embed_dim and cfg.embed_dim > 0 and #vec ~= cfg.embed_dim then
-        return nil, ("embed: dimension mismatch: got %d, expected %d")
-            :format(#vec, cfg.embed_dim)
+        return nil, ("embed: dimension mismatch: the embedder gives %d, MEMO_EMBED_DIM is %d — memo config set "
+            .. "MEMO_EMBED_DIM %d"):format(#vec, cfg.embed_dim, #vec)
     end
     return vec, nil, truncated
 end
@@ -240,12 +259,8 @@ function M.inspect(text, opts)
     local vec, err, truncated = M.embed(text)
     if not vec then return nil, err end
     local name = cfg.embedder_local or cfg.embedder_adapter or "generic"
-    local model = cfg.embedder_model
-    if name == "gguf_ffi" then
-        local p = require("luamemo.settings").gguf_model(cfg) or ""   -- (the embedder's own rule)
-        model = p:match("[^/\\]+$") or p
-    end
-    local out = { embedder = name, model = model, dim = #vec, truncated = truncated == true }
+    local model = M.model_name(cfg)
+    local out = { embedder = name, model = model ~= "" and model or nil, dim = #vec, truncated = truncated == true }
     if opts.compare_to ~= nil then
         local other, oerr = M.embed(tostring(opts.compare_to))
         if not other then return nil, oerr end

@@ -8,6 +8,8 @@ eval/*.json
 !eval/datasets.json
 !eval/baselines.json
 eval/tmp/
+# (the dev scripts in eval/nn/ are Python: their bytecode)
+__pycache__/
 *.log
 *.swp
 *~

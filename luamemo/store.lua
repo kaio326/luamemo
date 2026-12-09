@@ -2106,9 +2106,8 @@ function M.search(args)
     local twindow = nil
     if not args.skip_temporal then twindow = temporal.parse(q) end
 
-    local weights = args.hybrid_weights or cfg.hybrid_weights
-    local wv = weights.vector or 0.7
-    local wf = weights.fts or 0.3
+    local weights = require("luamemo.settings").hybrid_weights(cfg, args.hybrid_weights)
+    local wv, wf = weights.vector, weights.fts
 
     local mferr = M.check_metadata_filter(args.metadata_filter)
     if mferr then return nil, "search: " .. mferr end

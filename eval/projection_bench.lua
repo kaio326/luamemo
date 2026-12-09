@@ -9,7 +9,7 @@
 --   learned : rank corpus by cos(norm(W·hash(q)), norm(W·hash(body)))
 --
 -- Usage:
---   luajit eval/projection_bench.lua [--dim 128] [--folds 4] [--epochs 30] [--l2 0.05]
+--   luajit eval/projection_bench.lua [--embedder hash|static|gguf] [--dim 128] [--folds 4] [--epochs 30] [--l2 0.05]
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
 local hash    = require("luamemo.embedders.hash")
@@ -41,6 +41,16 @@ if EMBEDDER == "gguf" then
     DIM = DIM or g.dim(cfg)
     cfg.embed_dim = DIM
     embed = function(t) return assert(g.embed(t, cfg)) end
+elseif EMBEDDER == "static" then
+    -- --embedder static: luamemo's static embedder (MEMO_STATIC_MODEL: a listed model, installed, or a Model2Vec
+    -- folder; default the listed one) at its full width
+    local lib, s = require("eval.lib"), require("luamemo.embedders.static")
+    local cfg, why = lib.embedder_setup("static", {})
+    if not cfg then lib.usage_exit(why) end
+    DIM = cfg.embed_dim
+    embed = function(t) return assert(s.embed(t ~= "" and t or " ", cfg)) end
+elseif EMBEDDER ~= "hash" then
+    io.stderr:write("--embedder takes hash, static or gguf\n"); os.exit(2)
 end
 DIM = DIM or 128
 for _,m in ipairs(corpus) do m.vec = embed(m.body or "") end

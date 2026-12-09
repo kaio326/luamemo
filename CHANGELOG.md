@@ -11,7 +11,10 @@ prompted in its own chat format, no original deleted on a summary that reverses 
 prompt's placeholder; and, from plan Phase 4, Granite models prompted in their own format and a thinking model such
 as Qwen3.5 prompted with thinking off, as their templates do; and, after a database was destroyed (below), daily
 checked backups, a hook that asks before an agent's command names a luamemo database, and a damaged database that
-says so. The rest — the "Added" entries and the eval runners' shared helpers — is development tooling.
+says so; and, from plan Phase 5, a static embedder in pure Lua (`MEMO_EMBEDDER=static`, `memo model install`), search
+with the hash embedder weighing meaning and words equally (0.5 / 0.5, measured better than 0.7 / 0.3), and a
+`memo doctor` that reports an embedder that doesn't answer instead of stopping. The entries marked "(development)"
+or "(tests)", and the eval runners' shared helpers, are development tooling.
 
 - **Added: automatic backups, checked.** Background maintenance (`memo maintain`) now backs each database up at most
   once a day (`MEMO_BACKUP_INTERVAL_HOURS`, 24; 0 turns it off), before it changes anything: the same copy as
@@ -48,6 +51,54 @@ says so. The rest — the "Added" entries and the eval runners' shared helpers �
   database (on 2026-12-01 one wrote a test scope's rows there and set off its maintenance). Every test file now stops
   at once without the runner's mark (`eval/tests/_isolated.lua`), before it loads anything else;
   `eval/tests/test_runner.lua` checks every file does.
+
+- **Added: the static embedder (`MEMO_EMBEDDER=static`), pure Lua, no service, no native code.** A Model2Vec model's
+  word vectors: a text's vector is the mean of its tokens' rows (the first 512 tokens), L2-normalised — what Model2Vec
+  computes, to a cosine of 1.0000000 on 2,000 public texts and 8,472 real memories. The model, `MEMO_STATIC_MODEL`:
+  a model luamemo lists — **potion-base-8M** (Minish Lab, MIT, 256 dimensions, 29.5 MB) — or the path of a
+  Model2Vec folder luamemo can read (one F32 table of rows and BERT's uncased WordPiece tokenizer; EMBEDDERS.md). `memo model install` downloads a listed model from a copy in luamemo's own GitHub releases, checks
+  every file against the SHA-256 this install ships, and puts the folder in place by renaming it (never rewriting a
+  file a running process has mapped); `memo model status` shows what is listed and installed, every checksum checked.
+  `memo calibrate` picks static after a set-up GGUF model or a running embedding service and before hash, records
+  `MEMO_STATIC_MODEL` by name, and — when hash would be the pick — offers to install it, with its size, and asks
+  first. Against hash with its new 0.5 / 0.5 blend (below; 95 % paired intervals): golden set of 46 real searches MRR
+  0.821 vs 0.784 (+0.036, −0.047 to +0.119), R@1 73.9 % vs 67.4 %; LongMemEval `_s` R@1 72.6 % vs 55.2 %; LoCoMo
+  R@10 +1.9 points (0.0 to +3.8); ConvoMem R@1 −0.5 (−2.2 to +1.2); personalization R@1 +2.8 (−13.9 to +19.4) — so
+  against the improved hash it narrowly misses the "LoCoMo or ConvoMem clearly better" line of luamemo's gate for a
+  default embedder (it passed against the old blend: LoCoMo +2.0, +0.1 to +3.9); calibrate still prefers it to hash,
+  as the better embedder this machine can run. On one
+  core: ready in 16 ms, a short text 1 ms, 270 words
+  3.4 ms, 15 MB resident (45 MB with every row read). Its same-memory threshold, measured as hash's was: 0.95. The
+  weights are read through a parser that checks every offset and size before using it, and the tokenizer matches
+  Hugging Face's id for id on the same texts. `memo eval` and the benchmark runners take `--embedder static`.
+- **Changed: with the hash embedder, search weighs meaning and words equally.** `MEMO_HYBRID_WEIGHTS` has no fixed
+  default any more: unset, it is the blend measured for the embedder in use — `{"vector": 0.5, "fts": 0.5}` for hash,
+  `{"vector": 0.7, "fts": 0.3}` (as before) for every other; a value you set still wins, key by key: a weight it
+  leaves out comes from that default (with hash, `{"vector": 0.6}` keeps fts 0.5; before, a missing weight was 0.7 or
+  0.3), and a search's own `hybrid_weights` overrides the setting the same way. Measured per question against
+  the old 0.7 / 0.3 with hash: golden set of 46 real searches MRR +0.043 (95 % interval +0.004 to +0.094), LongMemEval
+  `_s` R@1 +1.0 points (+0.2 to +2.0); LoCoMo +0.4 (not clear), ConvoMem and the personalization set identical on every
+  question. For the static embedder 0.7 / 0.3 stays best. `memo tune-weights` marks the embedder's own blend as the one
+  in force.
+- **Added (development): a small classifier on frozen vectors, `luamemo.nn.head`.** Multinomial logistic regression
+  trained in pure Lua (soft targets, a temperature fitted on held-out data, nothing allocated per training step); its
+  saved weights carry the embedding space they were trained in and are refused in any other. Nothing in luamemo uses it
+  yet: `eval/nn/sentiment_head.lua` trains and measures a sentiment head with it on public rated data (GoEmotions,
+  Apache-2.0; DynaSent, CC BY 4.0) for the signal strength planned for feedback sensing (eval/README.md).
+- **Added: `THIRD_PARTY_NOTICES.md`.** What luamemo ships from others' work — the Unicode table behind its BERT
+  tokenizer (Unicode License v3, via Hugging Face tokenizers, Apache-2.0) and the vendored dkjson (MIT) — with the
+  licences' texts, and what it downloads on request (the listed models, each installed with its own notice; the GGUF
+  runtime, llama.cpp, MIT, whose bundle now carries its licence; the benchmark datasets). The test suite's WordPiece
+  fixture is luamemo's own: a vocabulary made from its test texts, which takes every tokenizer path at least as often
+  as BERT's vocabulary did, checked against Hugging Face's tokenizer running the model's configuration with it. The README's security note now says how model files are checked, and that a
+  checked download follows HTTPS-only redirects (GitHub's release assets redirect); luamemo's own HTTP calls still
+  follow none.
+- **Changed: `memo doctor` checks the embedder as a line of its report.** It used to stop with "luamemo can't
+  start" when the embedder didn't answer; now it prints the whole report and a `[FAIL] the embedder doesn't answer: …`
+  line (exit 1) — a missing model names `memo model install`, a wrong `MEMO_EMBED_DIM` names the value to set. That
+  message is also what a search or write now says: "the embedder gives 256, MEMO_EMBED_DIM is 384 — memo config set
+  MEMO_EMBED_DIM 256" (it said "dimension mismatch: got 256, expected 384"), and luamemo's start no longer tells an
+  in-process embedder to check its URL.
 
 - **Changed: importance breaks near-ties instead of deciding the order, and a relevant core memory comes first.**
   Search multiplied a memory's score by `√importance` (`MEMO_IMPORTANCE_CURVE=sqrt`). With a dense embedder, whose
@@ -113,14 +164,14 @@ says so. The rest — the "Added" entries and the eval runners' shared helpers �
   the GGUF shim are refused there for that reason). `memo`'s loader and `settings.read_file` (the MCP server's) now
   skip every `MEMO__` line, with a warning from `memo` naming it. Tests: a trusted project file's `MEMO__BIN` is never
   run by writes that start maintenance, and a `MEMO__ENV_…` line cannot change what `memo config unset` reports.
-- **Added: summaries a person can read, and a probe for any embedder.** `eval/summarizer_bench.lua --read NAME`
+- **Added (development): summaries a person can read, and a probe for any embedder.** `eval/summarizer_bench.lua --read NAME`
   writes every batch's sources beside each summary, with a line to mark it, to `eval-data/summaries/NAME.md`
   (outside the repository, 0600): no metric sees a reversed meaning — the default model, gemma-4 E4B, flipped a
   statement in 2 of 12 batches of real notes ("never hits 1.0" became "caps at 1.0"), keeping every fact the fold
   review counts. It also reports facts kept per 100 characters (plain "keeps" rewards a longer summary).
   `eval/clustering_probe.lua --embedder hash` measures the same-memory threshold on the same notes with another
   embedder.
-- **Added: `eval/nn_bench.lua`, a timing harness that cannot lie quietly.** It runs named variants in alternating
+- **Added (development): `eval/nn_bench.lua`, a timing harness that cannot lie quietly.** It runs named variants in alternating
   order for at least 5 rounds, reports the median and the min–max with the paired ratio against a baseline, and fails
   the run when a child crashes, times out, prints nothing or prints no number. It refuses to start on a loaded machine
   (`--force` labels the numbers contended) and records the CPU, kernel, LuaJIT, compiler and git commit. An `--out`
@@ -157,7 +208,7 @@ says so. The rest — the "Added" entries and the eval runners' shared helpers �
   it Qwen3.5-0.8B wrote the block itself before its answer, and answered differently. `MEMO_GEN_MARKUP` takes
   `granite`; `memo doctor` says "thinking off" when the block is sent. Found by running the small-model candidates
   through luamemo's own prompt path.
-- **Added: the summarizer bench measures what a default model needs.** For the in-process model (each with
+- **Added (development): the summarizer bench measures what a default model needs.** For the in-process model (each with
   `--backend gguf`): `eval/summarizer_bench.lua --threads N` (its CPU threads), `--prompt plain` (no JSON asked; the
   answer's first line is the title), `--full` (a full batch exactly as scheduled maintenance builds one: 20 memories,
   4096 context, 600 answer tokens — the request now comes from `summarizers/gguf.request`, the one `summarize`
@@ -223,24 +274,27 @@ says so. The rest — the "Added" entries and the eval runners' shared helpers �
   shown useful 30 days later. A summary now needs a title and a body with words in them (not only dots or "…"),
   checked in one place (`summarizers/_common.summary_of`), so the batch stays as it was. `eval/summarizer_bench.lua`
   counted the echo as "parsed" too; it now scores what luamemo would accept.
-- **Added: a golden set of real searches, with pooled candidates and paired statistics** (`eval/golden.lua`,
+- **Added (development): a golden set of real searches, with pooled candidates and paired statistics** (`eval/golden.lua`,
   `eval/golden_label.lua`, `eval/golden_run.lua`). It samples the searches an agent really made, pools the top results
   of several embedders (shuffled, no names, no ranks) for a person to judge, and reports each system against a baseline
   with a paired bootstrap interval, plus the gate lines of the plan. The real text stays in the user's data directory,
   never in the repository. Tests: `test_golden_lib`, `test_golden_run`, `test_golden_label`.
-- **Added: a golden set of the owner's own turns** (`eval/golden_turns.lua`): it samples typed turns from the Claude
+- **Added (development): a golden set of the owner's own turns** (`eval/golden_turns.lua`): it samples typed turns from the Claude
   Code transcripts (never tool results, hooks or pasted text), scrubs them, spreads them over strata, asks the owner
   one question per turn (should luamemo keep this?), and reports today's patterns against those labels with Wilson intervals and the
   G-CLS numbers. Test: `test_golden_turns`.
-- **Added: proposals for both golden sets** (`propose` and `review` in `golden_label.lua` and `golden_turns.lua`): answers
+- **Added (development): proposals for both golden sets** (`propose` and `review` in `golden_label.lua` and `golden_turns.lua`): answers
   prepared on the same blind screen are imported, checked, and shown to the owner, who accepts each with Enter (or by
   typing the same answer) or overrides it with a different one. Every label records how it was made (owner,
   accepted, overridden), and the reports count each. A second, independent set can be imported (`propose --second`;
   a set that copies most of the first word for word is refused); `agree` labels what both sets answer the same way, on the item as it is
   now, with source `agreed` (nobody reviewed it, both proposals kept), so the owner reviews only what the two sets did
   not settle, with both shown. `status`, the turns report and `golden_run.lua report` count agreed labels apart.
-- **Changed: the eval runners share one set of small helpers, `eval/lib.lua`** (the seeded generator and shuffle, the
-  JSON Lines reader, the median, text made safe for a terminal), now part of the `memo eval` kit. Seeded results are
+- **Changed (development): the eval runners share one set of small helpers, `eval/lib.lua`** (the seeded generator and shuffle, the
+  JSON Lines reader, the median, text made safe for a terminal, every runner's setup — `--embedder`, EMBED_PROMPTS,
+  the summarizer, `--weights`; a refused `--embedder` stops the run, where `clustering_probe.lua` used to fall back to
+  the corpus' own — and the embedder SPEC grammar `golden_run.lua` and `nn/sentiment_head.lua` share), now part of the
+  `memo eval` kit. Seeded results are
   unchanged for all non-zero seeds modulo `2^31 - 1` (`eval/golden.lua` with `seed = 0` now maps to state `1` like
   the corpus runners instead of `2^31 - 2`; `test_eval_lib` checks the shared sequences against the old copies). Two visible differences: a corrupt line in a JSON Lines
   file (the personalization set, a golden set) is now an error naming the line instead of being skipped, and

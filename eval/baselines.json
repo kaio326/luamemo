@@ -1,5 +1,5 @@
 {
-  "_comment": "The published numbers `memo eval run` compares against: a run's summary.json, same shape. results[benchmark][embedder label] — compared only when n is the same. `measured` and `luamemo` date every entry except ConvoMem's, re-measured 2026-11-22 with the unreleased code after 0.5.4 (CHANGELOG [Unreleased]: a period that is still running ranks newest first).",
+  "_comment": "The published numbers `memo eval run` compares against: a run's summary.json, same shape. results[benchmark][embedder label] — compared only when n is the same. `measured` and `luamemo` date every entry except ConvoMem's, re-measured 2026-11-22 with the unreleased code after 0.5.4 (CHANGELOG [Unreleased]: a period that is still running ranks newest first), and hash's LoCoMo, LongMemEval _s and MemBench, re-measured 2026-12-05 when hash's search blend became 0.5 / 0.5 (plan Phase 5.6; the same command); static:potion-base-8M measured 2026-12-05 with the same command (--embedder static:<the model's folder>).",
   "command": "memo eval run --tier standard --embedder hash|gguf|ollama|tei; memo eval run membench longmemeval_s --embedder hash",
   "luamemo": "0.5.2",
   "machine": "Linux x86_64 (WSL2); gguf on the CPU, ollama / TEI on an RTX 2060",
@@ -39,6 +39,23 @@
         "recall@1": 0.4,
         "recall@10": 0.725,
         "recall@5": 0.7
+      },
+      "static:potion-base-8M": {
+        "bytes_on_miss_mean": 1047.714286,
+        "bytes_to_hit_mean": 256.575758,
+        "bytes_to_hit_median": 176,
+        "bytes_to_hit_p90": 480,
+        "embed_max_chars": 0,
+        "est_tokens_to_hit_mean": 64.143939,
+        "grep_bytes_to_hit_mean": 111509.189189,
+        "grep_bytes_to_hit_median": 88544,
+        "grep_miss_rate": 0.075,
+        "miss_rate": 0.175,
+        "mrr": 0.587292,
+        "n_questions": 40,
+        "recall@1": 0.425,
+        "recall@10": 0.825,
+        "recall@5": 0.8
       }
     },
     "convomem": {
@@ -84,6 +101,20 @@
         "recall@10": 0.964891,
         "recall@5": 0.964891
       },
+      "static:potion-base-8M": {
+        "bytes_on_miss_mean": 4646.367816,
+        "bytes_to_hit_mean": 2498.51652,
+        "bytes_to_hit_median": 2214,
+        "bytes_to_hit_p90": 4426,
+        "embed_max_chars": 0,
+        "est_tokens_to_hit_mean": 624.62913,
+        "miss_rate": 0.035109,
+        "mrr": 0.88788,
+        "n_questions": 2478,
+        "recall@1": 0.823648,
+        "recall@10": 0.964891,
+        "recall@5": 0.964891
+      },
       "tei:BAAI/bge-m3": {
         "bytes_on_miss_mean": 4638.758621,
         "bytes_to_hit_mean": 2212.711,
@@ -115,18 +146,18 @@
         "recall@5": 0.846425
       },
       "hash": {
-        "bytes_on_miss_mean": 21879.034682,
-        "bytes_to_hit_mean": 5982.754878,
+        "bytes_on_miss_mean": 21881.028986,
+        "bytes_to_hit_mean": 5940.496648,
         "bytes_to_hit_median": 2222,
-        "bytes_to_hit_p90": 15521,
+        "bytes_to_hit_p90": 15518,
         "embed_max_chars": 0,
-        "est_tokens_to_hit_mean": 1495.68872,
-        "miss_rate": 0.17422,
-        "mrr": 0.565414,
+        "est_tokens_to_hit_mean": 1485.124162,
+        "miss_rate": 0.173716,
+        "mrr": 0.568626,
         "n_questions": 1986,
-        "recall@1": 0.452669,
-        "recall@10": 0.82578,
-        "recall@5": 0.688822
+        "recall@1": 0.456697,
+        "recall@10": 0.826284,
+        "recall@5": 0.690332
       },
       "ollama:nomic-embed-text": {
         "bytes_on_miss_mean": 21660.582609,
@@ -141,6 +172,20 @@
         "recall@1": 0.532226,
         "recall@10": 0.884189,
         "recall@5": 0.792548
+      },
+      "static:potion-base-8M": {
+        "bytes_on_miss_mean": 21629.319218,
+        "bytes_to_hit_mean": 5266.93508,
+        "bytes_to_hit_median": 2223,
+        "bytes_to_hit_p90": 13324,
+        "embed_max_chars": 0,
+        "est_tokens_to_hit_mean": 1316.73377,
+        "miss_rate": 0.154582,
+        "mrr": 0.605796,
+        "n_questions": 1986,
+        "recall@1": 0.490937,
+        "recall@10": 0.845418,
+        "recall@5": 0.736657
       },
       "tei:BAAI/bge-m3": {
         "bytes_on_miss_mean": 21884.506579,
@@ -197,6 +242,19 @@
         "recall@10": 1,
         "recall@5": 1
       },
+      "static:potion-base-8M": {
+        "bytes_to_hit_mean": 2237.224,
+        "bytes_to_hit_median": 2242,
+        "bytes_to_hit_p90": 2260,
+        "embed_max_chars": 0,
+        "est_tokens_to_hit_mean": 559.306,
+        "miss_rate": 0,
+        "mrr": 1,
+        "n_questions": 500,
+        "recall@1": 1,
+        "recall@10": 1,
+        "recall@5": 1
+      },
       "tei:BAAI/bge-m3": {
         "bytes_to_hit_mean": 2233.164,
         "bytes_to_hit_median": 2238,
@@ -213,34 +271,62 @@
     },
     "longmemeval_s": {
       "hash": {
-        "bytes_on_miss_mean": 22065.674699,
-        "bytes_to_hit_mean": 5069.856115,
-        "bytes_to_hit_median": 2250,
-        "bytes_to_hit_p90": 13401,
+        "bytes_on_miss_mean": 22067.253012,
+        "bytes_to_hit_mean": 5022.745803,
+        "bytes_to_hit_median": 2249,
+        "bytes_to_hit_p90": 13404,
         "embed_max_chars": 0,
-        "est_tokens_to_hit_mean": 1267.464029,
+        "est_tokens_to_hit_mean": 1255.686451,
         "miss_rate": 0.166,
-        "mrr": 0.631501,
+        "mrr": 0.637668,
         "n_questions": 500,
-        "recall@1": 0.542,
+        "recall@1": 0.552,
         "recall@10": 0.834,
         "recall@5": 0.736
+      },
+      "static:potion-base-8M": {
+        "bytes_on_miss_mean": 21794.571429,
+        "bytes_to_hit_mean": 3482.300847,
+        "bytes_to_hit_median": 2248,
+        "bytes_to_hit_p90": 6684,
+        "embed_max_chars": 0,
+        "est_tokens_to_hit_mean": 870.575212,
+        "miss_rate": 0.056,
+        "mrr": 0.81005,
+        "n_questions": 500,
+        "recall@1": 0.726,
+        "recall@10": 0.944,
+        "recall@5": 0.91
       }
     },
     "membench": {
       "hash": {
-        "bytes_on_miss_mean": 3364.12971,
-        "bytes_to_hit_mean": 894.161938,
-        "bytes_to_hit_median": 516.5,
-        "bytes_to_hit_p90": 2194,
+        "bytes_on_miss_mean": 3366.22013,
+        "bytes_to_hit_mean": 895.133305,
+        "bytes_to_hit_median": 509,
+        "bytes_to_hit_p90": 2198,
         "embed_max_chars": 0,
-        "est_tokens_to_hit_mean": 223.540485,
-        "miss_rate": 0.162353,
-        "mrr": 0.559727,
+        "est_tokens_to_hit_mean": 223.783326,
+        "miss_rate": 0.162471,
+        "mrr": 0.560383,
         "n_questions": 8500,
-        "recall@1": 0.426588,
-        "recall@10": 0.837647,
-        "recall@5": 0.729882
+        "recall@1": 0.427765,
+        "recall@10": 0.837529,
+        "recall@5": 0.73
+      },
+      "static:potion-base-8M": {
+        "bytes_on_miss_mean": 3330.011377,
+        "bytes_to_hit_mean": 771.856581,
+        "bytes_to_hit_median": 419,
+        "bytes_to_hit_p90": 1803,
+        "embed_max_chars": 0,
+        "est_tokens_to_hit_mean": 192.964145,
+        "miss_rate": 0.103412,
+        "mrr": 0.644971,
+        "n_questions": 8500,
+        "recall@1": 0.516824,
+        "recall@10": 0.896588,
+        "recall@5": 0.811765
       }
     },
     "personalization": {
@@ -283,6 +369,20 @@
         "recall@1": 0.805556,
         "recall@10": 1,
         "recall@5": 1
+      },
+      "static:potion-base-8M": {
+        "bytes_on_miss_mean": 5088.5,
+        "bytes_to_hit_mean": 1135.294118,
+        "bytes_to_hit_median": 541,
+        "bytes_to_hit_p90": 3540,
+        "embed_max_chars": 0,
+        "est_tokens_to_hit_mean": 283.823529,
+        "miss_rate": 0.055556,
+        "mrr": 0.715856,
+        "n_questions": 36,
+        "recall@1": 0.611111,
+        "recall@10": 0.944444,
+        "recall@5": 0.805556
       },
       "tei:BAAI/bge-m3": {
         "bytes_to_hit_mean": 568.083333,

@@ -198,6 +198,48 @@ do
         check("recommend: Ollama not-ready reason surfaces", why2 and why2:find("not found", 1, true) ~= nil, why2)
     end
 
+    -- The static embedder (plan Phase 5.4): below a set-up GGUF model and a running service, above hash; its model
+    -- recorded by name; offered (never installed here) when hash would be the pick.
+    do
+        local ST = { name = "potion-base-8M", dim = 256 }
+        local OFFER = { name = "potion-base-8M", size_text = "29.5 MB" }
+        local s = R.decide({ static_ready = ST })
+        check("recommend: static installed -> static, its model recorded by name, at its dim",
+            s and s.adapter == "static" and s.setup_keys.embedder_local == "static"
+            and s.setup_keys.static_model == "potion-base-8M" and s.setup_keys.embed_dim == 256 and not s.static_offer)
+        local sg = R.decide({ static_ready = ST, gguf_capable = true, gguf_not_ready = "no model" })
+        check("recommend: static is the interim pick on a GGUF-capable host (not hash), the upgrade still offered",
+            sg and sg.adapter == "static" and sg.gguf_upgrade == true)
+        local g = R.decide({ static_ready = ST, gguf_capable = true, gguf_ready = true,
+            gguf_model = "/m/embeddinggemma-2-Q8_0.gguf", gguf_dim = 768 })
+        check("recommend: a set-up GGUF model wins over static", g and g.setup_keys.embedder_local == "gguf_ffi")
+        local o = R.decide({ static_ready = ST, ollama_ready = OLL })
+        check("recommend: a running embedding service wins over static", o and o.setup_keys.embedder_adapter == "ollama")
+        local h = R.decide({ allow_hash = true, static_offer = OFFER })
+        check("recommend: hash with a static model to install -> offered, with its size, in the rationale",
+            h and h.adapter == "hash" and h.static_offer and h.static_offer.name == "potion-base-8M"
+            and h.static_offer.size_text == "29.5 MB"
+            and table.concat(h.rationale, " "):find("memo model install potion-base-8M (29.5 MB", 1, true) ~= nil)
+        local hi = R.decide({ gguf_capable = true, gguf_not_ready = "no model", static_offer = OFFER })
+        check("recommend: the interim hash pick offers it too", hi and hi.adapter == "hash" and hi.static_offer
+            and hi.static_offer.name == "potion-base-8M")
+        local so = R.decide({ ollama_ready = OLL, static_offer = OFFER })
+        check("recommend: no offer when the pick is not hash", so and so.static_offer == nil)
+        local _, why = R.decide({ static_offer = OFFER })
+        check("recommend: no embedder at all -> the static model is the first option named",
+            why and why:find("Options: memo model install potion-base-8M", 1, true) ~= nil, why)
+        -- what calibrate hands the wrapper (--write): the settings, the static model by name; the offer when made
+        local C = require("luamemo.cli.calibrate")
+        local lines = table.concat(C.write_lines(s), "\n")
+        check("calibrate --write: MEMO_EMBEDDER=static, MEMO_STATIC_MODEL by name, MEMO_EMBED_DIM=256, no offer",
+            lines:find("MEMO_EMBEDDER='static'", 1, true) and lines:find("MEMO_STATIC_MODEL='potion-base-8M'", 1, true)
+            and lines:find("MEMO_EMBED_DIM='256'", 1, true) and not lines:find("OFFER", 1, true), lines)
+        lines = table.concat(C.write_lines(h), "\n")
+        check("calibrate --write: hash, and the offer with its size (not a setting)",
+            lines:find("MEMO_EMBEDDER='hash'", 1, true) and lines:find("MEMO_OFFER_STATIC_MODEL='potion-base-8M'", 1, true)
+            and lines:find("MEMO_OFFER_STATIC_SIZE='29.5 MB'", 1, true) and not lines:find("MEMO_STATIC_MODEL", 1, true), lines)
+    end
+
     -- probe.parse_docker_port: host address of a TEI container's published port.
     do
         local P = require("luamemo.cli.probe")
@@ -409,6 +451,14 @@ do
     local nomic = embed.prompts({ embed_prompts = "auto", embedder_adapter = "ollama", embedder_model = "nomic-embed-text" })
     check("prompts auto: nomic-embed-text's own", nomic and nomic.query == "search_query: {text}"
         and nomic.document == "search_document: {text}")
+    -- … also when luamemo runs a nomic GGUF in process (gguf_ffi): its prompts are the model's, whoever runs it
+    local nomic_gguf = { embedder_local = "gguf_ffi", embedder_model = "/m/nomic-embed-text-v1.5.Q8_0.gguf",
+        embed_dim = 768, embed_prompts = "auto" }
+    local ng = embed.prompts(nomic_gguf)
+    check("prompts auto: a nomic GGUF run in process (gguf_ffi) gets nomic's own, part of its embedder_sig",
+        ng and ng.query == "search_query: {text}" and ng.document == "search_document: {text}"
+        and common.embedder_sig(nomic_gguf) == "gguf_ffi|nomic-embed-text-v1.5.Q8_0.gguf|768|auto:nomic-embed",
+        common.embedder_sig(nomic_gguf))
     check("prompts auto: none for an embedder without known prompts (hash)",
         embed.prompts({ embed_prompts = "auto", embedder_local = "hash" }) == nil)
     check("prompts: a custom JSON pair", (embed.prompts({ embed_prompts = '{"query":"Q: {text}","document":"D: {text}"}' })
@@ -618,6 +668,29 @@ do
     check("util.real_dir: a directory's real path; a file, a link to one and a missing path are nil",
         util.real_dir(link_dir) == util.canonical(link_dir) and util.real_dir(plain) == nil
         and util.real_dir(weird) == nil and util.real_dir(link_dir .. "/missing") == nil)
+    -- util.remove_under: rm -rf only on a direct child of the root it is given
+    local box = link_dir .. "/box"
+    os.execute(("mkdir -p %s %s %s"):format(q(box .. "/kid/deep"), q(box .. "/other"), q(link_dir .. "/bax/kid")))
+    local refused = {
+        { box, box }, { box, box .. "/" }, { box, box .. "/." }, { box, box .. "/.." }, { box, box .. "/kid/deep" },
+        { box, box .. "/kid/../other" }, { box, link_dir .. "/boxy" }, { box, box .. "y/kid" }, { box, box .. "//kid" },
+        { box, link_dir .. "/bax/kid" },   -- (as long as a child of box, outside it: only the prefix check stops it)
+        { "", "/kid" }, { "/", "/kid" }, { "//", "/kid" }, { nil, box .. "/kid" }, { box, nil },
+    }
+    local real_execute, commands = os.execute, {}
+    os.execute = function(cmd) commands[#commands + 1] = cmd; return real_execute(cmd) end   -- luacheck: ignore
+    local refused_all = true
+    for _, c in ipairs(refused) do
+        if util.remove_under(c[1], c[2]) ~= false then refused_all = false; io.write("  removed: ", tostring(c[2]), "\n") end
+    end
+    os.execute = real_execute   -- luacheck: ignore
+    check("util.remove_under: refuses the root itself, . and .., anything deeper, a path outside it (a sibling sharing "
+        .. "its prefix or its length), an empty or / root and a non-string — before any command runs; nothing removed",
+        refused_all and #commands == 0 and util.is_dir(box .. "/kid/deep") and util.is_dir(box .. "/other")
+        and util.is_dir(link_dir .. "/bax/kid"), table.concat(commands, "; "))
+    check("util.remove_under: a direct child goes (the root given with or without a final /), its siblings stay",
+        util.remove_under(box .. "/", box .. "/kid") == true and not util.exists_path(box .. "/kid")
+        and util.is_dir(box .. "/other") and util.remove_under(box, box .. "/other") and util.is_dir(box))
     -- macOS's realpath answers "file/." with the file's own path; real_dir must still say "not a directory"
     local real_realpath = util.realpath
     util.realpath = function(p) return real_realpath((p:gsub("/%.$", ""))) end

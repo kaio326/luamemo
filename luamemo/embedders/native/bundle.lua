@@ -64,15 +64,6 @@ function M.available(version)
     }
 end
 
--- The file's SHA-256, hex, computed in process (libsodium) — no sha256sum / shasum needed.
-local function sha256(path)
-    local f = io.open(path, "rb")
-    if not f then return "" end
-    local data = f:read("*a"); f:close()
-    local ok, digest = pcall(require("luamemo.native.sodium").sha256, data or "")
-    return (ok and util.to_hex(digest) or ""):lower()
-end
-
 --- Download, check and unpack the bundle. → the shim's path, or nil, why. Nothing is
 --- left behind on a failure; an installed bundle that loads is reused.
 function M.install(version, opts)
@@ -81,23 +72,12 @@ function M.install(version, opts)
     if not b then return nil, why end
     local say = opts.say or function(_) end
     if util.exists(b.shim) and M.loads(b.shim) then return b.shim end
-    for _, cmd in ipairs({ "curl", "tar" }) do
-        if sh("command -v " .. cmd) == "" then return nil, cmd .. " is needed to download the prebuilt runtime" end
-    end
+    if sh("command -v tar") == "" then return nil, "tar is needed to unpack the prebuilt runtime" end
     util.private_dir(b.dir, true)
-    local tmp = b.dir .. "/." .. b.asset .. ".part"
+    local tmp = b.dir .. "/." .. b.asset
     say("downloading " .. b.url)
-    -- HTTPS only (file:// only when a test points M.REPO_URL at a local directory).
-    local proto = b.url:match("^file://") and "=file" or "=https"
-    local ok = util.exec_ok(os.execute(("curl -fsSL --proto %s --tlsv1.2 --retry 2 -o %s %s"):format(
-        shq(proto), shq(tmp), shq(b.url))))
-    if not ok then os.remove(tmp); return nil, "download failed: " .. b.url end
-    local got = sha256(tmp)
-    if got ~= b.sha256 then
-        os.remove(tmp)
-        return nil, ("the download doesn't match the checksum this release ships (got %s, want %s) — "
-            .. "not installed"):format(got ~= "" and got or "?", b.sha256)
-    end
+    local ok, ferr = require("luamemo.fetch").get_release(b.url, tmp, b.sha256)   -- (HTTPS only; checked before kept)
+    if not ok then return nil, ferr end
     local tok = util.exec_ok(os.execute(("tar -xzf %s -C %s"):format(shq(tmp), shq(b.dir))))
     os.remove(tmp)
     if not tok then return nil, "unpacking failed" end

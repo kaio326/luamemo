@@ -6,9 +6,10 @@
 --
 -- Reads the same settings as every other memo command (.luamemorc / MEMO_*).
 --
--- Exit codes: 0 = OK / WARN, 1 = FAIL (truncation > 10%, DB error, settings, the GGUF runtime
--- missing while the embedder is gguf_ffi, a language model whose chat format luamemo can't write),
--- 2 = unknown flag.
+-- Exit codes: 0 = OK / WARN, 1 = FAIL (truncation > 10%, DB error, settings, the embedder not
+-- answering one embedding of MEMO_EMBED_DIM's size — a service down, a model missing (memo model
+-- install), a wrong dimension —, the GGUF runtime missing while the embedder is gguf_ffi, a language
+-- model whose chat format luamemo can't write), 2 = unknown flag.
 
 local M = {}
 
@@ -29,7 +30,11 @@ function M.run(argv)
     parse_flags(argv or {})
 
     local lm = require("luamemo")
-    local ok, err = pcall(lm.setup, require("luamemo.cli._common").config_from_env())
+    -- (the embedder is checked below, as a line of the report: a missing model or a wrong MEMO_EMBED_DIM must not hide
+    -- the rest of it)
+    local cfg = require("luamemo.cli._common").config_from_env()
+    cfg.skip_embed_probe = true
+    local ok, err = pcall(lm.setup, cfg)
     if not ok then
         io.stderr:write("memo doctor: luamemo can't start — " .. tostring(err) .. "\n"
             .. "  Check the settings (memo config check), or run memo calibrate.\n")
@@ -46,9 +51,14 @@ function M.run(argv)
     io.write("===========================\n")
     io.write(string.format("  database:     %s\n", tostring(require("luamemo.db").path())))
     io.write(string.format("  storage:      SQLite %s\n", require("luamemo.native.sqlite").version()))
-    io.write(string.format("  embedder:     %s (dim=%d)\n",
+    local embed_model = require("luamemo.embed").model_name(lm.config)
+    io.write(string.format("  embedder:     %s%s (dim=%d)\n",
         lm.config.embedder_local or lm.config.embedder_adapter or "?",
-        lm.config.embed_dim or 0))
+        embed_model ~= "" and (" " .. embed_model) or "", lm.config.embed_dim or 0))
+    if lm.config.embedder_local == "static" then   -- (where its model is: luamemo.models)
+        local dir, why = require("luamemo.embedders.static").locate(lm.config)
+        io.write(string.format("    model:        %s\n", dir or ("missing — " .. why)))
+    end
     io.write(string.format("  embed_max_chars: %s\n",
         lm.config.embed_max_chars and tostring(lm.config.embed_max_chars) or "unset"))
     io.write("\n")
@@ -130,6 +140,13 @@ function M.run(argv)
         and require("luamemo.embedders.native.ffi_shim").missing(lm.config) or nil
     if shim_why then
         io.write("[FAIL] " .. shim_why .. "\n")
+        exit_code = 1
+    end
+    -- One real embedding, as every search and write makes: the embedder answers, with MEMO_EMBED_DIM's size. (Not
+    -- when the GGUF runtime is missing: the embedder can't answer, and the line above says why.)
+    local embed_err = not shim_why and select(2, require("luamemo.embed").probe()) or nil
+    if embed_err then
+        io.write("[FAIL] the embedder doesn't answer: " .. tostring(embed_err) .. "\n")
         exit_code = 1
     end
     if format_fail then

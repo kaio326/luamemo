@@ -64,11 +64,9 @@ end
 
 --- Why luamemo's data directory can't hold the runtime: it depends on the working directory (HOME unset, a
 --- relative XDG_DATA_HOME) → text | nil. A project could put its own library there, so nothing is installed
---- into it or loaded from it. The one test: refused_place() (loading) and bundle.available() (installing).
-function M.data_dir_refusal()
-    if util.data_dir():sub(1, 1) == "/" then return nil end
-    return "HOME is not set, or XDG_DATA_HOME is not an absolute path"
-end
+--- into it or loaded from it. The one test (util's, which luamemo.models applies to model folders too):
+--- refused_place() (loading) and bundle.available() (installing).
+M.data_dir_refusal = util.data_dir_refusal
 
 --- Why the default place is not used → text | nil (data_dir_refusal, when no MEMO_GGUF_SHIM is set: an
 --- explicit override is the user's choice and is not judged).

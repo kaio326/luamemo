@@ -86,3 +86,26 @@ benchmarks and embedders, so that would delete the other rows.
   what luarocks.org shows.
 - Start the next version on `main`: bump `M.VERSION`, open its CHANGELOG section, and
   generate its rockspec.
+
+## The models release
+
+`memo model install` downloads a listed model (`luamemo/models.lua`) from one GitHub release of
+its own, `models-1` (`models.RELEASE`), not from a version's release: a model doesn't change with
+luamemo, so its URL stays the same. Each asset is named `<name>-<revision, 7 hex>-<file>`, and the
+SHA-256 every install checks comes with the rock, from `models.lua` — never from the download. It
+is published once per model listed, by the owner:
+
+1. Download the model's files from its source at the listed revision (`source`, `revision` in
+   `models.lua`) into a folder of their own, and check them before anything else (provenance,
+   a scan).
+2. Stage the assets — every file is checked against `models.lua` first, and the model's notice is
+   written beside them for the release's text:
+   ```bash
+   luajit eval/release/model_assets.lua potion-base-8M ~/models/nn/potion-base-8M /tmp/model-assets
+   ```
+3. Publish with the `gh` commands it prints: `gh release create models-1 …` the first time,
+   `gh release upload models-1 …` for a model added later. Then `memo model install` on a clean
+   machine.
+
+Adding a model is a change to `models.lua` (name, kind, dimensions, source, revision, licence,
+notice, each file's size and SHA-256) and to its tests; a Gemma-licensed model is never mirrored.

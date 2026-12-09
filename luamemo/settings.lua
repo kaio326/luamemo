@@ -56,10 +56,20 @@ S{ env = "MEMO_MCP_TOOLS", type = "string", group = "project", values = { "all",
 -- ── embedder ────────────────────────────────────────────────────────────────
 S{ env = "MEMO_EMBEDDER", key = "embedder_local", type = "string", group = "embedder",
    implied = function(cfg) if not cfg.embedder_url then return "hash" end end,
-   values = { "hash", "gguf_ffi", "hash_learned", "projected" }, reembed = true, mcp_env = true, strict = true,
-   doc = "In-process embedder, used when MEMO_EMBEDDER_URL is unset: hash (pure Lua, word-level), gguf_ffi "
-      .. "(a GGUF model run through llama.cpp — MEMO_GGUF_MODEL), hash_learned / projected (hash or another "
-      .. "base with a projection learned from use; the base unchanged until one is trained)." }
+   values = { "hash", "static", "gguf_ffi", "hash_learned", "projected" }, reembed = true, mcp_env = true,
+   strict = true,
+   doc = "In-process embedder, used when MEMO_EMBEDDER_URL is unset: hash (pure Lua, word-level), static (pure "
+      .. "Lua, a Model2Vec model's word vectors — MEMO_STATIC_MODEL), gguf_ffi (a GGUF model run through "
+      .. "llama.cpp — MEMO_GGUF_MODEL), hash_learned / projected (hash or another base with a projection learned "
+      .. "from use; the base unchanged until one is trained)." }
+S{ env = "MEMO_STATIC_MODEL", key = "static_model", type = "string", group = "embedder", reembed = true,
+   mcp_env = true,
+   implied = function(cfg) if cfg.embedder_local == "static" then return require("luamemo.models").DEFAULT_STATIC end end,
+   doc = "The static embedder's model (MEMO_EMBEDDER=static): a model luamemo lists, installed by memo model "
+      .. "install (potion-base-8M: 256 dimensions, 29.5 MB), or a folder's path (anything with a \"/\": ./my-model) "
+      .. "holding a Model2Vec model luamemo can read — model.safetensors with one F32 \"embeddings\" table (no "
+      .. "per-token \"weights\"), a tokenizer.json with BERT's uncased WordPiece, config.json optional. Unset: "
+      .. "potion-base-8M, which must be installed." }
 S{ env = "MEMO_EMBEDDER_URL", key = "embedder_url", type = "string", group = "embedder", reembed = true,
    mcp_env = true, doc = "HTTP embedder endpoint; when set, it is used instead of the in-process one." }
 S{ env = "MEMO_EMBEDDER_ADAPTER", key = "embedder_adapter", type = "string", default = "generic",
@@ -129,8 +139,11 @@ S{ env = "MEMO_PATTERNS_MAX_BODY_CHARS", key = "patterns_max_body_chars", type =
    min = 0, group = "writes", doc = "Longer bodies are not scanned for preferences." }
 
 -- ── search ──────────────────────────────────────────────────────────────────
-S{ env = "MEMO_HYBRID_WEIGHTS", key = "hybrid_weights", type = "json", default = { vector = 0.7, fts = 0.3 },
-   group = "search", doc = "Blend of the vector and text scores: {\"vector\": …, \"fts\": …}." }
+S{ env = "MEMO_HYBRID_WEIGHTS", key = "hybrid_weights", type = "json",
+   implied = function(cfg) return (M.blend_default(cfg)) end, group = "search",
+   doc = "Blend of the vector and text scores: {\"vector\": …, \"fts\": …}. Unset: the blend measured for the embedder "
+      .. "in use — hash {\"vector\": 0.5, \"fts\": 0.5}, any other {\"vector\": 0.7, \"fts\": 0.3}. A weight left out "
+      .. "comes from that default; a search's own hybrid_weights overrides this one key by key the same way." }
 S{ env = "MEMO_IMPORTANCE_CURVE", key = "importance_curve", type = "string", default = "bonus",
    values = { "bonus", "linear", "sqrt", "log" }, group = "search",
    doc = "How a memory's importance counts in ranking. bonus: relevance ranks, importance lifts a score by at most MEMO_IMPORTANCE_BONUS (a near-tie goes to the more important memory), and a relevant core memory — tier 3: an org directive, an escalated mistake, importance 9 or more — comes first (RETRIEVAL_TUNING.md). sqrt, log (log2(1+importance)) and linear multiply the relevance by the importance itself — the order until November 2026, kept for comparison: with a dense embedder the most important memories then come first for unrelated questions." }
@@ -393,6 +406,12 @@ M.SAME_MEMORY = {
           return file:find("^embeddinggemma%-2") ~= nil
       end,
       measured = "2026-10-25, again 2026-11-27: 0.7 % wrongly matched, near-duplicates 100 %, snapshots 100 %" },
+    { name = "potion-base-8M (static)", value = 0.95,
+      match = function(cfg)
+          return cfg.embedder_local == "static" and require("luamemo.embed").model_name(cfg) == "potion-base-8M"
+      end,
+      measured = "2026-12-05: 0.7 % wrongly matched, near-duplicates 100 %, snapshots 100 % (at 0.93: 2.3 % wrongly "
+          .. "matched; at 0.97: snapshots 62 %)" },
 }
 M.SAME_MEMORY_UNMEASURED = 0.95
 
@@ -404,6 +423,50 @@ function M.gguf_model(cfg)
     cfg = cfg or {}
     return set(cfg.embedder_model) or set(cfg.gguf_model) or set(os.getenv("MEMO_GGUF_MODEL"))
         or set(os.getenv("MEMO_GEMMA_MODEL"))
+end
+
+-- The search blend (vector vs text scores), measured per embedder like "the same memory": the default for an
+-- embedder with an entry here, BLEND_UNMEASURED for any other. A set MEMO_HYBRID_WEIGHTS wins key by key
+-- (M.hybrid_weights).
+M.BLEND = {
+    { name = "hash", value = { vector = 0.5, fts = 0.5 }, match = function(cfg) return cfg.embedder_local == "hash" end,
+      measured = "2026-12-05, plan 5.6, per question against 0.7 / 0.3: golden set MRR +0.043 [+0.004, +0.094], "
+          .. "LongMemEval _s R@1 +1.0 [+0.2, +2.0]; LoCoMo +0.4 (not clear), ConvoMem and personalization identical" },
+}
+M.BLEND_UNMEASURED = { vector = 0.7, fts = 0.3 }
+
+--- The blend MEMO_HYBRID_WEIGHTS means when unset, for the embedder `cfg` names → { vector, fts } (a copy), its
+--- BLEND entry | nil.
+function M.blend_default(cfg)
+    for _, e in ipairs(M.BLEND) do
+        if e.match(cfg or {}) then return { vector = e.value.vector, fts = e.value.fts }, e end
+    end
+    return { vector = M.BLEND_UNMEASURED.vector, fts = M.BLEND_UNMEASURED.fts }, nil
+end
+
+--- The search blend in force → { vector, fts }: a call's own blend (`call`, e.g. memory_search's hybrid_weights), else
+--- MEMO_HYBRID_WEIGHTS, else the embedder's default — a weight one of them leaves out comes from the next (a set
+--- {"vector": 0.6} with hash keeps hash's fts 0.5).
+function M.hybrid_weights(cfg, call)
+    local out = M.blend_default(cfg)
+    local function over(t)
+        if type(t) ~= "table" then return end
+        if type(t.vector) == "number" then out.vector = t.vector end
+        if type(t.fts) == "number" then out.fts = t.fts end
+    end
+    over((cfg or {}).hybrid_weights)   -- (not a loop over {set, call}: ipairs stops at an unset first one)
+    over(call)
+    return out
+end
+
+--- The static embedder's model → what MEMO_STATIC_MODEL says (a listed name or a folder's path), else the listed
+--- default (luamemo.models.DEFAULT_STATIC). The one rule the embedder, the same-memory table, the embedding-space
+--- signature and memo embed use.
+function M.static_model(cfg)
+    local v = (cfg or {}).static_model
+    if v == nil or v == "" then v = os.getenv("MEMO_STATIC_MODEL") end
+    if v == nil or v == "" then v = require("luamemo.models").DEFAULT_STATIC end
+    return v
 end
 
 --- The measured "same memory" threshold of the embedder `cfg` names → value, its SAME_MEMORY entry | nil (unmeasured).

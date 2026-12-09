@@ -6,7 +6,7 @@
 
 **Don't want to read?** Run `memo calibrate` in your project. It looks at the
 machine (GPU, RAM, Docker, a running Ollama or TEI, the in-process GGUF
-embedder), picks the best embedder that **answers a real embedding here**, and
+embedder, the static embedder's model), picks the best embedder that **answers a real embedding here**, and
 writes its settings into the project's `.luamemorc`. When it can't find a
 working one, it says what to start. It writes a setting only when the project
 doesn't have it yet: to change an embedder already recorded, use `memo config
@@ -42,6 +42,7 @@ Every other lever multiplies the embedder's quality.
 | Embedder | Runs | Quality | Setup |
 |---|---|---|---|
 | `hash` | in-process, pure Lua | lexical only | none (the default) |
+| `static` (potion-base-8M) | in-process, pure Lua, no native code | word vectors: closer to meaning than hash, below a model that reads the sentence | `memo model install` (29.5 MB) |
 | `gguf_ffi` (EmbeddingGemma) | in-process, CPU (GPU optional) | semantic, bge-m3 class | a one-time runtime (prebuilt or built) + a ~300 MB model |
 | Ollama `nomic-embed-text` | a local service | semantic, English-tuned, 2,048-token context | `ollama pull nomic-embed-text` |
 | TEI `bge-m3` | a local service (GPU or CPU) | the best measured; 8,192 tokens, 100+ languages | one `docker run` |
@@ -50,6 +51,65 @@ Every other lever multiplies the embedder's quality.
 On LongMemEval `_s` (n = 200), switching `nomic-embed-text` → `bge-m3` lifted
 **R@5 from 81.5 % to 93.5 %** and **R@1 from 62 % to 80 %** with no other change
 ([eval/results/longmemeval.md](eval/results/longmemeval.md)).
+
+---
+
+## In-process: `static` (pure Lua, no native code)
+
+A Model2Vec model: a table of one vector per token, learned from a sentence model (potion-base-8M was distilled from
+BAAI/bge-base-en-v1.5 by Minish Lab, MIT). A text's vector is the mean of its tokens' vectors — the first 512 tokens —
+so it knows what words mean but not what a sentence says: word order, negation and context are lost. It is what
+Model2Vec computes, to a cosine of 1.0000000, read through luamemo's own tokenizer and weights reader; nothing native
+is loaded, so it runs wherever luamemo does.
+
+```bash
+memo model install                       # potion-base-8M: from luamemo's GitHub releases, every file's SHA-256 checked
+memo config set MEMO_EMBEDDER static
+memo config set MEMO_STATIC_MODEL potion-base-8M     # or a Model2Vec folder's path (below)
+memo config set MEMO_EMBED_DIM 256
+memo reembed --all
+```
+
+`memo calibrate` does this when no GGUF model or embedding service is set up (it asks before downloading).
+A model of your own is a folder's path — anything with a `/` in it (`./my-model`, not `my-model`, which is taken for
+a listed name) — holding what luamemo can read: `model.safetensors` with one F32 `embeddings` table (one row per
+token id; a model with a per-token `weights` table, or F16 / BF16 rows, is refused), a `tokenizer.json` with BERT's
+uncased WordPiece (BertNormalizer with lowercase, BertPreTokenizer; another tokenizer is refused), and optionally
+`config.json` (`normalize`). Its dimension is the table's width.
+Measured against hash with its own blend (0.5 / 0.5 since plan Phase 5.6; 95 % paired intervals; English text):
+
+| | hash | static (potion-base-8M) | difference |
+|---|---|---|---|
+| Golden set, 46 real searches: MRR | 0.784 | 0.821 | +0.036 (−0.047 to +0.119) |
+| Golden set: R@1 | 67.4 % | 73.9 % | +6.5 (−6.5 to +21.7) |
+| LongMemEval `_s` (500): R@1 | 55.2 % | 72.6 % | |
+| LoCoMo (1,986 questions): R@10 | 82.6 % | 84.5 % | +1.9 (0.0 to +3.8) |
+| ConvoMem (2,478): R@1 | 82.9 % | 82.4 % | −0.5 (−2.2 to +1.2) |
+| Personalization (36): R@1 | 58.3 % | 61.1 % | +2.8 (−13.9 to +19.4) |
+| On one core: ready · a short text · 270 words | 1.6 ms · 0.14 ms · 0.9 ms | 16 ms · 1.1 ms · 3.4 ms | |
+| Memory | 4 MB | 15 MB (45 MB with every vector read) | |
+
+Its "same memory" threshold is 0.95, measured as hash's was. A text longer than 512 tokens is embedded from its start
+(the row is marked truncated); embedding it in 512-token pieces and averaging them did not help on the golden set
+(MRR −0.010 weighted by length, −0.064 unweighted), nor did reading every token (−0.023).
+
+**Good at:** finding a memory that says the same thing in other words ("the deploy waits for the migration" for "do
+we migrate before restarting?"); a word it doesn't know whole is split into pieces it does; cheap enough to embed
+every write and every search with nothing installed but 29.5 MB. **Bad at:** anything a sentence says through its
+order — "A replaced B" and "B replaced A" get the same vector, and "not" barely moves it; languages other than English (the vocabulary is English
+BERT's: Portuguese and the like split into many pieces, CJK into single characters); and long memories, cut at 512
+tokens. A model that reads the sentence (the GGUF embedder, an embedding service) does better on all of these; static
+is the step between hash and those, for a machine that can't run them. Against luamemo's own gate for a default
+embedder (G-EMB) it passes every line but one: against hash's improved 0.5 / 0.5 blend, LoCoMo R@10 is no longer
+*clearly* better (+1.9 points, 0.0 to +3.8); against the old blend it passed (+2.0, +0.1 to +3.9).
+
+**Security:** model weights are data, never code. A model luamemo lists is downloaded only from luamemo's own GitHub
+releases and kept only when every file matches the SHA-256 this install ships; any model folder — listed or your own —
+is read by a weights parser that checks the header's size, every tensor's type, shape and offsets against the file
+before it touches a byte of data, and refuses anything else (a hostile-file test suite runs with every test run,
+including 300 random corruptions of a valid header); the tokenizer file is parsed as JSON and refused unless it is
+BERT's WordPiece with BERT's uncased normalizer, and every added token is checked. Nothing in a model folder is ever
+run.
 
 ---
 

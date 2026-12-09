@@ -21,11 +21,17 @@
 --   profile.gguf_model    string    path of the .gguf that passed the selftest
 --   profile.gguf_dim      number    its native embedding dim (default 768)
 --   profile.gguf_not_ready string   why a capable host is not ready (for the rationale)
+--   profile.static_ready  table     { name, dim } — the static embedder's model is installed and answered
+--   profile.static_offer  table     { name, size_text } — a listed static model, not installed yet
 --
--- Output: { adapter, model, dim, embed_max_chars, setup_keys, rationale, gguf, gguf_upgrade }
+-- Output: { adapter, model, dim, embed_max_chars, setup_keys, rationale, gguf, gguf_upgrade, static_offer }
 --   setup_keys: the embedder settings calibrate records (as config keys: embedder_local /
---   _adapter / _url / _model, embed_dim, embed_max_chars); for HTTP services
+--   _adapter / _url / _model, static_model, embed_dim, embed_max_chars); for HTTP services
 --   embedder_url is the host-side endpoint that was tested.
+--   static_offer = { name, size_text } of the listed static model when the pick is hash and that model
+--   is not installed: memo calibrate offers to install it (asking first) and probes again.
+--
+-- Order: a set-up GGUF model, then a running TEI / Ollama, then the static embedder, then hash.
 --   rationale is an array of strings explaining each decision branch.
 --   gguf_upgrade = true when the host could run the gguf embedder but it is not
 --   set up yet — the result is a working interim pick and the caller should show
@@ -178,6 +184,24 @@ function M.decide(profile)
         end
     end
 
+    -- The static embedder (pure Lua, a Model2Vec model's word vectors; plan Phase 5.4): no service, no native
+    -- code, one ~30 MB model. Below a set-up GGUF model or a running service, above hash.
+    local static = profile.static_ready   -- { name, dim }: installed, and it answered an embedding
+    if not result and static then
+        note("The static embedder's model " .. static.name .. " is installed and answered -> static (pure Lua, "
+            .. "word vectors: closer to meaning than hash, below a GGUF model or an embedding service)"
+            .. (gguf_upgrade and "; the GGUF upgrade below is better still" or ""))
+        result = {
+            adapter = "static",
+            model   = static.name,
+            dim     = static.dim,
+            setup_keys = { embedder_local = "static", static_model = static.name, embed_dim = static.dim },
+        }
+    end
+    local offer = not result and profile.static_offer   -- { name, size_text }: listed, not installed yet
+    local offer_text = offer and ("memo model install " .. offer.name .. " (" .. offer.size_text .. ", the static "
+        .. "embedder: pure Lua, closer to meaning than hash), then re-run memo calibrate") or nil
+
     -- NOTE: the hosted-API branch was removed from the auto-recommendation ladder
     -- (2026-07-12). Defaulting to a cloud vendor contradicts the durability /
     -- local-first goal, and the in-process GGUF path now covers the "capable, no
@@ -197,6 +221,7 @@ function M.decide(profile)
                 note("No other working embedder on this host -> hash as an INTERIM embedder (semantically "
                     .. "blind, FTS-grade) at dim 768, so the GGUF upgrade needs no schema change")
             end
+            if offer_text then note("Better than hash with no setup: " .. offer_text) end
             result = {
                 adapter = "hash",
                 model   = "hash",
@@ -215,7 +240,8 @@ function M.decide(profile)
                 gguf_hint = "install LuaJIT, then `memo gguf install` (prebuilt runtime) or a C toolchain + cmake + git (to build it) for the recommended in-process GGUF embedder"
             end
             note("No working embedder on this host: no set-up in-process GGUF embedder and no running "
-                .. "Ollama / TEI answering embeddings. Options: " .. gguf_hint
+                .. "Ollama / TEI answering embeddings. Options: " .. (offer_text and (offer_text .. "; ") or "")
+                .. gguf_hint
                 .. "; start Ollama (`ollama pull nomic-embed-text`) or a TEI sidecar; "
                 .. "or re-run with --allow-hash for FTS-only mode.")
             return nil, table.concat(rationale, "\n")
@@ -224,6 +250,7 @@ function M.decide(profile)
 
     result.rationale = rationale
     result.gguf_upgrade = gguf_upgrade or nil
+    result.static_offer = offer or nil   -- (an offer exists only when hash is the pick)
     return result, nil
 end
 

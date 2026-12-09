@@ -39,7 +39,7 @@
 --       --out eval/results/membench_tei_bge-m3_v032.json
 --
 -- Flags:
---   --embedder hash|ollama|tei|openai|gguf
+--   --embedder hash|static|ollama|tei|openai|gguf
 --   --n N              limit to N questions (smoke test)
 --   --k-max N          retrieve top-N per question (default 20)
 --   --cats cat1,cat2   run only these categories (comma-separated)
@@ -126,44 +126,7 @@ local setup_opts = {
     default_scope    = args.scope_prefix .. ":" .. args.embedder .. (args.patterns and ":p" or ""),
 }
 
-if args.embedder == "hash" then
-    setup_opts.embedder_local = "hash"
-    setup_opts.embed_dim      = 384
-elseif args.embedder == "ollama" then
-    setup_opts.embedder_url     = os.getenv("OLLAMA_URL")
-        or "http://127.0.0.1:11434/api/embeddings"
-    setup_opts.embedder_adapter = "ollama"
-    setup_opts.embedder_model   = os.getenv("OLLAMA_MODEL") or "nomic-embed-text"
-    setup_opts.embed_dim        = tonumber(os.getenv("OLLAMA_DIM") or "768")
-elseif args.embedder == "tei" then
-    setup_opts.embedder_url     = os.getenv("TEI_URL")
-        or "http://127.0.0.1:8081/embed"
-    setup_opts.embedder_adapter = "tei"
-    setup_opts.embedder_model   = os.getenv("TEI_MODEL") or "BAAI/bge-m3"
-    setup_opts.embed_dim        = tonumber(os.getenv("TEI_DIM") or "1024")
-    setup_opts.embed_timeout_ms = tonumber(os.getenv("EMBED_TIMEOUT_MS") or "120000")
-elseif args.embedder == "openai" then
-    local key = os.getenv("OPENAI_API_KEY")
-    if not key or key == "" then
-        io.stderr:write("OPENAI_API_KEY required for --embedder openai\n"); os.exit(2)
-    end
-    setup_opts.embedder_url     = os.getenv("OPENAI_URL")
-        or "https://api.openai.com/v1/embeddings"
-    setup_opts.embedder_adapter = "openai"
-    setup_opts.embedder_model   = os.getenv("OPENAI_MODEL") or "text-embedding-3-small"
-    setup_opts.embedder_headers = { Authorization = "Bearer " .. key }
-    setup_opts.embed_dim        = tonumber(os.getenv("OPENAI_DIM") or "1536")
-elseif args.embedder == "gguf" then
-    -- In-process GGUF embedder (EmbeddingGemma via LuaJIT FFI), as the other runners.
-    setup_opts.embedder_local = "gguf_ffi"
-    setup_opts.embedder_model = os.getenv("MEMO_GGUF_MODEL")
-        or (os.getenv("HOME") .. "/models/embeddinggemma-300M-Q8_0.gguf")
-    setup_opts.embed_dim      = tonumber(os.getenv("MEMO_GGUF_DIM") or "768")
-else
-    io.stderr:write("unknown --embedder: " .. tostring(args.embedder) .. "\n"); os.exit(2)
-end
-
-setup_opts.embed_prompts = os.getenv("EMBED_PROMPTS")   -- none | auto | JSON (luamemo.embed)
+require("eval.lib").runner_setup(setup_opts, args)   -- (embedder and prompts, shared by the runners)
 memory.setup(setup_opts)
 
 -- ---------------------------------------------------------------------------

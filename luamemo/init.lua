@@ -79,7 +79,9 @@ function M.setup(opts)
     local probe_ok, probe_err = M._init_embedder(M.config)
     if not probe_ok then
         error("setup() " .. probe_err ..
-            "\n  Check MEMO_EMBEDDER_URL / MEMO_EMBEDDER_MODEL / network access (memo ping --embedder)." ..
+            (M.config.embedder_local
+                and "\n  Check the in-process embedder's model (memo doctor; memo model status / memo gguf status)."
+                or "\n  Check MEMO_EMBEDDER_URL / MEMO_EMBEDDER_MODEL / network access (memo ping --embedder).") ..
             "\n  To start without checking it: MEMO_SKIP_EMBED_PROBE=true.")
     end
     _state.ok     = true
@@ -104,14 +106,10 @@ function M._init_embedder(config)
     if config.skip_embed_probe or config.embedder_local == "hash" then
         return true
     end
+    -- (a vector of another size than MEMO_EMBED_DIM fails here too: embed names the setting to change)
     local dim, err = embed.probe()
     if not dim then
         return false, "embed probe failed: " .. tostring(err)
-    end
-    if dim ~= config.embed_dim then
-        return false, ("embed_dim mismatch: MEMO_EMBED_DIM is %d, the embedder returns %d." ..
-            "  Set it to match: memo config set MEMO_EMBED_DIM %d")
-            :format(config.embed_dim, dim, dim)
     end
     return true
 end

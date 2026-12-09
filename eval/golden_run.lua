@@ -14,6 +14,9 @@
 --       while MRR uses all k ranks) are written in rank order by their sha. SPEC:
 --         hash                                 the zero-config embedder
 --         gguf:PATH:DIM[:auto|none]            a GGUF model through luamemo's own embedder (prompts: default none)
+--         static:DIR[:nocap]                   a Model2Vec folder (or a model luamemo lists, installed) through
+--                                              luamemo's static embedder, as a project runs it (MEMO_EMBEDDER=static,
+--                                              Model2Vec's 512-token cut); nocap: every token (an experiment)
 --         spike:static:DIR | spike:bert:DIR[:chunk]    the spike's Lua models; --spike-dir (default $GOLDEN_SPIKE_DIR,
 --                                              else .) holds its code, SPIKE_DIR names the directory of its kernels
 --   luajit eval/golden_run.lua report --labels FILE --db REAL.db --baseline NAME BASELINE_RANKS.json RANKS.json […]
@@ -30,6 +33,7 @@
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
 local G = require("eval.golden")
+local lib = require("eval.lib")
 local util = require("luamemo.util")
 
 local M = {}
@@ -38,29 +42,32 @@ local USAGE, FAIL = 2, 1
 -- ---------------------------------------------------------------------------
 -- rank
 -- ---------------------------------------------------------------------------
---- "hash" | "gguf:PATH:DIM[:prompts]" | "spike:static:DIR" | "spike:bert:DIR[:chunk]" → { kind, … } or nil, why.
-function M.parse_spec(spec)
-    if spec == "hash" then return { kind = "hash" } end
-    local kind, rest = spec:match("^(%a+):(.+)$")
-    if kind == "gguf" then
-        local path, dim, prompts = rest:match("^(.-):(%d+):?(%a*)$")
-        if not path or path == "" then return nil, "gguf spec wants gguf:PATH:DIM[:auto|none], got " .. spec end
-        if prompts ~= "" and prompts ~= "auto" and prompts ~= "none" then return nil, "prompts must be auto or none" end
-        return { kind = "gguf", path = path, dim = tonumber(dim), prompts = prompts ~= "" and prompts or "none" }
-    elseif kind == "spike" then
-        local sub, remainder = rest:match("^(%a+):(.+)$")
-        if sub ~= "static" and sub ~= "bert" then return nil, "spike spec wants spike:static:DIR or spike:bert:DIR[:chunk]" end
-        local dir, flag = remainder:match("^(.*):(%a+)$")
-        if not dir then dir, flag = remainder, "" end
-        if flag ~= "" and flag ~= "chunk" then return nil, "the only flag of a spike spec is chunk" end
-        if dir == "" then return nil, "spike spec wants a model directory" end
-        return { kind = "spike", model = sub, dir = dir, chunk = flag == "chunk" }
+--- The SPEC grammar (eval/lib.lua, shared with eval/nn/sentiment_head.lua) → { kind, … } or nil, why.
+M.parse_spec = lib.parse_spec
+
+--- Put a model that luamemo's settings can't name yet behind luamemo's gguf_ffi slot (no change to the repo): `embed`
+--- turns text into a vector, `dim` is its size. → dim
+local function inject(embed, dim)
+    package.preload["luamemo.embedders.gguf_ffi"] = function()
+        return {
+            embed = function(text) return embed(text or "") end,
+            dim = function() return dim end,
+            reset = function() end,
+            selftest = function() return true end,
+        }
     end
-    return nil, "unknown embedder spec: " .. spec
+    return dim
 end
 
---- Put a spike model behind luamemo's gguf_ffi slot (no change to the repo), as the spike's injector does. The model
---- is built once, here; a failure stops the run before anything is written.
+--- An injected model's place in setup (the gguf_ffi slot, at its own size) → setup | nil, why.
+local function injected(setup, dim, err)
+    if not dim then return nil, err end
+    setup.embedder_local, setup.embed_dim, setup.embedder_model = "gguf_ffi", dim, "unused"
+    return setup
+end
+
+--- A spike model, as the spike's injector does. The model is built once, here; a failure stops the run before
+--- anything is written.
 local function inject_spike(parsed, spike_dir)
     package.path = spike_dir .. "/?.lua;" .. package.path
     local ok, spk = pcall(require, "spk")
@@ -69,18 +76,17 @@ local function inject_spike(parsed, spike_dir)
         return parsed.model == "static" and spk.static(parsed.dir) or spk.bert(parsed.dir, { kernel = "so" })
     end)
     if not built then return nil, "the spike model did not load: " .. tostring(model) end
-    package.preload["luamemo.embedders.gguf_ffi"] = function()
-        return {
-            embed = function(text)
-                if parsed.chunk and model.encode_chunked then return model.encode_chunked(text or "") end
-                return model.encode(text or "")
-            end,
-            dim = function() return model.dim end,
-            reset = function() end,
-            selftest = function() return true end,
-        }
-    end
-    return model.dim
+    return inject(function(text)
+        if parsed.chunk and model.encode_chunked then return model.encode_chunked(text) end
+        return model.encode(text)
+    end, model.dim)
+end
+
+--- luamemo.embedders.static without its token cut (plan Phase 5.3's experiment: no setting names that).
+local function inject_static_nocap(parsed)
+    local model, err = require("luamemo.embedders.static").load(parsed.dir, { max_tokens = 0 })
+    if not model then return nil, err end
+    return inject(function(text) return model:embed(text) end, model.dim)
 end
 
 --- A fresh, private place for the scratch database: <data dir>/eval-data/scratch/rank-<unique> (0700).
@@ -120,15 +126,15 @@ function M.rank(opts)
     local setup = {}
     for k, v in pairs(opts.setup or {}) do setup[k] = v end
     setup.db, setup.skip_embed_probe, setup.embed_prompts = scratch, true, "none"
-    if parsed.kind == "hash" then setup.embedder_local = "hash"; setup.embed_dim = 384
-    elseif parsed.kind == "gguf" then
-        setup.embedder_local = "gguf_ffi"; setup.embed_dim = parsed.dim; setup.embedder_model = parsed.path
-        setup.embed_prompts = parsed.prompts
-    else
-        local dim, err = inject_spike(parsed, opts.spike_dir or os.getenv("GOLDEN_SPIKE_DIR") or ".")
-        if not dim then remove_scratch(dir, scratch); return nil, FAIL, err end
-        setup.embedder_local = "gguf_ffi"; setup.embed_dim = dim; setup.embedder_model = "unused"
+    local placed, err
+    if parsed.kind == "spike" then
+        placed, err = injected(setup, inject_spike(parsed, opts.spike_dir or os.getenv("GOLDEN_SPIKE_DIR") or "."))
+    elseif parsed.kind == "static" and parsed.nocap then
+        placed, err = injected(setup, inject_static_nocap(parsed))
+    else   -- hash, gguf, static: luamemo's own embedders, as a project runs them
+        placed, err = lib.spec_setup(parsed, setup)
     end
+    if not placed then remove_scratch(dir, scratch); return nil, FAIL, err end
 
     local k = opts.k or 20
     local ok, out, why = pcall(function()

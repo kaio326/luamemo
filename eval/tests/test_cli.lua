@@ -354,6 +354,96 @@ check("MEMO_DB from ~/.luamemorc: the project still gets its own, and the note n
 os.execute(("rm -rf %q %q"):format(home, base .. "-dir"))
 end)
 
+section("calibrate: the static embedder when nothing better answers", function()
+io.write("\n--- memo calibrate: the static embedder ---\n")
+local base = os.tmpname(); os.remove(base)
+local home, bin = base .. "-home", base .. "-bin"
+os.execute(("mkdir -p %q %q"):format(home, bin))
+-- no embedding service answers here: curl (Ollama) and docker (TEI) fail, whatever this machine runs
+for _, tool in ipairs({ "curl", "docker" }) do
+    H.write_file(bin .. "/" .. tool, "#!/bin/sh\nexit 1\n")
+    os.execute(("chmod +x %q"):format(bin .. "/" .. tool))
+end
+local function cal(proj, extra)
+    os.execute(("mkdir -p %q"):format(proj))
+    local env = ("env -u MEMO_DB -u MEMO_EMBEDDER -u MEMO_STATIC_MODEL PATH=%q HOME=%q XDG_CONFIG_HOME=%q "
+        .. "XDG_DATA_HOME=%q MEMO_PROJECT= MEMO_LUA=%q LUA_PATH=%q %s"):format(bin .. ":" .. os.getenv("PATH"), home,
+        home .. "/.config", home .. "/.local/share", LUA_ABS, REPO_PATH, extra or "")
+    return sh(("cd %q && %s %q calibrate --no-mcp --no-plugin --no-agent --no-git --no-comments </dev/null")
+        :format(proj, env, REPO .. "/cli/memo"))
+end
+local p1 = base .. "-p1"
+local out = cal(p1)
+local rc1 = H.slurp(p1 .. "/.luamemorc") or ""
+check("not installed: the probe says so, and calibrate offers it with its size",
+    out:find("Static: not set up — potion-base-8M: not installed", 1, true) ~= nil
+    and out:find("Static embedder: potion-base-8M (29.5 MB) runs in pure Lua", 1, true) ~= nil, out:sub(1, 2000))
+check("… asked first: nothing is downloaded without an answer (non-interactive: skipped), hash is recorded",
+    out:find("Download and install it? [y/N] (non-interactive: skipping)", 1, true) ~= nil
+    and H.rc_get(rc1, "MEMO_EMBEDDER") == "hash" and H.rc_get(rc1, "MEMO_STATIC_MODEL") == nil
+    and select(2, sh(("test -e %q"):format(home .. "/.local/share/luamemo/models"))) ~= 0, rc1)
+local model = H.static_model(base .. "-model")
+local p2 = base .. "-p2"
+out = cal(p2, "MEMO_STATIC_MODEL=" .. q(model))
+local rc2 = H.slurp(p2 .. "/.luamemorc") or ""
+check("a static model that answers: picked, and recorded — the embedder, the model by name, its dimension",
+    out:find("Static: ready", 1, true) ~= nil and H.rc_get(rc2, "MEMO_EMBEDDER") == "static"
+    and H.rc_get(rc2, "MEMO_STATIC_MODEL") == model and H.rc_get(rc2, "MEMO_EMBED_DIM") == tostring(H.STATIC.DIM)
+    and not out:find("Static embedder: ", 1, true), rc2 .. "\n" .. out:sub(1, 1500))
+-- The offer answered. A models release of the test's own (file://, H.models_release), whose default static model is
+-- a small working one; curl answers file:// (the download) and nothing else (no embedding service here either).
+if not (sh("command -v script")):find("script", 1, true) then
+    io.write("[INFO] `script` (util-linux) not found — the offer's answers skipped\n")
+else
+    local util = require("luamemo.util")
+    local rel, bin2 = base .. "-release", base .. "-bin2"
+    os.execute(("mkdir -p %q"):format(bin2))
+    local real_curl = (sh("command -v curl")):match("[^\n]+")
+    H.write_file(bin2 .. "/curl", ("#!/bin/sh\ncase \"$*\" in *file://*) exec %s \"$@\" ;; esac\nexit 1\n"):format(q(real_curl)))
+    H.write_file(bin2 .. "/docker", "#!/bin/sh\nexit 1\n")
+    os.execute(("chmod +x %q %q"):format(bin2 .. "/curl", bin2 .. "/docker"))
+    local entry, repo_url = H.models_fixture(model, rel)
+    local init = H.models_release(base .. "-init.lua", entry, repo_url, { default = true })
+    local function answered(proj, flags)
+        os.execute(("mkdir -p %q"):format(proj))
+        local env = ("env -u MEMO_DB -u MEMO_EMBEDDER -u MEMO_STATIC_MODEL PATH=%q HOME=%q XDG_CONFIG_HOME=%q "
+            .. "XDG_DATA_HOME=%q MEMO_PROJECT= MEMO_LUA=%q LUA_PATH=%q %s"):format(bin2 .. ":" .. os.getenv("PATH"), home,
+            home .. "/.config", home .. "/.local/share", LUA_ABS, REPO_PATH, init)
+        local cmd = ("cd %q && %s %q calibrate --no-mcp --no-plugin --no-agent --no-git --no-comments %s")
+            :format(proj, env, REPO .. "/cli/memo", flags or "")
+        return sh(("printf 'y\\nn\\nn\\nn\\nn\\nn\\n' | %s"):format(H.pty(cmd)))
+    end
+    local installed_dir = home .. "/.local/share/luamemo/models/tiny-model-ab12cd3"
+    for _, flags in ipairs({ "--dry-run", "--keep-embedder" }) do
+        local p = base .. "-p" .. flags
+        out = answered(p, flags)
+        check(flags .. ": no offer, nothing downloaded", not out:find("Static embedder: ", 1, true)
+            and not util.is_dir(installed_dir), out:sub(1, 1500))
+    end
+    local p3 = base .. "-p3"
+    out = answered(p3)
+    local rc3 = H.slurp(p3 .. "/.luamemorc") or ""
+    check("yes: installed through memo model install --quiet (the download and its result, no switch text)",
+        out:find("Static embedder: tiny-model", 1, true) ~= nil and out:find("downloading file://", 1, true) ~= nil
+        and out:find("installed, checksums match: " .. installed_dir, 1, true) ~= nil
+        and not out:find("To use it in a project", 1, true), out:sub(1, 2500))
+    check("… then the probe runs again and finds it: the project is set up with it", H.rc_get(rc3, "MEMO_EMBEDDER") == "static"
+        and H.rc_get(rc3, "MEMO_STATIC_MODEL") == "tiny-model" and H.rc_get(rc3, "MEMO_EMBED_DIM") == tostring(H.STATIC.DIM),
+        rc3 .. "\n" .. out:sub(1, 2500))
+    -- the download fails (the release is gone, nothing installed): said, and hash stands
+    os.execute(("rm -rf %q %q"):format(installed_dir, rel .. "/releases"))
+    local p4 = base .. "-p4"
+    out = answered(p4)
+    local rc4 = H.slurp(p4 .. "/.luamemorc") or ""
+    check("yes, but the download fails: \"Not installed\", the reason said, hash recorded",
+        out:find("Not installed — the recommendation above stands", 1, true) ~= nil
+        and out:find("download failed", 1, true) ~= nil and H.rc_get(rc4, "MEMO_EMBEDDER") == "hash", rc4 .. "\n" .. out:sub(1, 2500))
+    os.execute(("rm -rf %q %q %q %q %q %q"):format(rel, bin2, p3, p4, base .. "-p--dry-run", base .. "-p--keep-embedder"))
+    os.remove(base .. "-init.lua")
+end
+os.execute(("rm -rf %q %q %q %q %q"):format(home, bin, p1, p2, base .. "-model"))
+end)
+
 section("calibrate: the generic MCP entries", function()
 io.write("\n--- memo calibrate: MCP client configs ---\n")
 if not (sh("command -v script")):find("script", 1, true) then

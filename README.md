@@ -111,7 +111,8 @@ bundled), [universal-ctags](https://github.com/universal-ctags/ctags) (code-map
 symbols for languages beyond Lua, Python and JS/TS), and for the in-process GGUF
 embedder either nothing (`memo gguf install` downloads the release's prebuilt runtime
 for Linux x86_64 and macOS arm64, checked against a checksum the rock ships) or a C
-toolchain + cmake to build it (`gguf/build.sh`).
+toolchain + cmake to build it (`gguf/build.sh`). The static embedder needs only its
+model: `memo model install` (29.5 MB, checked the same way).
 
 | System | Packages |
 |---|---|
@@ -160,7 +161,7 @@ versions: [mcp/README.md](mcp/README.md).
 | [USAGE.md](USAGE.md) | where your data lives, backups, how memory stays tidy, every `memo` command, settings, the codebase map |
 | [mcp/README.md](mcp/README.md) | the MCP server: each client's setup, the tools, the protocol |
 | [HOOKS.md](HOOKS.md) | Claude Code hooks and `memo agent install`, the VS Code plugin |
-| [EMBEDDERS.md](EMBEDDERS.md) | choosing and switching embedders (hash, in-process GGUF, Ollama, TEI, hosted APIs) |
+| [EMBEDDERS.md](EMBEDDERS.md) | choosing and switching embedders (hash, static, in-process GGUF, Ollama, TEI, hosted APIs) |
 | [RETRIEVAL_TUNING.md](RETRIEVAL_TUNING.md) | how a search ranks, and the levers that improve it |
 | [LEARNING.md](LEARNING.md) | learning from use: the usage log, signals, the learned reranker |
 | [KG.md](KG.md) | the knowledge graph: facts with validity windows |
@@ -174,8 +175,11 @@ versions: [mcp/README.md](mcp/README.md).
 **Security in short:** memories stay in files only you can read (0700 / 0600), and
 luamemo connects only where you point it — no telemetry. A project's `.luamemorc` that
 memo didn't write is ignored until you trust it (`memo config trust`). HTTPS is always
-verified and redirects are never followed. The codebase map never stores credential
-files. Bulk deletes over MCP need a confirmation token. Team memory stays on your LAN
+verified; luamemo's HTTP calls never follow a redirect, and a download it checks against
+a SHA-256 follows only HTTPS ones. Model weights are data: a model luamemo
+lists comes from its own GitHub releases, checked against a SHA-256 the install ships,
+and any model file is read by a parser that checks every size and offset before using
+it. The codebase map never stores credential files. Bulk deletes over MCP need a confirmation token. Team memory stays on your LAN
 or VPN, key-paired and end-to-end encrypted.
 
 ---
@@ -186,16 +190,17 @@ Does the memory that answers the question come back in the top k? Measured with
 `memo eval run` on four public conversational-memory benchmarks and a project-specific
 one (retrieval only; no generated answers are scored). R@1 / R@5 / R@10, luamemo 0.5.2
 in October 2026 — ConvoMem re-measured in November 2026 with the unreleased code after
-0.5.4, in which a period that is still running ranks the newest first:
+0.5.4, in which a period that is still running ranks the newest first; static, and hash's
+LoCoMo, MemBench and LongMemEval `_s` (its search blend became 0.5 / 0.5), in December 2026:
 
-| Benchmark | hash (pure Lua) | EmbeddingGemma-300M (in-process GGUF) | nomic-embed-text (Ollama) | bge-m3 (TEI) |
-|---|---|---|---|---|
-| Project personalization (36 questions) | 58.3 / 88.9 / 94.4 | 94.4 / 100 / 100 | 80.6 / 100 / 100 | 94.4 / 100 / 100 |
-| LongMemEval, oracle (500) | 100 / 100 / 100 | 100 / 100 / 100 | 100 / 100 / 100 | 100 / 100 / 100 |
-| LoCoMo (1,986) | 45.3 / 68.9 / 82.6 | 59.0 / 84.6 / 93.1 | 53.2 / 79.3 / 88.4 | 58.5 / 84.6 / 92.3 |
-| ConvoMem (2,478) | 82.9 / 96.5 / 96.5 | 91.8 / 96.5 / 96.5 | 90.9 / 96.5 / 96.5 | 92.5 / 96.5 / 96.5 |
-| MemBench (8,500) | 42.7 / 73.0 / 83.8 | not measured | not measured | not measured |
-| LongMemEval `_s` (500) | 54.2 / 73.6 / 83.4 | not measured | not measured | not measured |
+| Benchmark | hash (pure Lua) | static, potion-base-8M (pure Lua) | EmbeddingGemma-300M (in-process GGUF) | nomic-embed-text (Ollama) | bge-m3 (TEI) |
+|---|---|---|---|---|---|
+| Project personalization (36 questions) | 58.3 / 88.9 / 94.4 | 61.1 / 80.6 / 94.4 | 94.4 / 100 / 100 | 80.6 / 100 / 100 | 94.4 / 100 / 100 |
+| LongMemEval, oracle (500) | 100 / 100 / 100 | 100 / 100 / 100 | 100 / 100 / 100 | 100 / 100 / 100 | 100 / 100 / 100 |
+| LoCoMo (1,986) | 45.7 / 69.0 / 82.6 | 49.1 / 73.7 / 84.5 | 59.0 / 84.6 / 93.1 | 53.2 / 79.3 / 88.4 | 58.5 / 84.6 / 92.3 |
+| ConvoMem (2,478) | 82.9 / 96.5 / 96.5 | 82.4 / 96.5 / 96.5 | 91.8 / 96.5 / 96.5 | 90.9 / 96.5 / 96.5 | 92.5 / 96.5 / 96.5 |
+| MemBench (8,500) | 42.8 / 73.0 / 83.8 | 51.7 / 81.2 / 89.7 | not measured | not measured | not measured |
+| LongMemEval `_s` (500) | 55.2 / 73.6 / 83.4 | 72.6 / 91.0 / 94.4 | not measured | not measured | not measured |
 
 - **The embedder is the dominant lever.** EmbeddingGemma, which runs in-process with
   no service, comes within a point of bge-m3's R@1 and cuts LoCoMo's miss rate (the
@@ -218,7 +223,7 @@ standard`): [eval/README.md](eval/README.md).
   MCP client ──stdio──▶ memo mcp ──▶ mcp/server.lua ─┐
                                                      ├─▶ luamemo (Lua) ──FFI──▶ SQLite file (WAL)
   you / hooks ────────▶ memo (bash) ─────────────────┘        │        └─FFI──▶ libsodium
-                                                              └──▶ embedder: in-process (hash, GGUF) or HTTP
+                                                              └──▶ embedder: in-process (hash, static, GGUF) or HTTP
   org central ◀──encrypted channel (LAN/VPN)──▶ memo serve
 ```
 
@@ -259,4 +264,6 @@ team agreed on. Ideas and collaboration are welcome in
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). What comes from others' work — a Unicode table, a JSON module — and what luamemo
+downloads on request (the models it lists, the GGUF runtime, the benchmark datasets):
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -34,11 +34,12 @@ end
 -- The .luamemorc keys that select the embedder (one embedding space per database:
 -- a project joining an org database takes that database's values).
 M.EMBED_KEYS = { "MEMO_EMBEDDER", "MEMO_EMBEDDER_URL", "MEMO_EMBEDDER_ADAPTER", "MEMO_EMBEDDER_MODEL",
-                 "MEMO_GGUF_MODEL", "MEMO_EMBED_DIM", "MEMO_EMBED_MAX_CHARS", "MEMO_EMBED_PROMPTS" }
+                 "MEMO_GGUF_MODEL", "MEMO_STATIC_MODEL", "MEMO_EMBED_DIM", "MEMO_EMBED_MAX_CHARS",
+                 "MEMO_EMBED_PROMPTS" }
 
 -- The embedder rules, on a config holding the settings: an HTTP embedder
 -- (MEMO_EMBEDDER_URL) takes priority; otherwise the in-process one MEMO_EMBEDDER names,
--- default hash — gguf_ffi with its model file from MEMO_GGUF_MODEL.
+-- default hash — gguf_ffi with its model file from MEMO_GGUF_MODEL (static reads MEMO_STATIC_MODEL itself).
 local function embedder(cfg)
     if cfg.embedder_url then
         cfg.embedder_local = nil
@@ -67,7 +68,7 @@ function M.embed_config(map)
     local all = require("luamemo.settings").from_env(function(k) return map[k] end)
     local cfg = {}
     for _, k in ipairs({ "embedder_local", "embedder_url", "embedder_adapter", "embedder_model", "gguf_model",
-                         "embed_dim", "embed_max_chars", "embed_prompts" }) do
+                         "static_model", "embed_dim", "embed_max_chars", "embed_prompts" }) do
         cfg[k] = all[k]
     end
     return embedder(cfg)
