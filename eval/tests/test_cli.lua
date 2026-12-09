@@ -411,7 +411,9 @@ else
             home .. "/.config", home .. "/.local/share", LUA_ABS, REPO_PATH, init)
         local cmd = ("cd %q && %s %q calibrate --no-mcp --no-plugin --no-agent --no-git --no-comments %s")
             :format(proj, env, REPO .. "/cli/memo", flags or "")
-        return sh(("printf 'y\\nn\\nn\\nn\\nn\\nn\\n' | %s"):format(H.pty(cmd)))
+        -- ("y" once the offer is on the screen, "n" to anything after it; with --dry-run / --keep-embedder there is
+        -- no offer: the answers are typed after the wait, which a short one keeps short)
+        return (H.pty_answer(cmd, "memo model status: its licence and source)", "y\nn\nn\nn\nn\nn\n", flags and 3 or nil))
     end
     local installed_dir = home .. "/.local/share/luamemo/models/tiny-model-ab12cd3"
     for _, flags in ipairs({ "--dry-run", "--keep-embedder" }) do

@@ -318,6 +318,21 @@ function H.pty(cmd)
     return ("script -qec %s /dev/null"):format(q(cmd))
 end
 
+--- cmd on a terminal (H.pty) answered the way a person answers: `answers` (e.g. "y\nn\n") are typed only once `prompt`
+--- (plain text) is on the screen. Answers piped in from the start sit in the terminal's input before the command
+--- asks — anything it starts first that reads stdin can take them (seen on macOS: calibrate's offer then read
+--- the next answer, not the "y" meant for it). Waits at most `wait_s` seconds (default 120) for the prompt; without
+--- it the answers are typed anyway (the test then sees what the command did). → output, exit code (as H.sh)
+function H.pty_answer(cmd, prompt, answers, wait_s)
+    local q = require("luamemo.util").shell_quote
+    local screen = os.tmpname()
+    local typist = ("n=0; until grep -qF -- %s %s 2>/dev/null; do n=$((n+1)); [ $n -gt %d ] && break; sleep 0.2; done; "
+        .. "printf %%s %s"):format(q(prompt), q(screen), math.floor((wait_s or 120) * 5), q(answers))
+    local out, code = H.sh(("{ %s; } | %s | tee %s"):format(typist, H.pty(cmd), q(screen)))
+    os.remove(screen)
+    return out, code
+end
+
 --- A project's .luamemorc a test wrote by hand is used only once trusted (luamemo uses
 --- one memo wrote or its user trusted): trust it as it is, as `memo config trust` would
 --- — in this process's trust list (XDG_CONFIG_HOME, or MEMO_FEDERATION_DIR when given).

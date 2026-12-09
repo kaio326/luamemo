@@ -109,8 +109,29 @@ section("a hostile or broken file: nil and a reason, never a crash", function()
     refused("a fractional dimension", write_st("frac", t({ ["w.x"] = { dtype = "U8", shape = { 1.5 }, data_offsets = { 0, 1 } } }), DATA), "not a whole number")
     refused("a fractional offset", write_st("frac_off", t({ ["w.x"] = { dtype = "U8", shape = { 1 }, data_offsets = { 0.5, 1.5 } } }), DATA), "not whole numbers")
     refused("a negative offset", write_st("neg_off", t({ ["w.x"] = { dtype = "U8", shape = { 1 }, data_offsets = { -1, 0 } } }), DATA), "not whole numbers")
-    refused("NaN in the JSON", write_st("nan", '{"w.x": {"dtype": "U8", "shape": [1], "data_offsets": [NaN, 1]}}', DATA), "not whole numbers")
-    refused("Infinity in the JSON", write_st("inf", '{"w.x": {"dtype": "U8", "shape": [Infinity], "data_offsets": [0, 1]}}', DATA), "not a whole number")
+    -- NaN / Infinity written in the header: refused whichever JSON library luamemo.json uses — lua-cjson reads them
+    -- as numbers (the number check refuses them), dkjson refuses them as JSON (not a JSON object)
+    local function refused_either(label, p, want)
+        local ok, w, err = pcall(st.open, p)
+        check(label .. ": refused (" .. want .. ", or not JSON to this decoder)", ok and w == nil and type(err) == "string"
+            and (err:find(want, 1, true) ~= nil or err:find("not a JSON object", 1, true) ~= nil),
+            ok and tostring(err) or ("raised: " .. tostring(w)))
+    end
+    refused_either("NaN in the JSON", write_st("nan", '{"w.x": {"dtype": "U8", "shape": [1], "data_offsets": [NaN, 1]}}', DATA), "not whole numbers")
+    refused_either("Infinity in the JSON", write_st("inf", '{"w.x": {"dtype": "U8", "shape": [Infinity], "data_offsets": [0, 1]}}', DATA), "not a whole number")
+    -- … and the number check itself, on every machine: a decoder that hands over NaN / ±Infinity (as lua-cjson does)
+    local json_mod = require("luamemo.json")
+    local valid = write_st("decoded", valid_header(), DATA)
+    for label, tensor in pairs({
+        ["a NaN offset"] = { { dtype = "U8", shape = { 1 }, data_offsets = { 0 / 0, 1 } }, "not whole numbers" },
+        ["an infinite offset"] = { { dtype = "U8", shape = { 1 }, data_offsets = { 0, math.huge } }, "not whole numbers" },
+        ["a NaN dimension"] = { { dtype = "U8", shape = { 0 / 0 }, data_offsets = { 0, 1 } }, "not a whole number" },
+        ["an infinite dimension"] = { { dtype = "U8", shape = { math.huge }, data_offsets = { 0, 1 } }, "not a whole number" },
+        ["a -Infinity dimension"] = { { dtype = "U8", shape = { -math.huge }, data_offsets = { 0, 1 } }, "not a whole number" },
+    }) do
+        H.with(json_mod, "decode", function() return { ["w.x"] = tensor[1] } end, refused,
+            label .. " as the decoder gives it", valid, tensor[2])
+    end
     refused("null in a shape", write_st("null", '{"w.x": {"dtype": "U8", "shape": [null], "data_offsets": [0, 1]}}', DATA), "not a whole number")
     refused("a number past 2^53 (rounded by the decoder)", write_st("big", '{"w.x": {"dtype": "U8", "shape": [0], "data_offsets": [9007199254740993, 9007199254740993]}}', DATA), "not whole numbers")
     refused("a shape that is not a list", write_st("shape_obj", t({ ["w.x"] = { dtype = "U8", shape = { a = 1 }, data_offsets = { 0, 1 } } }), DATA), "shape is not a list")
