@@ -262,8 +262,9 @@ local function block(path)
 end
 local canon = block("mcp/instructions.md")
 check("mcp/instructions.md holds the core-rules block", canon ~= nil and #canon > 200)
-check("… and it says luamemo is the only memory store, and that a standing rule is stored for the agent (Phase 23.4)",
-    canon ~= nil and canon:find("**One store:**", 1, true) ~= nil and canon:find("a standing rule no memory\n  holds is stored for you", 1, true) ~= nil)
+check("… and it says luamemo is the only memory store, and that a new standing rule is the agent's to save (plan Phase 1.4)",
+    canon ~= nil and canon:find("**One store:**", 1, true) ~= nil
+        and canon:find("a new standing rule is yours\n  to save with `memory_write`", 1, true) ~= nil)
 for _, path in ipairs({ "skills/session-memory/SKILL.md", "agents/luamemo.agent.md" }) do
     local b = block(path)
     check(path .. ": the same block, word for word", canon ~= nil and b == canon,

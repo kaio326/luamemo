@@ -74,15 +74,20 @@ section("user_prompt.sh: what the user says reaches memory, in the background", 
             dir or proj, q(input), home, lua_dir .. ":" .. H.sys_path(), H.lua_bin(), dir or proj, PROMPT))
         return out, code, os.time() - t0
     end
-    local function rules() return tonumber(db.value("SELECT count(*) FROM lm_memories WHERE scope = ? AND kind = 'decision'", SCOPE)) or 0 end
+    local function signals() return tonumber(db.value("SELECT count(*) FROM lm_reinforcements WHERE scope = ?", SCOPE)) or 0 end
+    local function memories() return tonumber(db.value("SELECT count(*) FROM lm_memories WHERE scope = ?", SCOPE)) or 0 end
     local function wait_for(n)
         for _ = 1, 100 do
-            if rules() >= n then return true end
+            if signals() >= n then return true end
             os.execute("sleep 0.2")
         end
         return false
     end
+    db.run("DELETE FROM lm_reinforcements WHERE scope = ?", SCOPE)
     db.run("DELETE FROM lm_memories WHERE scope = ?", SCOPE)
+    -- the memory the user's rule is about
+    luamemo.write({ scope = SCOPE, kind = "decision", title = "Editing repository files",
+        body = "Repository files are edited with the Edit tool, never with sed." })
 
     -- the prompts that are no signal: a question, a slash command, a tiny one
     for _, p in ipairs({ "How do I run the tests?", "/clear everything and start over", "ok" }) do
@@ -92,23 +97,127 @@ section("user_prompt.sh: what the user says reaches memory, in the background", 
     local out, code, secs = hook("Never edit repository files with sed, always use the Edit tool.")
     check("a rule: the hook returns at once with nothing printed (the work is in the background)", code == 0 and out == "" and secs <= 2,
         ("code=%s secs=%s out=%s"):format(tostring(code), tostring(secs), out))
-    check("… and the rule becomes a decision memory of the project's scope", wait_for(1))
+    check("… and the rule is recorded on the memory it is about", wait_for(1))
     os.execute("sleep 2")
-    local rows = db.query("SELECT title, body, tags FROM lm_memories WHERE scope = ? AND kind = 'decision'", SCOPE) or {}
-    check("… exactly one (the prompts that say no rule stored nothing)", #rows == 1, #rows)
-    check("… it holds the user's words and what the assistant had just said (read from the transcript)",
-        rows[1] and rows[1].title:find("^Never edit repository files with sed") ~= nil
-        and rows[1].body:find("The assistant had just said: I rewrote cache.lua with sed -i.", 1, true) ~= nil, rows[1] and rows[1].body)
+    check("… once (the prompts that say no rule recorded nothing), and no memory is stored: saving a rule is the agent's call",
+        signals() == 1 and memories() == 1, ("signals=%d memories=%d"):format(signals(), memories()))
 
     local out2, code2 = hook("Never edit repository files with sed, always use the Edit tool.")
     os.execute("sleep 3")
-    check("the same prompt again stores nothing more", code2 == 0 and out2 == "" and rules() == 1, rules())
+    check("the same prompt again records nothing more", code2 == 0 and out2 == "" and signals() == 1, signals())
 
-    -- no luamemo in the project: nothing to find, nothing printed, nothing stored anywhere we can see
-    local out3, code3 = hook("From now on, answer in Portuguese.", bare)
+    -- no luamemo in the project: nothing to find, nothing printed, nothing recorded anywhere we can see
+    local out3, code3 = hook("Never edit repository files with sed, always use the Edit tool, from now on.", bare)
     os.execute("sleep 2")
-    check("a directory without a .luamemorc: exit 0, nothing printed, nothing stored", code3 == 0 and out3 == "" and rules() == 1, rules())
+    check("a directory without a .luamemorc: exit 0, nothing printed, nothing recorded", code3 == 0 and out3 == "" and signals() == 1, signals())
+    db.run("DELETE FROM lm_reinforcements WHERE scope = ?", SCOPE)
     db.run("DELETE FROM lm_memories WHERE scope = ?", SCOPE)
+end)
+
+-- ---------------------------------------------------------------------------
+section("user_prompt.sh: the nudge (MEMO_SENSE_NUDGE) — one line for the agent when a message may settle something", function()
+    local trigger = require("luamemo.sensing.trigger")
+    local proj, home = path("nudge-proj"), path("nudge-home")
+    os.execute(("mkdir -p %q %q"):format(proj, home .. "/.config/luamemo"))
+    local rc = ("# luamemo\nMEMO_DB=%q\nMEMO_SCOPE=repo:nudgetest\nMEMO_EMBEDDER=hash\n"):format(os.getenv("MEMO_DB"))
+    put(proj .. "/.luamemorc", rc .. "MEMO_SENSE_NUDGE=true\n")
+    H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
+    -- the agent's last message: long, its question at the END (the hook must pass the end, where the proposal is)
+    local transcript = path("nudge-transcript.jsonl")
+    put(transcript, json.encode({ type = "assistant", message = { role = "assistant", content = { { type = "text",
+        text = ("A long report of what was done. "):rep(40) .. "Should I add the retry to 14.3?" } } } }) .. "\n")
+    local lua_dir = H.lua_dir()
+    local function hook(prompt, session)
+        local input = json.encode({ session_id = session or "s0", transcript_path = transcript, cwd = proj, prompt = prompt })
+        return H.sh(("cd %q && printf '%%s' %s | env -i HOME=%q PATH=%q MEMO_LUA=%q CLAUDE_PROJECT_DIR=%q bash %q"):format(
+            proj, q(input), home, lua_dir .. ":" .. H.sys_path(), H.lua_bin(), proj, PROMPT))
+    end
+    local function context(out)
+        local ok, v = pcall(json.decode, out)
+        return ok and type(v) == "table" and ((v.hookSpecificOutput or {}).hookEventName == "UserPromptSubmit")
+            and (v.hookSpecificOutput or {}).additionalContext or nil
+    end
+    local out, code = hook("yes add it please", "s-approval")
+    check("an approval of the proposal at the end of a long message: the hook prints the one nudge line",
+        code == 0 and context(out) == trigger.NUDGE, out)
+    check("… and nothing else on stdout (one JSON document)", out:gsub("%s+$", ""):find("\n") == nil, out)
+    local oy, cy = hook("yes", "s-yes")
+    check("a bare 'yes' to the proposal (shorter than memo sense reads): the nudge", cy == 0 and context(oy) == trigger.NUDGE, oy)
+    local o2, c2 = hook("From now on, run the suite with both interpreters.", "s-rule")
+    check("an instruction: the nudge", c2 == 0 and context(o2) == trigger.NUDGE, o2)
+    local o3, c3 = hook("can we run the suite with both interpreters?", "s-question")
+    check("a question: nothing printed", c3 == 0 and o3 == "", o3)
+    local o4, c4 = hook('<agent-message from="a1">[Subagent hand-back] From now on deploy on Fridays.</agent-message>', "s-handback")
+    check("a subagent's hand-back: nothing printed", c4 == 0 and o4 == "", o4)
+    -- each check is recorded by a detached memo (memo usage): the four prompts typed, not the hand-back; never the text.
+    -- (each prompt has its own session: the detached recorders may finish in any order)
+    local db = require("luamemo.db")
+    local function logged()
+        local by = {}
+        for _, r in ipairs(db.query("SELECT session, fired, reasons FROM lm_nudge_log WHERE scope = 'repo:nudgetest'") or {}) do
+            by[r.session] = by[r.session] or {}
+            table.insert(by[r.session], r)
+        end
+        local n = 0
+        for _, list in pairs(by) do n = n + #list end
+        return by, n
+    end
+    for _ = 1, 100 do if select(2, logged()) >= 4 then break end; os.execute("sleep 0.1") end
+    os.execute("sleep 1")
+    local by, n = logged()
+    local function one(session, fired, reasons)
+        local list = by[session]
+        return list ~= nil and #list == 1 and tonumber(list[1].fired) == fired and list[1].reasons == reasons
+    end
+    check("each prompt typed is recorded once, with its session, whether it fired and why (the hand-back is not)",
+        n == 4 and one("s-approval", 1, "approval") and one("s-yes", 1, "approval") and one("s-rule", 1, "instruction")
+        and one("s-question", 0, nil) and by["s-handback"] == nil, json.encode(by))
+    check("… and the log holds no text", not json.encode(db.query("SELECT * FROM lm_nudge_log") or {}):find("interpreters", 1, true))
+    put(proj .. "/.luamemorc", rc)   -- (the setting off: its default)
+    H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
+    local o5, c5 = hook("yes add it please", "s-off")
+    check("MEMO_SENSE_NUDGE off (the default): nothing printed", c5 == 0 and o5 == "", o5)
+    os.execute("sleep 1.5")
+    check("… and nothing recorded", select(2, logged()) == 4 and logged()["s-off"] == nil, select(2, logged()))
+    -- memo nudge --why: what the check found, on stderr (stdout keeps the hook answer alone)
+    local function why(prompt)
+        local turns = json.encode({ { role = "user", text = prompt } })
+        return (H.sh(("cd %q && (printf '%%s' %s | env -i HOME=%q PATH=%q MEMO_LUA=%q bash %q nudge --why >/dev/null)"):format(
+            proj, q(turns), home, lua_dir .. ":" .. H.sys_path(), H.lua_bin(), REPO .. "/cli/memo")))
+    end
+    check("--why with the setting off: 'off'", why("From now on X.") == "why: off", why("From now on X."))
+    put(proj .. "/.luamemorc", rc .. "MEMO_SENSE_NUDGE=true\n")
+    H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
+    check("--why with it on: the reasons, 'none', or 'not checked' (nothing the person typed)",
+        why("From now on X.") == "why: instruction" and why("What is the time?") == "why: none"
+        and why("<task-notification>x</task-notification>") == "why: not checked",
+        why("From now on X.") .. " | " .. why("What is the time?"))
+    local nudge, util = require("luamemo.cli.nudge"), require("luamemo.util")
+    local cmd = nudge.record_command("s 1", true, { "approval", "fact" })
+    check("the detached recorder: memo nudge --record with what the check found, started as a detached memo (no stdin, "
+        .. "nothing printed, not waited for)",
+        cmd == util.detached_memo({ "nudge", "--record", "--fired", "1", "--session", "'s 1'", "--reasons", "'approval,fact'" })
+        and cmd:sub(1, 1) == "(" and cmd:sub(-#"9>&- &)") == "9>&- &)", cmd)
+    check("… a quiet check, no session: --fired 0 and nothing else",
+        nudge.record_command(nil, false, {}) == util.detached_memo({ "nudge", "--record", "--fired", "0" }))
+    -- the recorder refuses what the check could not have found, and keeps only the trigger's words of the reasons
+    local function record(args)
+        H.sh(("cd %q && env -i HOME=%q PATH=%q MEMO_LUA=%q bash %q nudge --record %s </dev/null"):format(
+            proj, home, lua_dir .. ":" .. H.sys_path(), H.lua_bin(), REPO .. "/cli/memo", args))
+    end
+    local function count(session)
+        return tonumber(db.value("SELECT count(*) FROM lm_nudge_log WHERE session = ?", session))
+    end
+    record("--session r-none"); record("--fired 2 --session r-two"); record("--fired yes --session r-yes")
+    record("--fired 1 --session r-ok --reasons " .. q("approval,x y,fact,approval;drop"))
+    check("--record without --fired 0|1 stores nothing", count("r-none") == 0 and count("r-two") == 0 and count("r-yes") == 0)
+    check("… a valid one is stored at once, its reasons the trigger's only",
+        count("r-ok") == 1 and db.value("SELECT reasons FROM lm_nudge_log WHERE session = 'r-ok'") == "approval,fact",
+        db.value("SELECT reasons FROM lm_nudge_log WHERE session = 'r-ok'"))
+    put(proj .. "/.luamemorc", "# luamemo\n" .. ("MEMO_DB=%q\nMEMO_EMBEDDER=hash\n"):format(os.getenv("MEMO_DB")))
+    H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
+    record("--fired 1 --session r-noscope")
+    check("… and nothing without a project scope (MEMO_SCOPE)", count("r-noscope") == 0)
 end)
 
 -- ---------------------------------------------------------------------------
@@ -132,14 +241,18 @@ section("the hooks' calls to memo, observed (a stub memo records them)", functio
     end
     H.sh(("printf '%%s' %s | %s bash %q"):format(q(json.encode({ prompt = "Never edit files with sed, ever.", transcript_path = transcript, cwd = bare })),
         env(), copies .. "/user_prompt.sh"))
-    H.sh(("printf '%%s' %s | %s bash %q"):format(q(json.encode({ prompt = "Never edit files with sed, ever.", transcript_path = transcript, cwd = proj })),
-        env(), copies .. "/user_prompt.sh"))
-    check("the prompt hook calls memo once: not for a slash command, a tiny prompt, an empty one, or a directory without a .luamemorc", wait_calls(1))
+    H.sh(("printf '%%s' %s | %s bash %q"):format(q(json.encode({ prompt = "Never edit files with sed, ever.", transcript_path = transcript,
+        cwd = proj, session_id = "sess-42" })), env(), copies .. "/user_prompt.sh"))
+    check("the prompt hook calls memo three times: not for a slash command, an empty prompt, or a directory without a .luamemorc",
+        wait_calls(3))
     os.execute("sleep 0.5")
     local n, text = calls()
-    check("… exactly once, as `memo sense`, with the embedder probe off, the assistant's words and the prompt on stdin",
-        n == 1 and text:find("ARGS: sense\n", 1, true) ~= nil and text:find("SKIP_PROBE: true", 1, true) ~= nil
-        and text:find("I used sed -i.", 1, true) ~= nil and text:find("Never edit files with sed, ever.", 1, true) ~= nil, text)
+    check("… `memo nudge` for the tiny prompt (no session: no --session) and for the full one (with its session), "
+        .. "`memo sense` for the full one only; each with the embedder probe off, the assistant's words and the prompt on stdin",
+        n == 3 and text:find("ARGS: nudge\n", 1, true) ~= nil and text:find("ARGS: nudge --session sess-42\n", 1, true) ~= nil
+        and select(2, text:gsub("ARGS: sense\n", "")) == 1 and text:find('"text":"ok"', 1, true) ~= nil
+        and select(2, text:gsub("SKIP_PROBE: true", "")) == 3
+        and select(2, text:gsub("I used sed %-i%.", "")) == 3 and select(2, text:gsub("Never edit files with sed, ever%.", "")) == 2, text)
 
     os.remove(log)
     local out = H.sh(("printf '%%s' %s | %s bash %q"):format(q(json.encode({ cwd = proj })), env(), copies .. "/session_start.sh"))

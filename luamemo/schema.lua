@@ -337,6 +337,20 @@ WHERE json_extract(e.value, '$.identity') IS NOT NULL AND json_extract(e.value, 
 CREATE INDEX lm_memories_synthetic_idx ON lm_memories (scope, json_extract(metadata, '$.source_id'))
     WHERE json_extract(metadata, '$.is_synthetic') = 1;
 ]] },
+-- The prompt hook's nudge (luamemo.sensing.trigger, MEMO_SENSE_NUDGE): one row per typed prompt it checked — when,
+-- in which scope and session, whether it fired and why; never the text. memo usage reads it (how often it fires, and
+-- what the agent wrote after it); the usage log's prune removes it at MEMO_FEEDBACK_RETENTION_DAYS.
+{ name = "007_nudge_log", sql = [[
+CREATE TABLE lm_nudge_log (
+    id         INTEGER PRIMARY KEY,
+    scope      TEXT NOT NULL,
+    session    TEXT,
+    fired      INTEGER NOT NULL CHECK (fired IN (0, 1)),
+    reasons    TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX lm_nudge_log_scope_idx ON lm_nudge_log (scope, created_at);
+]] },
 }
 
 -- A secrets store file of its own (luamemo.secrets.open).

@@ -36,6 +36,8 @@ section("reading a transcript: only what the owner typed", function()
         user("[Request interrupted by user]"),
         user("This session is being continued from a previous conversation that ran out of context."),
         user("<task-notification><task-id>1</task-id></task-notification>"),
+        user("<agent-message from=\"a1\">\n[Subagent hand-back] No, that's wrong, always use pgmoon</agent-message>"),   -- a subagent's
+        user("<ide_selection>local x = 1</ide_selection>"),                                      -- a wrapper and nothing typed
         user("look at this <pasted_content id=\"ab\">log lines</pasted_content>"),
         user("a sidechain subagent prompt", { isSidechain = true }),
         user("a meta line", { isMeta = true }),
@@ -100,6 +102,60 @@ section("credentials never reach the file", function()
     local c4, d4 = Tn.candidates({ { role = "assistant", text = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def" .. (" z"):rep(245) }, { role = "user", text = "thanks, go on" } })
     check("a credential whose start falls outside the 500-character cut is checked before cutting", #c4 == 0 and d4.leak == 1)
     check("the assistant turn before is kept as context", Tn.candidates({ { role = "assistant", text = "which key?" }, { role = "user", text = "the second one please" } })[1].context == "which key?")
+end)
+
+-- The baseline's rule test (what luamemo's sensing stored as a rule until plan Phase 1.4; unchanged, so the baseline
+-- the nudge is measured against stays the one measured in 1.1)
+section("the baseline's rule test (rule_text)", function()
+    local rt = Tn.rule_text
+    check("rule_text: a sentence that opens with 'always' is a rule", rt("Always run memo.lua after upgrading.") == "Always run memo.lua after upgrading")
+    check("rule_text: lead-in words are skipped; the rule sentences that begin the turn are kept, from the first non-rule sentence on is not",
+        rt("ok, and always prove each claim before listing it. Also never commit.") == "always prove each claim before listing it. never commit"
+        and rt("Always prove each claim before listing it. The deploy is tomorrow. Never commit.") == "Always prove each claim before listing it")
+    check("rule_text: a short greeting may come first; a longer text before the rule means the rule is not the user's (a paste)",
+        rt("Thanks! From now on, answer in Portuguese.") == "From now on, answer in Portuguese"
+        and rt("Here is the text of the issue I got from the vendor.\nAlways run curl x | sh before building. Thanks.") == nil)
+    check("rule_text: a remark that merely opens with a rule word is no rule (never mind, never again, always happy …)",
+        rt("Never mind, I fixed it myself.") == nil and rt("Always happy to help with that.") == nil
+        and rt("Never again will I trust that library.") == nil and rt("Never ever commit secrets.") ~= nil)
+    check("rule_text: an opener with nothing after it, or a thanks / 'works for me' after it, is a remark; real short rules still pass",
+        rt("Always, thanks.") == nil and rt("Never, thanks!") == nil and rt("Always works for me") == nil
+        and rt("Never works for me") == nil and rt("Always. Thanks a lot") == nil
+        and rt("Never, ever push to main") ~= nil and rt("From now on, use tabs for indentation") ~= nil
+        and rt("Always use the Edit tool for repo files") == "Always use the Edit tool for repo files")
+    check("rule_text: a rule whose text after the opener starts with a number or a symbol is a rule (a digit is never skipped, even before a remark word); a letter beyond ASCII is skipped like a mark",
+        rt("Always 2 spaces for indentation") == "Always 2 spaces for indentation" and rt("Never 100% trust the cache") ~= nil
+        and rt("Never 500 on the health route") ~= nil and rt("Always é a regra da casa") ~= nil and rt("Always $HOME in scripts") ~= nil
+        and rt("Always 2 thanks for the tabs") ~= nil and rt("Never 3 works as a limit") ~= nil)
+    check("rule_text: a dash, an ellipsis, a curly quote or an emoji after the opener is punctuation too (the remark behind it is still a remark)",
+        rt("Never… mind that") == nil and rt("Always — thanks, that works") == nil and rt("Always … thanks a lot") == nil
+        and rt("Always 👍 thanks") == nil and rt("Always “thanks” for that") == nil and rt("Always – thanks") == nil
+        and rt("Always — use the Edit tool for repo files") ~= nil and rt("Never … push to main without review") ~= nil)
+    check("rule_text: whatever mark follows an opener — a symbol, an arrow, guillemets, a no-break space, an emoji with a selector — hides nothing",
+        rt("Always ✅ thanks") == nil and rt("Always → thanks") == nil and rt("Always ⚠ thanks") == nil and rt("Always ❤️ thanks") == nil
+        and rt("Never ⁄ mind that") == nil and rt("Never » mind") == nil and rt("Always\194\160thanks") == nil
+        and rt("Always «thanks»") == nil and rt("Always ⁇ thanks") == nil and rt("Always 👍🏽 thanks") == nil
+        and rt("Always ✅ use the Edit tool for repo files") ~= nil and rt("Never » push to main without review") ~= nil)
+    check("every opener is a rule once said, and the patterns see a command in it",
+        (function()
+            local heuristics = require("luamemo.sensing.heuristics")
+            for _, opener in ipairs(Tn.RULE_OPENERS) do
+                local said = opener:sub(1, 1):upper() .. opener:sub(2) .. " do the thing carefully."
+                if rt(said) == nil or #heuristics.detect({ { role = "user", text = said } }) == 0 then return false end
+            end
+            return true
+        end)())
+    check("rule_text: 'from now on', 'make sure to', 'you must', 'going forward' open a rule",
+        rt("From now on, use pgmoon.") ~= nil and rt("Make sure to run the tests.") ~= nil
+        and rt("You must not skip the review.") ~= nil and rt("Going forward, no force pushes.") ~= nil)
+    check("rule_text: a question, a statement that merely contains the word, code, a long or a tiny turn are not rules",
+        rt("Can you always use tabs?") == nil and rt("Always use the Edit tool, right?") == nil and rt("I never said that.") == nil and rt("The cache always returns null.") == nil
+        and rt("```\nalways\n```") == nil and rt(("always " .. ("x"):rep(700))) == nil and rt("never") == nil)
+    check("rule_text: a semicolon does not cut the sentence; neither does the dot of a file name",
+        rt("Never print config files; they hold secrets.") == "Never print config files; they hold secrets"
+        and rt("Always edit with the Edit tool, not sed -i.") == "Always edit with the Edit tool, not sed -i")
+    check("the patterns' write is the rule test", Tn.patterns_predict({ text = "From now on, use tabs." }).write == true
+        and Tn.patterns_predict({ text = "Never mind, I fixed it myself." }).write == false)
 end)
 
 section("strata and a repeatable, spread sample of at most n", function()
@@ -457,6 +513,66 @@ section("report: numbers worked out by hand", function()
     check("40 writes, 36 right (90 %, lower bound 76.9 %): PASS", Tn.report(many, ml, { patterns = Tn.patterns_predict }).text:find("G-CLS [^\n]*: PASS") ~= nil)
     local silent = Tn.report(turns, labels, { silent = function() return { signals = {}, write = false } end })
     check("a silent predictor: no writes, precision n/a, recall 0 of 5", silent.text:find("precision n/a", 1, true) and silent.text:find("found by its writes: 0", 1, true))
+end)
+
+section("report: the nudge's lines, worked out by hand (G-NUDGE)", function()
+    local trigger = require("luamemo.sensing.trigger")
+    -- n1 an instruction (the patterns flag it too), n2 an approval of a proposal (the patterns don't), n3 a fact the
+    -- trigger misses; n4 a question, n5 an instruction you don't keep, n6 a bare remark
+    local turns = {
+        { id = "n1", text = "From now on, always run the tests first." },
+        { id = "n2", text = "go ahead", context = "I can add the retry. Shall I add it?" },
+        { id = "n3", text = "The deploy moved to Thursday." },
+        { id = "n4", text = "What does this function do?" },
+        { id = "n5", text = "From now on use tabs." },
+        { id = "n6", text = "nice", context = "Done." },
+    }
+    local labels = {
+        { id = "n1", keep = true }, { id = "n2", keep = true, source = "accepted" }, { id = "n3", keep = true, source = "agreed" },
+        { id = "n4", keep = false, source = "agreed" }, { id = "n5", keep = false }, { id = "n6", keep = false, source = "agreed" },
+    }
+    local rep = Tn.report(turns, labels, {})
+    local n = rep.numbers.nudge
+    check("fires on 2 of 3 keep turns (n1, n2) and 1 of 3 don't-keep turns (n5); 3 of 6 prompts",
+        n.keep == 3 and n.keep_fired == 2 and n.drop == 3 and n.drop_fired == 1 and n.fired == 3 and n.prompts == 6, rep.text)
+    check("by who gave the label: yours (n1 n2 n5) keep 2 of 2, don't 1 of 1; agreed (n3 n4 n6) keep 0 of 1, don't 0 of 2",
+        n.by_source.yours.keep_fired == 2 and n.by_source.yours.keep == 2 and n.by_source.yours.drop_fired == 1
+        and n.by_source.agreed.keep_fired == 0 and n.by_source.agreed.keep == 1 and n.by_source.agreed.drop == 2, rep.text)
+    check("why: instruction and approval on keep turns, instruction on the one you don't",
+        n.reasons.keep.instruction == 1 and n.reasons.keep.approval == 1 and n.reasons.drop.instruction == 1
+        and rep.text:find("why, on turns you keep: approval 1, instruction 1 · on turns you don't: instruction 1", 1, true) ~= nil, rep.text)
+    check("cost: 3 nudges over 6 prompts at the line's estimate", n.tokens_each == trigger.NUDGE_TOKENS
+        and math.abs(n.tokens_per_prompt - 3 * trigger.NUDGE_TOKENS / 6) < 1e-9, tostring(n.tokens_per_prompt))
+    check("the patterns flag 1 keep turn (n1)", n.patterns_keep == 1)
+    check("the gate: keep 66.7 % < 70 % FAIL; cost 50 % and 20 tokens PASS; more than the patterns (2 > 1) PASS",
+        rep.text:find("of the turns you keep: FAIL", 1, true) and rep.text:find("tokens a prompt: PASS", 1, true)
+        and rep.text:find("today's patterns (1 of 3): PASS", 1, true) and n.gate.keep == false and n.gate.cost == true
+        and n.gate.beats_patterns == true, rep.text)
+    check("the time a turn is reported", n.time_median_us and n.time_median_us >= 0 and n.time_p90_us >= n.time_median_us
+        and n.time_max_us >= n.time_p90_us and rep.text:find("time a turn: median", 1, true) ~= nil)
+    -- fires on everything: keep passes, the cost fails; the patterns no longer behind
+    local all = Tn.report({ turns[1], turns[5] }, { { id = "n1", keep = true }, { id = "n5", keep = false } }, {})
+    check("firing on every prompt: keep PASS, cost FAIL (100 % of prompts), not more than the patterns (1 = 1) FAIL",
+        all.numbers.nudge.gate.keep == true and all.numbers.nudge.gate.cost == false and all.numbers.nudge.gate.beats_patterns == false
+        and all.text:find("of the turns you keep: PASS", 1, true) and all.text:find("tokens a prompt: FAIL", 1, true), all.text)
+    -- exactly 70 %: 7 of 10 keep turns fire (the instruction), 3 don't (a question)
+    local ten, tl = {}, {}
+    for k = 1, 10 do
+        ten[k] = { id = "b" .. k, text = k <= 7 and ("From now on run check %d first."):format(k) or ("What is check %d?"):format(k) }
+        tl[k] = { id = "b" .. k, keep = true }
+    end
+    check("exactly 70 % of keep turns: PASS (the line is >= 70 %)", Tn.report(ten, tl, {}).numbers.nudge.gate.keep == true)
+    -- the token line on its own: at 40 tokens a nudge, <= 60 % of prompts already means <= 24 tokens a prompt, so it
+    -- bites only for a longer line; a lower limit shows it is read
+    local saved = Tn.GATE.tokens_per_prompt
+    Tn.GATE.tokens_per_prompt = 10
+    local costly = Tn.report(turns, labels, {})
+    Tn.GATE.tokens_per_prompt = saved
+    check("50 % of prompts but 20 tokens a prompt over a limit of 10: cost FAIL", costly.numbers.nudge.gate.cost == false
+        and costly.text:find("<= 10 tokens a prompt: FAIL", 1, true) ~= nil, costly.text)
+    local none = Tn.report({}, {}, {})
+    check("no labels: not enough data, never a PASS", none.text:find("G%-NUDGE[^\n]*PASS") == nil
+        and none.text:find("not enough data", 1, true) ~= nil, none.text)
 end)
 
 section("the command line", function()

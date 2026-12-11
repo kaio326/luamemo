@@ -663,7 +663,7 @@ Tools.memory_digest = {
 Tools.memory_sense = {
     description = "How memory learns from use: relay the recent turns (oldest first) after the user "
         .. "corrects you, sets a standing rule or confirms something; corrections, rules and praise are "
-        .. "recorded on the memories they concern; a rule no memory holds is stored as a decision. "
+        .. "recorded on the memories they concern; a new rule is yours to save with memory_write. "
         .. "Re-sending the same turns records nothing new.",
     inputSchema = {
         type = "object",

@@ -20,13 +20,13 @@ where you left off, or ensure key decisions are not forgotten.
   repeat an older value.
 - **Write as you go:** `memory_write` after a decision (`kind="decision"`), an
   established fact (`kind="fact"`) or a plan (`kind="plan"`), with a title and a body
-  that stand on their own. Near-duplicates are merged for you; give importance 3–7
-  only to what must stay on top.
+  that stand on their own. Save what was settled, not the question that led to it.
+  Near-duplicates are merged for you; give importance 3–7 only to what must stay on top.
 - **Code:** when the brief shows a map, use `index_search` / `index_outline` before
   grepping or reading whole files — and still read a file before you edit it.
 - **Learning:** when the user corrects you, sets a standing rule or confirms
-  something, call `memory_sense` with the recent turns (a standing rule no memory
-  holds is stored for you).
+  something, call `memory_sense` with the recent turns; a new standing rule is yours
+  to save with `memory_write`.
 - **One store:** luamemo is the only place you keep memory — not also a memory
   directory or notes file of your own, which luamemo's search can't see.
 - **Secrets:** never ask for a key, token or password in the chat. The user stores
@@ -86,7 +86,7 @@ Several memories at once: `memory_write({ items = [ {…}, {…} ] })` (up to 10
 3. Call `memory_sense` with the recent turns (`[{role, text}]`, oldest first) so
    memory LEARNS from the session: it detects where the user corrected you, gave a
    standing rule, or confirmed something, and reinforces the memory each signal is
-   about (a standing rule no memory holds is stored as a decision). This is how
+   about (a new standing rule you save yourself, with `memory_write`). This is how
    retrieval improves over time — do it whenever the user
    corrects you, not only at the very end. It is idempotent, so re-relaying overlapping
    turns is safe.

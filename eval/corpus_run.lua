@@ -72,11 +72,7 @@ memory.setup(setup)
 local db = require("luamemo.db")
 local index, format = require("luamemo.index"), require("luamemo.index.format")
 
-local function percentile(t, p)
-    if #t == 0 then return nil end
-    table.sort(t)
-    return t[math.max(1, math.ceil(p / 100 * #t))]
-end
+local percentile = require("eval.lib").percentile   -- (nearest rank, p in 0..100)
 
 -- Search one query the way an agent's tool does → rows.
 local function search(q, opts)

@@ -13,8 +13,45 @@ as Qwen3.5 prompted with thinking off, as their templates do; and, after a datab
 checked backups, a hook that asks before an agent's command names a luamemo database, and a damaged database that
 says so; and, from plan Phase 5, a static embedder in pure Lua (`MEMO_EMBEDDER=static`, `memo model install`), search
 with the hash embedder weighing meaning and words equally (0.5 / 0.5, measured better than 0.7 / 0.3), and a
-`memo doctor` that reports an embedder that doesn't answer instead of stopping. The entries marked "(development)"
-or "(tests)", and the eval runners' shared helpers, are development tooling.
+`memo doctor` that reports an embedder that doesn't answer instead of stopping; and, from plan Phase 1, feedback
+sensing that reads only what a person typed, an optional one-line reminder to save when a prompt settles
+something, and no more rules stored by keyword. The entries marked "(development)" or "(tests)", and the eval runners'
+shared helpers, are development tooling.
+
+- **Added: a reminder to save, when a prompt settles something (`MEMO_SENSE_NUDGE`, off by default).** The agent
+  is the one that judges what is worth keeping, but it forgets to write. With the setting on, the Claude Code
+  prompt hook checks what you typed (pure Lua, no model), a short "yes" too: an approval of what the agent just
+  proposed or asked, a rule, a stated fact or a reference, but not a question. When it fires, the agent gets one
+  line it reads and you don't see: save the result with `memory_write`, not the question. On 165 real turns it fired
+  on 72 % of those worth keeping and on 55 % of all prompts, about 22 tokens a prompt. The hook now runs `memo nudge`
+  in the foreground on every prompt in a luamemo project, setting on or off: about 35 ms of memo's start-up a
+  prompt (off, it prints nothing and records nothing). `memo nudge [--why]` runs the same check on JSON turns; `--why`
+  says what it found. Each check is recorded in the database by a memo started detached, so the prompt does not wait
+  (a new table, `lm_nudge_log`: when, the scope, the
+  session, whether it fired and why, never the text; kept as long as the usage log, `MEMO_FEEDBACK_RETENTION_DAYS`),
+  and `memo usage` reports how often the line was given, why, its token cost, and what the agent wrote after a
+  prompt with it and after one without. The rule "save what was settled, not the question that led to it" is also
+  in the agent's instructions (the MCP server, the skill and the agent).
+
+- **Removed: sensing no longer stores a rule on its own (`MEMO_SENSE_CAPTURE`, `MEMO_SENSE_CAPTURE_SIMILARITY`).**
+  `memo sense` and `memory_sense` used to store a short "always …" / "from now on …" turn as a `decision` memory
+  when no memory held it. It worked by keywords, and it stored the words of the prompt rather than what was settled;
+  the agent, reminded by the nudge above, writes a better memory. Sensing now only records corrections, rules and
+  praise on the memories they concern; its answer no longer has `captured` / `captured_ids`, and the brief's
+  "rules: … stored automatically" line is gone. Rules stored earlier stay as they are (tagged `auto-captured`; delete
+  one you don't want with `memo delete` or `memory_delete`). A settings file that still sets either name gets a
+  warning that says what replaced it.
+
+- **Fixed: feedback sensing reads only what a person typed.** Claude Code submits a subagent's hand-back and a
+  background task's notification as a prompt, and the UserPromptSubmit hook passed them to `memo sense` as the
+  user's words: a "No, …" or an "always …" in an agent's report counted as your correction or rule. In this
+  repository's own memory 48 of the first 64 sensing events came from such text, and a status note reached the core
+  tier on them. Sensing (the hook, `memo sense`, `memory_sense`) now skips a user turn that the harness put there (a
+  hand-back, a task notification, a slash command's expansion) or that holds pasted text, and removes the blocks the
+  harness adds beside your words (`<system-reminder>`, `<ide_opened_file>`, `<ide_selection>` …, even one left open)
+  before reading the words beside them. The events already
+  recorded stay until you remove them. The golden set of owner turns (development) uses the same rule, which now
+  also leaves out hand-backs.
 
 - **Added: automatic backups, checked.** Background maintenance (`memo maintain`) now backs each database up at most
   once a day (`MEMO_BACKUP_INTERVAL_HOURS`, 24; 0 turns it off), before it changes anything: the same copy as
@@ -255,8 +292,10 @@ or "(tests)", and the eval runners' shared helpers, are development tooling.
 - **Fixed: with Debian's or Ubuntu's LuaJIT, background maintenance runs in a session of its own.** That LuaJIT is
   built with Lua 5.2 compatibility, where `os.execute` answers `true`, not `0`, and luamemo's check for `setsid` read
   every answer as "not there": the `memo maintain` a write starts stayed in the writer's session, where a terminal
-  that closes or a client that ends a hook's process group could stop it half-way. Every check of a command's
-  success now goes through one function (`util.exec_ok`); the others already accepted both answers.
+  that closes or a client that ends a hook's process group could stop it half-way. luamemo no longer asks Lua whether
+  `setsid` and `nice` exist: the shell that starts the run checks for them (`command -v`, a builtin), so the answer
+  does not depend on the interpreter. Every other check of a command's success goes through one function
+  (`util.exec_ok`).
 - **Fixed: a summary that says the opposite can no longer get its original deleted.** A folded memory was deleted at
   its review when it was never shown useful, or when the summary kept enough of its concrete tokens (numbers, names,
   files) — and a summary can keep them all and flip the claim: today's default model, gemma-4 E4B, did in 2 of 12

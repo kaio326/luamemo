@@ -264,15 +264,12 @@ S{ env = "MEMO_LEARN_AUTO", key = "learn_auto", type = "boolean", default = true
    doc = "memo maintain trains each scope's learned reranker when it is due (MEMO_LEARN_INTERVAL_DAYS) and enough of the usage log has accumulated; the gate promotes a model only if it beats the current ranking on held-out data and finds at least as many memories first by their own titles (a scope with too few memories to check that is skipped). Only where MEMO_RERANK_ADAPTER is learned and MEMO_FEEDBACK_ENABLED is on." }
 S{ env = "MEMO_LEARN_INTERVAL_DAYS", key = "learn_interval_days", type = "integer", default = 7, min = 0, group = "learning",
    doc = "At most one training attempt per scope per this many days." }
-S{ env = "MEMO_SENSE_CAPTURE", key = "sense_capture", type = "boolean", default = true, group = "learning",
-   doc = "memo sense / memory_sense also stores a standing rule the user states (a sentence that opens with always, never, from now on, make sure, remember to, you must …; a short turn, no question) as a decision memory when no memory already holds it — so a rule given in conversation is not lost for want of a memory to attach it to. The memory holds the rule and, for context, the first 300 characters of what the assistant had just said. memory_brief lists what was captured; memory_delete removes a wrong one." }
-S{ env = "MEMO_SENSE_CAPTURE_SIMILARITY", key = "sense_capture_similarity", type = "number", default = 0.6, min = 0, max = 1,
-   group = "learning",
-   doc = "How close an existing memory must be to a stated rule for it to count as already holding it (the rule is then not stored again)." }
+S{ env = "MEMO_SENSE_NUDGE", key = "sense_nudge", type = "boolean", default = false, group = "learning",
+   doc = "The Claude Code prompt hook reminds the agent, in one line of its context (not shown to you), to save what a message settles when it may settle something: an approval of what the agent proposed, an instruction or a rule, a fact or a change you report, a reference. The agent judges whether it does; a question alone never sets it off. A check of the words, no model: it fires on about half of the prompts and costs about 40 tokens each time. (The hook waits for memo nudge on every prompt, about 35 ms of memo's start-up, with this on or off.) Each check is recorded in this database (when, the scope, the session, whether it fired and why; never the text) for memo usage, which reports how often it fired and what the agent wrote after it. Off by default while it is measured." }
 S{ env = "MEMO_FEEDBACK_ENABLED", key = "feedback_enabled", type = "boolean", default = false,
    group = "learning", doc = "Log every search (its text, the scope and the ids it returned, in this database; the ones that found nothing too) and detect missed memories. It is what the learned reranker trains on and what memo usage reads. Off by default because it keeps what was asked; older searches are removed (MEMO_FEEDBACK_RETENTION_DAYS says when, and what stays). If the project has joined an organization that shares more than signals, the queries go there too." }
 S{ env = "MEMO_FEEDBACK_RETENTION_DAYS", key = "feedback_retention_days", type = "integer", default = 90, min = 0, group = "learning",
-   doc = "How long the usage log keeps a search, in days (0: forever). Past it, a search stays only if a reinforcement labels it (it is the newest search offering that memory in the 10 minutes before a praise, direct command, mistake or miss) — that is what the learned reranker trains on — and so does a row adopted from an organization. A folded memory counts as shown useful (MEMO_FOLD_USEFUL_OFFERS) only by the searches still in the log: keep this above the longer of MEMO_FOLD_GRACE_DAYS and MEMO_DIGEST_GRACE_DAYS." }
+   doc = "How long the usage log keeps a search, and the prompt hook's nudge a check (MEMO_SENSE_NUDGE), in days (0: forever). Past it, a search stays only if a reinforcement labels it (it is the newest search offering that memory in the 10 minutes before a praise, direct command, mistake or miss) — that is what the learned reranker trains on — and so does a row adopted from an organization. A folded memory counts as shown useful (MEMO_FOLD_USEFUL_OFFERS) only by the searches still in the log: keep this above the longer of MEMO_FOLD_GRACE_DAYS and MEMO_DIGEST_GRACE_DAYS." }
 S{ env = "MEMO_MISS_THRESHOLD", key = "miss_threshold", type = "number", min = 0, max = 1,
    implied = function(cfg) return (M.same_memory(cfg)) end, group = "learning",
    doc = "Similarity at which a new write reveals a memory a search missed (unset: the dedup threshold — one definition of \"the same memory\")." }
@@ -360,12 +357,14 @@ M.OTHER_VARS = {
 -- Names older luamemo versions read, and what replaced them.
 local PAIRED = "org devices authenticate with their paired key now (memo calibrate pairs them)"
 local NO_SERVER = "the HTTP server mode is gone; memo and the MCP server work on the database directly"
+local RULE_BY_AGENT = "sensing no longer stores a rule on its own: the agent saves it (memory_write), reminded by MEMO_SENSE_NUDGE"
 M.RETIRED = {
     MEMO_DB_URL = "luamemo keeps memories in a SQLite file now, named by MEMO_DB (memo calibrate sets it)",
     MEMO_SECRETS_FILE = "secrets live in the database now (memo secret-store)",
     MEMO_URL = NO_SERVER, MEMO_TOKEN = NO_SERVER,
     MEMO_ORG_TOKEN_FILE = PAIRED, MEMO_ORG_TOKEN = PAIRED, MEMO_ORG_TOKENS = PAIRED,
     MEMO_RERANK_WEIGHTS = "the learned reranker's models are kept per scope in the database now (memo learn)",
+    MEMO_SENSE_CAPTURE = RULE_BY_AGENT, MEMO_SENSE_CAPTURE_SIMILARITY = RULE_BY_AGENT,
 }
 
 --- The entry of a MEMO_ name, a config key, or a name without MEMO_ (any case) | nil.

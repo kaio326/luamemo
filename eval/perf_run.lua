@@ -41,12 +41,7 @@ local db_path = assert(util.env("MEMO_DB"), "MEMO_DB (a scratch database) is req
 local DIM = 768
 local now = socket.gettime
 
-local function percentile(t, p)
-    local s = {}
-    for i, v in ipairs(t) do s[i] = v end
-    table.sort(s)
-    return s[math.max(1, math.ceil(p / 100 * #s))]
-end
+local percentile = require("eval.lib").percentile   -- (nearest rank, p in 0..100)
 
 local memory = require("luamemo")
 memory.setup({ embedder_local = "hash", embed_dim = DIM, skip_embed_probe = true, dedup_enabled = false,

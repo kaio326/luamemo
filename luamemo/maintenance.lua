@@ -151,13 +151,6 @@ local function flags(what)
 end
 M._flags = flags   -- (tests)
 
--- Is the command on PATH? Asked once per process. (setsid is Linux's; nice is POSIX, but a minimal container may
--- lack it: then the run keeps the writer's session or priority.)
-local _have = {}
-local function have(cmd)
-    if _have[cmd] == nil then _have[cmd] = util.exec_ok(os.execute("command -v " .. cmd .. " >/dev/null 2>&1")) end
-    return _have[cmd]
-end
 M.NICE = 10   -- the background run's niceness: below the agent's work, which keeps the CPU when both want it
 
 --- Start `memo maintain` for a scope, detached → true | false. Nothing it prints reaches this process.
@@ -169,19 +162,9 @@ end
 
 --- The shell command M.spawn runs: `memo maintain` for the scope, in its own session, at niceness M.NICE.
 function M.spawn_command(scope, what)
-    local bin = os.getenv("MEMO__BIN")
-    if bin == nil or bin == "" then bin = "memo" end
-    local parts = { util.shell_quote(bin), "maintain", "--scope", util.shell_quote(scope), "--quiet" }
-    for _, f in ipairs(flags(what)) do parts[#parts + 1] = f end
-    local project = os.getenv("MEMO__PROJECT_DIR")
-    local env = (project and project ~= "") and ("MEMO_PROJECT=" .. util.shell_quote(project) .. " ") or ""
-    -- a subshell that backgrounds the job: it is not this process's child to wait for; stdin, stdout and stderr go nowhere,
-    -- and neither do descriptors 3 to 9 (a shell cannot close "all above"): luasocket opens its sockets without
-    -- close-on-exec, and a run that kept a server's listening socket would hold the port for as long as it lives. The
-    -- server marks the higher ones itself (M.cloexec).
-    return "(" .. env .. (have("setsid") and "setsid " or "") .. (have("nice") and ("nice -n " .. M.NICE .. " ") or "")
-        .. table.concat(parts, " ")
-        .. " </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &)"
+    local words = { "maintain", "--scope", util.shell_quote(scope), "--quiet" }
+    for _, f in ipairs(flags(what)) do words[#words + 1] = f end
+    return util.detached_memo(words, M.NICE)
 end
 
 --- Is the scheduled summary on, and possible (a model on this machine)? c: a config.

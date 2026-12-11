@@ -30,9 +30,11 @@ section("the background run: its own session, at niceness 10", function()
     -- once hid that maintenance found neither nice nor setsid under that interpreter)
     local have_nice = select(2, H.sh("command -v nice")) == 0
     local have_setsid = select(2, H.sh("command -v setsid")) == 0
-    check("the command runs memo maintain under nice -n " .. maintenance.NICE,
-        not have_nice or cmd:find("nice -n 10 'memo' maintain", 1, true) ~= nil, cmd)
-    check("… in a session of its own (setsid)", not have_setsid or cmd:find("setsid nice", 1, true) ~= nil, cmd)
+    -- (the shell that starts it asks whether setsid and nice are there: the real spawn below shows what it ran under)
+    check("the command runs memo maintain under nice -n " .. maintenance.NICE .. ", in a session of its own (setsid), where they exist",
+        cmd:find("command -v nice >/dev/null 2>&1 && n='nice -n 10';", 1, true) ~= nil
+        and cmd:find("command -v setsid >/dev/null 2>&1 && s=setsid;", 1, true) ~= nil
+        and cmd:find("$s $n 'memo' maintain --scope 'repo:x'", 1, true) ~= nil, cmd)
     if not have_nice then return end
     -- the real spawn: a stand-in for memo writes the niceness it runs at — and, where setsid exists (Linux), its session:
     -- `ps -o ni=` is POSIX, `sid` is not a keyword macOS's ps knows — on a line each (and a direct run's, for a baseline)

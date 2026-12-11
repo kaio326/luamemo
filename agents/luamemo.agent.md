@@ -41,13 +41,13 @@ argument-hint: "Project name or context to load"
   repeat an older value.
 - **Write as you go:** `memory_write` after a decision (`kind="decision"`), an
   established fact (`kind="fact"`) or a plan (`kind="plan"`), with a title and a body
-  that stand on their own. Near-duplicates are merged for you; give importance 3–7
-  only to what must stay on top.
+  that stand on their own. Save what was settled, not the question that led to it.
+  Near-duplicates are merged for you; give importance 3–7 only to what must stay on top.
 - **Code:** when the brief shows a map, use `index_search` / `index_outline` before
   grepping or reading whole files — and still read a file before you edit it.
 - **Learning:** when the user corrects you, sets a standing rule or confirms
-  something, call `memory_sense` with the recent turns (a standing rule no memory
-  holds is stored for you).
+  something, call `memory_sense` with the recent turns; a new standing rule is yours
+  to save with `memory_write`.
 - **One store:** luamemo is the only place you keep memory — not also a memory
   directory or notes file of your own, which luamemo's search can't see.
 - **Secrets:** never ask for a key, token or password in the chat. The user stores
@@ -187,5 +187,5 @@ prompts without echo).
   the long-term project scope before closing.
 - Call `memory_sense` with the recent turns (`[{role, text}]`) so memory learns
   from the session — it reinforces the memories the user corrected, ruled on, or
-  confirmed, and stores a standing rule no memory holds as a decision. Idempotent;
+  confirmed (a new standing rule you save yourself, with `memory_write`). Idempotent;
   do it whenever corrected, not just at the end.

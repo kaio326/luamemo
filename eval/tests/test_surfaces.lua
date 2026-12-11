@@ -199,11 +199,11 @@ do
         and tonumber(dbw.value("SELECT count(*) FROM lm_memories WHERE id = ?", ids[2])) == 0, json.encode(del))
     local clean = s.call("memory_delete", { id = ids[1] })
     check("(control) a delete that retires its observations: ok and no warning", clean.ok == true and clean.warning == nil, json.encode(clean))
-    -- a standing rule no memory holds is stored by memory_sense (Phase 23.1)
+    -- memory_sense reads the signals and writes no memory: a new rule is the agent's to save (plan Phase 1.4)
     local sensed = s.call("memory_sense", { scope = "sense:mcp", turns = { { role = "user", text = "Never delete a user's data without asking first." } } })
-    check("MCP memory_sense: a standing rule nothing holds is stored as a decision (captured = 1)",
-        type(sensed.result) == "table" and sensed.result.captured == 1
-        and tonumber(dbw.value("SELECT count(*) FROM lm_memories WHERE scope = 'sense:mcp' AND kind = 'decision'")) == 1, json.encode(sensed))
+    check("MCP memory_sense: a standing rule is a signal, and no memory is stored",
+        type(sensed.result) == "table" and sensed.result.signals == 1 and sensed.result.captured == nil
+        and tonumber(dbw.value("SELECT count(*) FROM lm_memories WHERE scope = 'sense:mcp'")) == 0, json.encode(sensed))
     -- … and the CLI says it too
     seed("del:warn-cli", { {} })
     local cid = tonumber(dbw.value("SELECT id FROM lm_memories WHERE scope = 'del:warn-cli'"))

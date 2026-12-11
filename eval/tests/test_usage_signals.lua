@@ -172,4 +172,73 @@ section("importance on its own scale", function()
     check("a reversal never raises (0.2 stays 0.2)", near(row(tiny).importance, 0.2), row(tiny).importance)
 end)
 
+section("memo usage: the nudge (MEMO_SENSE_NUDGE) — how often it fired, and what the agent wrote after it", function()
+    setup()
+    local util, json = require("luamemo.util"), require("luamemo.json")
+    local trigger = require("luamemo.sensing.trigger")
+    local S, OTHER = "repo:nudge-u", "repo:nudge-other"
+    local t0 = util.now_us() - util.DAY_US
+    local MIN = 60 * 1000000
+    local record = require("luamemo.cli.nudge").record
+    local function nudge(scope, at, fired, reasons)
+        local why = {}
+        for r in (reasons or ""):gmatch("[^,]+") do why[#why + 1] = r end
+        assert(record(db, scope, "s1", fired, why, at))
+    end
+    local function mem(name, at, set)
+        local m = assert(luamemo.write({ scope = S, kind = "decision", title = name,
+            body = name .. " was decided on its own terms, number " .. at }))
+        assert(db.run("UPDATE lm_memories SET created_at = ?" .. (set or "") .. " WHERE id = ?", at, m.id))
+        return tonumber(m.id)
+    end
+    nudge(S, t0, true, "approval")
+    nudge(OTHER, t0 + 5 * MIN, true, "reference")
+    nudge(S, t0 + 10 * MIN, false, nil)
+    nudge(S, t0 + 20 * MIN, true, "instruction,fact")
+    local a = mem("A", t0 + MIN)
+    mem("a summary", t0 + 2 * MIN, ", kind = 'summary'")
+    mem("a saved conversation", t0 + 2 * MIN + 1, ", tier = 0")
+    mem("a companion", t0 + 2 * MIN + 2, ", metadata = json_set(COALESCE(NULLIF(metadata, ''), '{}'), '$.is_synthetic', 1)")
+    local i = mem("I", t0 + 6 * MIN)    -- (after the other scope's nudge: still this scope's first prompt's)
+    mem("E", t0 + 11 * MIN)
+    local g = mem("G", t0 + 21 * MIN,
+        ", tier = 0, metadata = json_set(COALESCE(NULLIF(metadata, ''), '{}'), '$.lm_fold', json('{\"tier_before\":1}'))")
+    -- (fold's rule: an archived original whose record does not say its tier counts as an ordinary memory, tier 1; one
+    -- that was raw conversation, tier 0, is not the agent's write)
+    local g2 = mem("G2", t0 + 21 * MIN + 1,
+        ", tier = 0, metadata = json_set(COALESCE(NULLIF(metadata, ''), '{}'), '$.lm_fold', json('{}'))")
+    mem("G3", t0 + 21 * MIN + 2,
+        ", tier = 0, metadata = json_set(COALESCE(NULLIF(metadata, ''), '{}'), '$.lm_fold', json('{\"tier_before\":0}'))")
+    local h = mem("H", t0 + 22 * MIN)
+    mem("F", t0 + 51 * MIN)              -- (31 minutes after the last prompt: no prompt's)
+
+    local n = usage.report(db, { days = 30 }).nudges
+    check("checked and fired, over every scope; the reasons counted one by one",
+        n and n.checked == 4 and n.fired == 3 and n.reasons.approval == 1 and n.reasons.reference == 1
+        and n.reasons.instruction == 1 and n.reasons.fact == 1, json.encode(n))
+    check("tokens: each nudge at the line's estimate", n and n.tokens_each == trigger.NUDGE_TOKENS and n.tokens == 3 * trigger.NUDGE_TOKENS
+        and trigger.NUDGE_TOKENS == math.ceil(#trigger.NUDGE / 4), json.encode(n))
+    check("after a nudge: the agent's writes in this scope (a folded one by its tier before, 1 when its record does not "
+        .. "say), each prompt once; not a summary, a saved conversation (folded or not), a companion, or a write past the window",
+        n and n.after_fired.writes == 5 and n.after_fired.prompts == 2
+        and json.encode(n.after_fired.ids) == json.encode({ a, i, g, g2, h }), json.encode(n and n.after_fired))
+    check("after a prompt it did not fire on", n and n.after_quiet.writes == 1 and n.after_quiet.prompts == 1, json.encode(n and n.after_quiet))
+    local ns = usage.report(db, { days = 30, scope = S }).nudges
+    check("--scope: that scope's checks only", ns and ns.checked == 3 and ns.fired == 2 and ns.after_fired.writes == 5, json.encode(ns))
+    local no = usage.report(db, { days = 30, scope = OTHER }).nudges
+    check("no write after a nudge: the ids are an empty JSON list", no and json.encode(no.after_fired.ids) == "[]",
+        no and json.encode(no.after_fired.ids))
+    local txt = usage._text(usage.report(db, { days = 30, scope = S }))
+    check("the text: fired 2 of 3, the reasons, the tokens, and what was written after",
+        txt:find("checked 3 prompts · fired on 2 (67 %) — approval 1, fact 1, instruction 1", 1, true) ~= nil
+        and txt:find(("about %d tokens each"):format(trigger.NUDGE_TOKENS), 1, true) ~= nil
+        and txt:find("a nudge 5 memories, after 2 of 2 prompts (100 %) · no nudge 1, after 1 of 1 (100 %)", 1, true) ~= nil, txt)
+    check("no checks in the window: no nudge lines", usage.report(db, { days = 30, scope = "repo:never-nudged" }).nudges == nil
+        and not usage._text(usage.report(db, { days = 30, scope = "repo:never-nudged" })):find("nudges:", 1, true))
+    feedback.log_retrieval(S, "what was decided", { a })
+    check("… and with searches logged too, the nudge lines are there",
+        usage._text(usage.report(db, { days = 30, scope = S })):find("searches:", 1, true) ~= nil
+        and usage._text(usage.report(db, { days = 30, scope = S })):find("checked 3 prompts", 1, true) ~= nil)
+end)
+
 finish()

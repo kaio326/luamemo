@@ -11,7 +11,9 @@
 --   * what the person said afterwards (lm_reinforcements): praise / direct_command (the memory helped),
 --     mistake (it misled), reversal, and miss — recorded when a near-duplicate of a memory is written (the
 --     memory was there to be found), whether or not a search came first;
---   * where a memory that was confirmed useful stood in the search that offered it (its rank).
+--   * where a memory that was confirmed useful stood in the search that offered it (its rank);
+--   * the prompt hook's nudge (MEMO_SENSE_NUDGE, lm_nudge_log): the prompts it checked, how many it fired on and why,
+--     its estimated token cost, and the memories the agent wrote after a prompt it fired on and after one it did not.
 -- A search nobody commented on is not a failed one: read the rates against each other and over time.
 
 local M = {}
@@ -140,7 +142,76 @@ function M.report(db, opts)
         .. "WHERE created_at >= ?" .. scope_sql .. " GROUP BY scope ORDER BY n DESC LIMIT 8", unpack(args(since))) or {}) do
         r.by_scope[#r.by_scope + 1] = { scope = s.scope, searches = tonumber(s.n), empty = tonumber(s.empty) or 0 }
     end
+    r.nudges = M.nudges(db, since, scope_sql, args)
     return r
+end
+
+-- What the agent wrote: a memory of tier 1 or more (a hook's saved conversation is tier 0), an archived original
+-- counted at the tier it had before it was folded into a summary (fold.lua's rule), and not one luamemo made itself (a
+-- summary, a preference companion). ("COALESCE(…, '{}')": an empty metadata text is no JSON.)
+local META = "COALESCE(NULLIF(metadata, ''), '{}')"
+local AGENT_WRITE_SQL = require("luamemo.fold").counted_tier_sql(META) .. " >= 1 AND kind <> 'summary' "
+    .. "AND COALESCE(json_extract(" .. META .. ", '$.is_synthetic'), 0) = 0"
+M.NUDGE_WINDOW_MINUTES = 30   -- a write belongs to the latest checked prompt before it, if that is at most this old
+
+--- The prompt hook's nudge (lm_nudge_log): the prompts it checked, how many it fired on and why, what that cost in
+--- tokens, and what the agent wrote after a prompt it fired on and after one it did not. → table | nil (no checks)
+function M.nudges(db, since, scope_sql, args)
+    local rows = db.query("SELECT scope, fired, reasons, created_at FROM lm_nudge_log WHERE created_at >= ?" .. scope_sql
+        .. " ORDER BY scope, created_at, id", unpack(args(since))) or {}
+    if #rows == 0 then return nil end
+    local trigger = require("luamemo.sensing.trigger")
+    local n = { checked = #rows, fired = 0, reasons = {}, window_minutes = M.NUDGE_WINDOW_MINUTES,
+        after_fired = { writes = 0, prompts = 0, ids = {} }, after_quiet = { writes = 0, prompts = 0 } }
+    local checks = {}   -- scope → its checks in time order, each { at, fired }
+    for _, row in ipairs(rows) do
+        local c = { at = tonumber(row.created_at), fired = tonumber(row.fired) == 1 }
+        if c.fired then
+            n.fired = n.fired + 1
+            for reason in tostring(row.reasons or ""):gmatch("[^,]+") do n.reasons[reason] = (n.reasons[reason] or 0) + 1 end
+        end
+        checks[row.scope] = checks[row.scope] or {}
+        table.insert(checks[row.scope], c)
+    end
+    n.tokens_each = trigger.NUDGE_TOKENS
+    n.tokens = n.fired * trigger.NUDGE_TOKENS
+    -- each write goes to the latest check at or before it in its scope (both in time order: one cursor a scope)
+    local writes = db.query("SELECT id, scope, created_at FROM lm_memories WHERE created_at >= ? AND " .. AGENT_WRITE_SQL
+        .. scope_sql .. " ORDER BY created_at, id", unpack(args(since))) or {}
+    local window = M.NUDGE_WINDOW_MINUTES * 60 * 1000000
+    local cursor, counted = {}, {}
+    for _, w in ipairs(writes) do
+        local list, at = checks[w.scope], tonumber(w.created_at)
+        if list then
+            local i = cursor[w.scope] or 1
+            while list[i + 1] and list[i + 1].at <= at do i = i + 1 end
+            cursor[w.scope] = i
+            local c = list[i]
+            if c.at <= at and at - c.at <= window then
+                local side = c.fired and n.after_fired or n.after_quiet
+                side.writes = side.writes + 1
+                if c.fired then side.ids[#side.ids + 1] = tonumber(w.id) end
+                if not counted[c] then counted[c] = true; side.prompts = side.prompts + 1 end
+            end
+        end
+    end
+    n.after_fired.ids = require("luamemo.json").list(n.after_fired.ids)   -- (none: [] in --json, not {})
+    return n
+end
+
+-- The nudge's lines (MEMO_SENSE_NUDGE), when it checked any prompt in the window
+local function nudge_text(n, put)
+    if not n then return end
+    local reasons = require("luamemo.sensing.trigger").reasons_text(n.reasons)
+    put(("nudges:          checked %d prompts · fired on %d (%.0f %%)%s · about %d tokens each, %.1f a prompt"):format(
+        n.checked, n.fired, pct(n.fired, n.checked), reasons ~= "" and (" — " .. reasons) or "",
+        n.tokens_each, n.tokens / n.checked))
+    local quiet = n.checked - n.fired
+    put(("  written after:  a nudge %d memories, after %d of %d prompts (%.0f %%) · no nudge %d, after %d of %d (%.0f %%)"):format(
+        n.after_fired.writes, n.after_fired.prompts, n.fired, pct(n.after_fired.prompts, n.fired),
+        n.after_quiet.writes, n.after_quiet.prompts, quiet, pct(n.after_quiet.prompts, quiet)))
+    put(("  (a memory the agent wrote counts for the latest checked prompt in its scope, within %d minutes; "
+        .. "--json lists the ones after a nudge)"):format(n.window_minutes))
 end
 
 local function text(r)
@@ -159,6 +230,7 @@ local function text(r)
     if r.searches == 0 then
         put("no searches logged.")
         put("the log is off by default: memo config set MEMO_FEEDBACK_ENABLED true (it keeps the text of each search in this database)")
+        nudge_text(r.nudges, put)
         return table.concat(out, "\n")
     end
     put(("searches:        %d  (%.1f a day over %.0f days) · found nothing %d (%.1f %%)"):format(
@@ -203,9 +275,12 @@ local function text(r)
         put("by scope:")
         for _, s in ipairs(r.by_scope) do put(("  %-36s %6d searches · %d found nothing"):format(s.scope, s.searches, s.empty)) end
     end
+    nudge_text(r.nudges, put)
     put("read these as signals: a search nobody commented on is not a failed one.")
     return table.concat(out, "\n")
 end
+
+M._text = text   -- (tests)
 
 function M.run(argv)
     local opts, as_json = {}, false

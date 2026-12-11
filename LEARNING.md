@@ -16,18 +16,26 @@ holds and for how long; `memo usage` reads it, says whose miss a miss was (the r
 an ignored result, or no search first) and when there are too few searches to read the
 rates.
 
+With `MEMO_SENSE_NUDGE` on (it needs no usage log), the prompt hook's checks are kept
+too (`lm_nudge_log`): for each typed prompt, when, the project's scope, the session,
+whether the nudge fired and why — never the text. They go at the same age
+(`MEMO_FEEDBACK_RETENTION_DAYS`); `memo usage` reports them.
+
 ## How it learns
 
 1. **Signals.** The agent relays the recent turns with `memory_sense` (or `memo
    sense`): explicit corrections, standing rules ("always …", "never …") and praise are
    attributed to the memories they concern (an optional in-process instruct model,
-   `MEMO_GEN_MODEL`, also catches paraphrased ones). A standing rule that no memory
-   holds ("always …", "from now on …": a short turn that begins with it, no question) is
-   stored as a `decision` memory of its own, with the first 300 characters of what the
-   assistant had just said (`MEMO_SENSE_CAPTURE`, on by default); `memory_brief` lists
-   the ones stored in the last week, and `memory_delete` removes a wrong one. What you
-   type is scrubbed of credentials before it is kept as a signal's note. **Misses** are
-   automatic: a new write that nearly duplicates an existing memory means a search
+   `MEMO_GEN_MODEL`, also catches paraphrased ones). What you type is scrubbed of
+   credentials before it is kept as a signal's note. Only what a person typed counts:
+   text the harness submits as a user turn (a subagent's hand-back, a task
+   notification, a slash command's expansion) is skipped, as is a turn with pasted
+   text; a block the harness adds beside your words (`<system-reminder>`,
+   `<ide_opened_file>`, `<ide_selection>` …) is removed, even one left open, and the
+   words beside it are read. Sensing never writes a memory: deciding what is worth
+   keeping, a new rule included, is the agent's job (`memory_write`); with
+   `MEMO_SENSE_NUDGE` on, the prompt hook reminds it in one line when what you typed
+   looks like it settles something ([HOOKS.md](HOOKS.md)). **Misses** are automatic: a new write that nearly duplicates an existing memory means a search
    should have found it; a correction about a memory that was never retrieved counts as
    a miss, not a mistake.
 2. **Self-maintenance.** The debounced digest (`MEMO_AUTO_DIGEST_ENABLED`, on by

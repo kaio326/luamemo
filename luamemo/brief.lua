@@ -8,8 +8,6 @@
 
 local M = {}
 
-local RULES_DAYS = 7 -- (the brief lists the standing rules sensing stored in this many days)
-
 -- The titles of `rows`, each in quotes, cut at `cap` characters. Show the full title up to a generous cap; only ellipsize
 -- when genuinely longer, so a mid-word cut doesn't read as "incomplete — go fetch the rest" (which makes the agent
 -- re-query and defeats the digest's purpose).
@@ -52,18 +50,6 @@ function M.text(scope, opts)
             local titles = quoted_titles(rows, 110)
             local latest = (#titles > 0) and (" · latest: " .. table.concat(titles, ", ")) or ""
             lines[#lines + 1] = ("memory: %s — %d memories%s"):format(scope, n, latest)
-
-            -- Standing rules luamemo stored by itself from what the user said (sensing.process): the user should see them,
-            -- since nobody asked for each one — a wrong one is a memory_delete away.
-            local util = require("luamemo.util")
-            local since = util.now_us() - RULES_DAYS * util.DAY_US
-            local from = " FROM " .. tbl .. " WHERE scope = ? AND created_at >= ? AND json_extract(metadata, '$.source') = 'sensing'"
-            local stored = tonumber(db.value("SELECT COUNT(*)" .. from, scope, since)) or 0
-            if stored > 0 then
-                local rules = quoted_titles(db.query("SELECT title" .. from .. " ORDER BY created_at DESC, id DESC LIMIT 3", scope, since), 80)
-                lines[#lines + 1] = ("rules:  %d stored automatically from what the user said (last %d days) · %s — a wrong one: memory_delete")
-                    :format(stored, RULES_DAYS, table.concat(rules, ", "))
-            end
         else
             lines[#lines + 1] = "memory: pass --scope repo:<name> to summarise a project"
         end

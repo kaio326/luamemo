@@ -183,11 +183,12 @@ ranking run is a system search: it writes nothing to the usage log. The tests: `
 
 ### The golden set of turns: what you say, judged by you
 
-The same idea for the signal-strength score of plan Phase 1: up to 200 of the owner's own typed turns, each with the assistant
+The same idea for the nudge of plan Phase 1 (`luamemo.sensing.trigger`): up to 200 of the owner's own typed turns, each with the assistant
 turn before it, spread over strata (a rule, a correction, a command, praise, a question, a long and a short turn with
 no signal) so the common "nothing to learn here" turn does not drown the rest. `eval/golden_turns.lua` reads the
 Claude Code transcripts (`~/.claude/projects/*/*.jsonl`) of the projects whose folder name contains `--match`, keeps
-only what the owner typed (never a tool result, a hook, a system notice, a subagent's prompt or pasted content),
+only what the owner typed (never a tool result, a hook, a system notice, a subagent's prompt or hand-back, a task
+notification or pasted content: `luamemo.sensing.typed`, the rule sensing uses),
 scrubs the turn and the assistant turn before it whole with `util.redact_secrets` (before the context is cut to its
 last 500 characters, so a key cut by the window cannot leave a tail), drops any turn that still looks like a
 credential, and writes it under `~/.local/share/luamemo/eval-data/golden-turns/` (files 0600). Transcripts are read
@@ -202,7 +203,7 @@ luajit eval/golden_turns.lua propose ANSWERS.jsonl     # optional: {"id", "keep"
 luajit eval/golden_turns.lua review                     # each turn with its proposal: Enter (or the same answer) accepts
 luajit eval/golden_turns.lua propose --second ANSWERS.jsonl   # optional: a second blind set
 luajit eval/golden_turns.lua agree                      # where both agree: a label with source "agreed"; the rest to review
-luajit eval/golden_turns.lua report [--generative]      # today's patterns against your labels, with Wilson intervals
+luajit eval/golden_turns.lua report [--generative]      # today's patterns and the nudge against your labels, with Wilson intervals
 ```
 
 As with searches, a proposal is never a label: each label records whether you gave it alone, accepted a proposal,
@@ -210,10 +211,16 @@ overrode one, or two proposals agreed without you, and `report` says how often y
 (agreed labels left out of that count).
 
 The labels are a test set, never training data: one honest "keep or not" per turn is what lets a score be shown
-wrong. `report` prints the writes the patterns would make judged by you (precision and recall with 95 % Wilson
-intervals), how many of your keep and don't-keep turns any signal flags (the baseline a better score has to beat),
-each signal's share of keep turns, and the gate numbers: at least 40 judged writes, precision 0.90 or more with a
-Wilson lower bound of 0.75 or more. It says "not enough data" instead of a verdict when there are fewer.
+wrong. `report` prints, as the baseline, the writes sensing's rule test made until plan Phase 1.4 retired it,
+judged by you (precision and recall with 95 % Wilson intervals), how many of your keep and don't-keep turns any
+signal flags (the baseline a better score has to beat), each signal's share of keep turns, and that baseline's
+G-CLS numbers: at least 40 judged writes, precision 0.90 or more with a Wilson lower bound of 0.75 or more. It says "not enough data" instead of a verdict when there are fewer.
+Then the nudge: how often it fires on the turns you keep and on those you don't (split by who gave the label: you,
+or two proposals that agreed), why, on how many prompts and at what cost in tokens, its time a turn, and the G-NUDGE
+lines labels can answer: it fires on at least 70 % of the turns you keep; on at most 60 % of prompts at no more than
+30 tokens a prompt; and on more of the turns you keep than today's patterns flag (their rule test is kept in
+`golden_turns.lua` unchanged as that baseline). The last line, the precision of what the agent writes after a
+nudge, is judged in real use (`memo usage --json` lists those writes).
 `--generative` also runs the in-process model (`MEMO_GEN_MODEL`, from the environment or the settings files, as
 `memo` reads them); it stops with an error when no model loads, and caches the model's answers in `gen.jsonl` per
 turn and model, so a long run can stop and resume and a different model is asked again. The test:

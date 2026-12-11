@@ -112,19 +112,29 @@ local LABELLED_SEARCH_SQL = "SELECT f.id FROM lm_retrieval_candidates c JOIN lm_
     .. "WHERE c.memory_id = r.memory_id AND f.scope = r.scope AND f.source IS r.source AND f.created_at <= r.created_at "
     .. ("AND f.created_at >= r.created_at - %d ORDER BY f.created_at DESC, f.id DESC LIMIT 1"):format(JUST_BEFORE_US)
 
---- Remove the searches older than the retention that nothing learns from. → rows removed | nil, err (the delete failed)
+--- Remove the searches older than the retention that nothing learns from, and the prompt hook's nudge checks older than
+--- it (lm_nudge_log: nothing learns from those). → rows removed (both logs) | nil, err (a delete failed)
 -- Kept: a search a reinforcement labels, and a row adopted from an organization (source set: not ours to drop). A
 -- reinforcement arrives within the window, so a search older than the retention can never gain a label. A search that found
 -- nothing offered no memory, so it goes at the same age.
 function M.prune()
     local days = M.retention_days()
     if days <= 0 then return 0 end
-    local ok, n, err = pcall(db.run, "DELETE FROM lm_retrieval_feedback WHERE source IS NULL AND created_at < ? AND id NOT IN ("
+    local before = util.now_us() - days * DAY_US
+    -- one DELETE → rows removed | nil, err
+    local function delete(sql)
+        local ok, n, err = pcall(db.run, sql, before)
+        if not ok then return nil, tostring(n) end
+        if n == nil then return nil, tostring(err) end
+        return tonumber(n) or 0
+    end
+    local searches, err = delete("DELETE FROM lm_retrieval_feedback WHERE source IS NULL AND created_at < ? AND id NOT IN ("
         .. "SELECT id FROM (SELECT (" .. LABELLED_SEARCH_SQL .. ") AS id FROM lm_reinforcements r WHERE r.event_type IN "
-        .. M.LABEL_SQL .. ") WHERE id IS NOT NULL)", util.now_us() - days * DAY_US)
-    if not ok then return nil, tostring(n) end
-    if n == nil then return nil, tostring(err) end
-    return tonumber(n) or 0
+        .. M.LABEL_SQL .. ") WHERE id IS NOT NULL)")
+    if not searches then return nil, err end
+    local checks, nerr = delete("DELETE FROM lm_nudge_log WHERE created_at < ?")
+    if not checks then return nil, nerr end
+    return searches + checks
 end
 
 --- Log one search that returned nothing. → true | false (fail-silent, like log_retrieval)

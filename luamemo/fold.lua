@@ -483,10 +483,23 @@ local function tier_before(rec)
 end
 
 -- The same rule as `tier_before`, for a statement: the record of the row it finds (a number in range, else 1).
-local TIER_BEFORE_SQL = "max(0, min(3, COALESCE(CASE WHEN json_type(metadata, '$.lm_fold.tier_before') IN ('integer', 'real') "
-    .. "THEN CAST(json_extract(metadata, '$.lm_fold.tier_before') AS INTEGER) END, 1)))"
+-- meta: the SQL of the row's metadata.
+local function tier_before_sql(meta)
+    return "max(0, min(3, COALESCE(CASE WHEN json_type(" .. meta .. ", '$.lm_fold.tier_before') IN ('integer', 'real') "
+        .. "THEN CAST(json_extract(" .. meta .. ", '$.lm_fold.tier_before') AS INTEGER) END, 1)))"
+end
 -- An archived original, as the statement finds the row: the test of `not_folded_sql`, negated.
-local ARCHIVED_SQL = "(tier = 0 AND json_type(metadata, '$.lm_fold') IS NOT NULL)"
+local function archived_sql(meta) return "(tier = 0 AND json_type(" .. meta .. ", '$.lm_fold') IS NOT NULL)" end
+local TIER_BEFORE_SQL = tier_before_sql("metadata")
+local ARCHIVED_SQL = archived_sql("metadata")
+
+--- The tier a memory counts at, as SQL: an archived original at the tier it had before the fold (`tier_before`'s rule),
+--- any other memory at its own. meta: the SQL of the row's metadata (default `metadata`; memo usage passes one that reads
+--- an empty text as '{}').
+function M.counted_tier_sql(meta)
+    meta = meta or "metadata"
+    return "(CASE WHEN " .. archived_sql(meta) .. " THEN " .. tier_before_sql(meta) .. " ELSE tier END)"
+end
 
 --- What an edit (new text), a move or a metadata patch does to an archived original — the ONE place that says it, as SQL so
 --- that it is decided on the row as the UPDATE finds it (a fold that landed while the caller embedded the new text is seen):

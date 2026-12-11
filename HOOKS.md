@@ -47,12 +47,28 @@ already on. Without it, **`memo calibrate` sets everything up** (its last phase;
 - **UserPromptSubmit** (`hooks/claude/user_prompt.sh`): sends what you type — with the
   assistant's last message, for context — to `memo sense` in the background, so a
   correction, a praise or a standing rule ("always …", "from now on …") reaches memory
-  without the agent having to remember to call `memory_sense`. It prints nothing and
-  never delays the prompt; a project without a `.luamemorc` stores nothing. Most prompts
-  cost almost nothing (the patterns find no signal, and no model is loaded); one with a
-  correction, a command or a praise loads the embedder in that background process to find
-  the memory it is about — with the in-process EmbeddingGemma 2 about 0.7 s and 420 MB,
-  for a moment. Measured on 299 typed prompts over 49 days: 15 % of them, about one a day.
+  without the agent having to remember to call `memory_sense`. A prompt the harness
+  submits on its own (a subagent's hand-back, a task notification) is skipped, and the
+  blocks it adds beside your words (a `<system-reminder>`, the file the IDE has open)
+  are removed: only what a person typed is a signal ([LEARNING.md](LEARNING.md)). The
+  sensing never delays the prompt; a project without a `.luamemorc` stores nothing. Most
+  prompts cost almost nothing (the patterns find no signal, and no model is loaded); one
+  with a correction, a command or a praise loads the embedder in that background process
+  to find the memory it is about — with the in-process EmbeddingGemma 2 about 0.7 s and
+  420 MB, for a moment. Measured on 299 typed prompts over 49 days: 15 % of them, about
+  one a day. (Prompts shorter than 8 characters are not sensed.)
+
+  **The nudge** (`MEMO_SENSE_NUDGE`, off by default). Each prompt in a luamemo project
+  waits for one `memo nudge`, about 35 ms (memo's start-up), with the setting on or off;
+  off, it prints nothing. On, it checks the prompt in pure Lua without a model — a short
+  one too ("yes"): when it approves a proposal at the end of the agent's last message, or
+  states a rule, a fact or a reference (asking doesn't count), the agent is given one
+  line, unseen by you: this message may settle something worth keeping, so save the
+  result with `memory_write`. The agent decides whether there is anything to save. About
+  half of typed prompts get the line, at about 40 tokens each: about 22 a prompt on
+  average (`memo nudge --why` shows what the check found). Each check is recorded by a
+  memo started detached, never its text, and `memo usage` says how often the line was
+  given and what the agent wrote after it.
 - **PreToolUse** (`hooks/claude/block_file_memory.sh`, matcher `Write|Edit|NotebookEdit`):
   in a project that has a `.luamemorc`, a write under `~/.claude/projects/*/memory/` is
   denied with a pointer to the luamemo tools — Claude Code's own file memory is invisible

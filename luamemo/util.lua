@@ -472,6 +472,26 @@ end
 --- compatibility (Debian's /usr/bin/luajit) — a test of `== 0` alone is false there for every command.
 function M.exec_ok(r) return r == 0 or r == true end
 
+--- The shell command that starts `memo <words>` detached (run it with os.execute): this memo (MEMO__BIN, which cli/memo
+--- exports; else the one on PATH), for this project (MEMO__PROJECT_DIR), in its own session (setsid), at niceness
+--- `nice` (a number; nil: unchanged). `words`: the arguments, each already shell-safe (util.shell_quote what is not).
+function M.detached_memo(words, nice)
+    local bin = M.env("MEMO__BIN") or "memo"
+    local project = M.env("MEMO__PROJECT_DIR")
+    -- Whether this machine has setsid (Linux's) and nice (POSIX, but a minimal container may lack it: then the run keeps
+    -- the caller's session or priority) is asked by the shell that starts the run: `command -v` is a builtin, so no
+    -- process more (memo nudge, a process of its own each prompt, would pay a shell for a separate probe every time).
+    local probe_nice = nice and ("command -v nice >/dev/null 2>&1 && n='nice -n %d'; "):format(nice) or ""
+    -- a subshell that backgrounds the job: it is not this process's child to wait for; stdin, stdout and stderr go nowhere,
+    -- and neither do descriptors 3 to 9 (a shell cannot close "all above"): luasocket opens its sockets without
+    -- close-on-exec, and a run that kept a server's listening socket would hold the port for as long as it lives. The
+    -- server marks the higher ones itself (luamemo.maintenance.cloexec).
+    return "(s= n=; command -v setsid >/dev/null 2>&1 && s=setsid; " .. probe_nice
+        .. (project and ("MEMO_PROJECT=" .. M.shell_quote(project) .. " ") or "")
+        .. "$s $n " .. M.shell_quote(bin) .. " " .. table.concat(words, " ")
+        .. " </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &)"
+end
+
 --- rm -rf PATH, only when it is a direct child of ROOT (not ROOT itself, not "." or "..", nothing deeper; never
 --- under "/"): a wrong path never goes further. → true | false.
 function M.remove_under(root, path)

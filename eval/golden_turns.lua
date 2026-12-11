@@ -1,8 +1,8 @@
 -- eval/golden_turns.lua — the golden set of user TURNS (plan Phase 2.4): real turns of the owner with the assistant
 -- turn before each, each judged by the owner with one question, "should luamemo keep this?", and the baseline of
--- today's patterns on them. The labels are a TEST set for the signal-strength score of plan Phase 1, never training
--- data; the report also gives the G-CLS numbers ("at least 40 judged writes, precision >= 0.90, Wilson lower bound
--- >= 0.75").
+-- today's patterns on them. The labels are a TEST set for the nudge of plan Phase 1 (luamemo.sensing.trigger), never
+-- training data; the report also gives the G-CLS numbers ("at least 40 judged writes, precision >= 0.90, Wilson lower
+-- bound >= 0.75") and the nudge's G-NUDGE lines.
 --
 -- Real conversation text is scrubbed with util.redact_secrets, a turn that still looks like a credential is dropped,
 -- and everything is written under the data directory (default ~/.local/share/luamemo/eval-data/golden-turns, files
@@ -34,7 +34,9 @@
 --   luajit eval/golden_turns.lua report [--generative]
 --       today's patterns against your labels: the writes they would make judged by you (precision and recall with
 --       95 % Wilson intervals), how many of your keep and don't-keep turns any signal flags, each signal's share of
---       keep turns, how the labels were made, and the gate numbers. --generative also runs the in-process language
+--       keep turns, how the labels were made, and the gate numbers; then the nudge: how often it fires on the turns
+--       you keep and on those you don't (by who gave the label), why, on how many prompts and at what cost in tokens,
+--       its time a turn, and the G-NUDGE lines that labels can answer. --generative also runs the in-process language
 --       model (MEMO_GEN_MODEL, from the environment or the settings files) and stops when none loads; its answers are
 --       cached in gen.jsonl per model, so a run can stop and resume and a new model is asked again.
 --
@@ -61,18 +63,9 @@ end
 -- ---------------------------------------------------------------------------
 -- Reading transcripts
 -- ---------------------------------------------------------------------------
--- What the harness puts in a user message that the owner never typed.
-local MACHINE_PREFIXES = { "<system-reminder>", "<command-name>", "<command-message>", "<local-command", "<task-notification",
-    "[SYSTEM NOTIFICATION", "[Request interrupted", "Caveat:", "This session is being continued", "<user-prompt-submit-hook>",
-    "<bash-input>", "<bash-stdout>" }
-local WRAPPERS = { "ide_opened_file", "ide_selection", "system-reminder", "ide_diagnostics" }
-
-local function strip_wrappers(text)
-    for _, tag in ipairs(WRAPPERS) do
-        text = text:gsub("<" .. tag .. ">.-</" .. tag .. ">", "")
-    end
-    return util.trim(text)
-end
+-- What the owner typed in a user message, apart from what the harness put there: luamemo's own rule
+-- (luamemo.sensing.typed), so the golden set and sensing read the same words.
+local typed = require("luamemo.sensing.typed")
 
 -- A message's text, or nil: no text, or a tool's answer (a person never typed a message holding one).
 local function message_text(content)
@@ -105,10 +98,8 @@ function M.read_transcript(lines)
                 and type(e.message) == "table" then
                 local text = message_text(e.message.content)
                 if text and e.type == "user" then
-                    text = strip_wrappers(text)
-                    local machine = text == "" or text:find("<pasted_content", 1, true) ~= nil   -- pasted: not the owner's words
-                    for _, p in ipairs(MACHINE_PREFIXES) do if text:sub(1, #p) == p then machine = true end end
-                    if not machine then turns[#turns + 1] = { role = "user", text = text } end
+                    text = typed.text(text)
+                    if text then turns[#turns + 1] = { role = "user", text = text } end
                 elseif text and text:find("%S") then
                     turns[#turns + 1] = { role = "assistant", text = text }
                 end
@@ -169,6 +160,75 @@ function M.candidates(turns, opts)
 end
 
 -- ---------------------------------------------------------------------------
+-- Standing rules: the rule test luamemo's sensing stored rules by until plan Phase 1.4 (2026-12-10), kept here
+-- unchanged as the BASELINE the nudge is measured against ("today's patterns": what they flagged or would have
+-- written) and to spread the sample. luamemo itself no longer stores a rule on its own.
+-- The test is strict — a stored rule nobody gave is worse than a missed one: the turn must be short, with no question
+-- and no pasted code, and it must BEGIN with the rule (a sentence that opens with the rule's words, after a few lead-in
+-- words; at most a short greeting before it) — a line of a longer text the user pasted is not theirs. What follows an
+-- opener decides too: "never mind" and "always happy to help" are no rule.
+-- ---------------------------------------------------------------------------
+M.RULE_OPENERS = { "always", "never", "from now on", "going forward", "make sure", "remember to", "you must",
+    "you have to", "you should always", "you should never", "do not ever", "don't ever" }
+local LEAD_INS = { please = true, ok = true, okay = true, also = true, ["and"] = true, so = true, now = true,
+    btw = true, but = true, ["then"] = true, yes = true, yeah = true, well = true }
+-- (the word after an opener that makes it a remark, not a rule; an opener with no word after it — "Always." — is one too)
+local NOT_A_RULE_AFTER = { mind = true, again = true, been = true, happy = true, glad = true, fine = true, welcome = true,
+    was = true, were = true, said = true, meant = true, knew = true, thought = true, did = true,
+    thanks = true, thank = true, cheers = true, ok = true, okay = true, works = true, worked = true, sounds = true,
+    looks = true }
+M.RULE_MAX_CHARS = 600
+M.RULE_MAX_SENTENCES = 3
+local GREETING_WORDS = 3   -- (a sentence this short before the rule — "Thanks!", "Got it." — is skipped)
+
+-- A sentence without its lead-in words ("ok, and always …"), in its own case and in lower case
+local function opening(s)
+    local low = s:lower()
+    while true do
+        local lead = low:match("^(%a+)[%s,]+")
+        if not (lead and LEAD_INS[lead]) then break end
+        local cut = #low:match("^%a+[%s,]+")
+        s, low = s:sub(cut + 1), low:sub(cut + 1)
+    end
+    return s, low
+end
+
+local function states_a_rule(low)
+    for _, opener in ipairs(M.RULE_OPENERS) do
+        if low:sub(1, #opener) == opener and not low:sub(#opener + 1, #opener + 1):match("%a") then
+            -- What follows the opener, past everything that is not an ASCII letter or digit — spaces, ASCII punctuation, and
+            -- any multibyte mark (dashes, ellipsis, quotes, arrows, emoji, a no-break space): "Always, thanks" -> "thanks".
+            -- Nothing left: a remark. An ASCII word of the deny list: a remark. Anything else is the rule's own text, a digit
+            -- included ("Always 2 spaces", "Never 100% trust it"); a letter beyond ASCII is skipped like a mark, which only
+            -- matters when the word after it is a remark word.
+            local rest = low:sub(#opener + 1):match("^[^%w]*(.*)$")
+            if rest == "" then return false end
+            return not NOT_A_RULE_AFTER[rest:match("^(%a+)") or ""]
+        end
+    end
+    return false
+end
+
+--- rule_text(text) -> the rule sentences that begin the turn (joined by ". ") | nil
+function M.rule_text(text)
+    if type(text) ~= "string" or #text < 12 or #text > M.RULE_MAX_CHARS then return nil end
+    if text:find("?", 1, true) or text:find("```", 1, true) then return nil end
+    local rules = {}
+    -- (sentences end at ". ", "! " or a line break: not at the dot of memo.lua)
+    local normalized = text:gsub("\r", ""):gsub("([%.!])%s+", "%1\n")
+    for sentence in (normalized .. "\n"):gmatch("([^\n]+)\n") do
+        local s, low = opening(sentence:gsub("^[%s%p]+", ""):gsub("[%s%.!\"]+$", ""))
+        if states_a_rule(low) then
+            rules[#rules + 1] = s
+            if #rules >= M.RULE_MAX_SENTENCES then break end
+        elseif #rules > 0 then break                                            -- (the rule ended)
+        elseif select(2, s:gsub("%S+", "")) > GREETING_WORDS then return nil end   -- (it does not begin with one)
+    end
+    if #rules == 0 then return nil end
+    return table.concat(rules, ". ")
+end
+
+-- ---------------------------------------------------------------------------
 -- Strata and sampling
 -- ---------------------------------------------------------------------------
 M.STRATA = { "rule", "correction", "command", "praise", "question", "none_long", "none_short" }
@@ -176,7 +236,7 @@ M.QUOTA = { rule = 30, correction = 30, command = 20, praise = 25, question = 25
 
 --- The stratum of a turn by today's patterns (used only to spread the sample: the labels are the owner's).
 function M.stratum(text, context)
-    if heuristics.rule_text(text) then return "rule" end
+    if M.rule_text(text) then return "rule" end
     local best
     for _, ev in ipairs(heuristics.detect(M.exchange(text, context))) do
         if not best or ev.confidence > best.confidence then best = ev end
@@ -328,11 +388,12 @@ end
 -- ---------------------------------------------------------------------------
 -- report: today's patterns against the owner's labels
 -- ---------------------------------------------------------------------------
---- The patterns' reading of one turn: { signals = { kind = true }, write = bool } (write: what capture_rule would store).
+--- The patterns' reading of one turn: { signals = { kind = true }, write = bool } (write: what sensing stored as a
+--- rule until plan Phase 1.4 — the baseline, M.rule_text).
 function M.patterns_predict(turn)
     local signals = {}
     for _, ev in ipairs(heuristics.detect(M.exchange(turn.text, turn.context))) do signals[ev.kind] = true end
-    return { signals = signals, write = heuristics.rule_text(turn.text) ~= nil }
+    return { signals = signals, write = M.rule_text(turn.text) ~= nil }
 end
 
 local function pct(x) return ("%5.1f %%"):format(x * 100) end
@@ -428,7 +489,98 @@ function M.report(turns, labels, predictors)
             say("signal %-10s fired %3d, you keep %3d: %s", kind, fired, hit, fired > 0 and (interval(hit, fired)) or "n/a")
         end
     end
+    say("")
+    nums.nudge = M.nudge_report(rows, say)
     return { text = table.concat(out, "\n"), numbers = nums }
+end
+
+-- ---------------------------------------------------------------------------
+-- The nudge (plan Phase 1, G-NUDGE): luamemo.sensing.trigger on each labelled turn, with the assistant turn before it
+-- (the end of it, as the hook passes it). The gate's lines on labels: it fires on >= 70 % of the turns you keep; it
+-- fires on <= 60 % of prompts and costs <= 30 tokens a prompt on average; it flags more of the turns you keep than
+-- today's patterns do (any signal or write). The writes after a nudge are judged in the soak (memo usage --json).
+-- ---------------------------------------------------------------------------
+M.GATE = { keep_rate = 0.70, prompt_rate = 0.60, tokens_per_prompt = 30 }
+M.TIME_RUNS = 20   -- (the trigger is timed this many times a turn: one run is too short for os.clock)
+
+--- rows: { turn, gold } as M.report builds them; say(fmt, …) appends a line → the numbers
+function M.nudge_report(rows, say)
+    local trigger = require("luamemo.sensing.trigger")
+    local lib = require("eval.lib")
+    local function tally() return { keep = 0, keep_fired = 0, drop = 0, drop_fired = 0 } end
+    local function bump(t, keep, fired)
+        if keep then t.keep = t.keep + 1 else t.drop = t.drop + 1 end
+        if fired then
+            if keep then t.keep_fired = t.keep_fired + 1 else t.drop_fired = t.drop_fired + 1 end
+        end
+    end
+    -- the totals are a tally kept in n itself; n.by_source holds one tally per label source ("yours", "agreed")
+    local n = tally()
+    n.by_source, n.reasons, n.fired, n.prompts, n.patterns_keep = {}, { keep = {}, drop = {} }, 0, #rows, 0
+    local times = {}
+    -- (who gave the label: you — alone, or a proposal you accepted or overrode — or two proposals that agreed, unreviewed)
+    local function group(gold) return gold.source == "agreed" and "agreed" or "yours" end
+    for _, r in ipairs(rows) do
+        local fired, why = trigger.check(r.turn.text, r.turn.context)
+        local t0 = os.clock()
+        for _ = 1, M.TIME_RUNS do trigger.check(r.turn.text, r.turn.context) end
+        times[#times + 1] = (os.clock() - t0) / M.TIME_RUNS * 1e6
+        local g = group(r.gold)
+        n.by_source[g] = n.by_source[g] or tally()
+        bump(n, r.gold.keep, fired)
+        bump(n.by_source[g], r.gold.keep, fired)
+        if fired then
+            n.fired = n.fired + 1
+            local side = r.gold.keep and n.reasons.keep or n.reasons.drop
+            for _, reason in ipairs(why) do side[reason] = (side[reason] or 0) + 1 end
+        end
+        if r.gold.keep then
+            local p = M.patterns_predict(r.turn)
+            if p.write or next(p.signals) ~= nil then n.patterns_keep = n.patterns_keep + 1 end
+        end
+    end
+    n.tokens_each = trigger.NUDGE_TOKENS
+    n.tokens_per_prompt = #rows > 0 and n.fired * trigger.NUDGE_TOKENS / #rows or 0
+    n.time_median_us, n.time_p90_us, n.time_max_us = lib.median(times), lib.percentile(times, 90), lib.percentile(times, 100)
+
+    local function rate(k, total) return total > 0 and ((interval(k, total)):gsub("^%s+", "")) or "n/a" end
+    local function reasons(t)
+        local s = trigger.reasons_text(t)
+        return s ~= "" and s or "none"
+    end
+    say("== nudge (luamemo.sensing.trigger) ==")
+    say("fires on the turns you keep: %d of %d, %s · on those you don't: %d of %d, %s",
+        n.keep_fired, n.keep, rate(n.keep_fired, n.keep), n.drop_fired, n.drop, rate(n.drop_fired, n.drop))
+    for _, g in ipairs({ "yours", "agreed" }) do
+        local s = n.by_source[g]
+        if s then
+            say("  %-7s keep %d of %d (%s) · don't keep %d of %d (%s)",
+                g == "yours" and "yours:" or "agreed:", s.keep_fired, s.keep, rate(s.keep_fired, s.keep),
+                s.drop_fired, s.drop, rate(s.drop_fired, s.drop))
+        end
+    end
+    say("  why, on turns you keep: %s · on turns you don't: %s", reasons(n.reasons.keep), reasons(n.reasons.drop))
+    say("fires on %d of %d prompts (%s) · about %d tokens a nudge, %.1f a prompt on average",
+        n.fired, #rows, rate(n.fired, #rows), n.tokens_each, n.tokens_per_prompt)
+    if n.time_median_us then
+        say("time a turn: median %.0f µs, 90th percentile %.0f µs, slowest %.0f µs", n.time_median_us, n.time_p90_us, n.time_max_us)
+    end
+    local keep_rate = n.keep > 0 and n.keep_fired / n.keep or 0
+    local prompt_rate = #rows > 0 and n.fired / #rows or 0
+    n.gate = {
+        keep = n.keep > 0 and keep_rate >= M.GATE.keep_rate,
+        cost = #rows > 0 and prompt_rate <= M.GATE.prompt_rate and n.tokens_per_prompt <= M.GATE.tokens_per_prompt,
+        beats_patterns = n.keep_fired > n.patterns_keep,
+    }
+    local function verdict(ok, any) return not any and "not enough data" or (ok and "PASS" or "FAIL") end
+    say("G-NUDGE fires on >= %d %% of the turns you keep: %s", M.GATE.keep_rate * 100, verdict(n.gate.keep, n.keep > 0))
+    say("G-NUDGE cost: fires on <= %d %% of prompts and <= %d tokens a prompt: %s", M.GATE.prompt_rate * 100,
+        M.GATE.tokens_per_prompt, verdict(n.gate.cost, #rows > 0))
+    say("G-NUDGE flags more of the turns you keep than today's patterns (%d of %d): %s", n.patterns_keep, n.keep,
+        verdict(n.gate.beats_patterns, n.keep > 0))
+    say("G-NUDGE the agent's writes after a nudge (precision >= 0.90, Wilson lower bound >= 0.75, >= 40 judged): "
+        .. "judged in the soak — memo usage --json lists them")
+    return n
 end
 
 --- The in-process model as a predictor → predict, or nil, why when no model/shim is available (`available(cfg)` is

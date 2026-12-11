@@ -169,6 +169,22 @@ section("a label belongs to its scope and its device; a tie in time counts", fun
     check("… a search in the very same microsecond as the reinforcement is", logged("repo:ret-m") == 1)
 end)
 
+section("the nudge's checks (lm_nudge_log) go at the same age", function()
+    setup()
+    db.run("DELETE FROM lm_nudge_log")
+    local function check_at(days_old)
+        assert(require("luamemo.cli.nudge").record(db, "repo:ret-n", nil, true, nil, util.now_us() - days_old * DAY))
+    end
+    check_at(100); check_at(91); check_at(89); check_at(1)
+    local n = feedback.prune()
+    check("past the retention they go (2), younger ones stay (2)",
+        n == 2 and tonumber(db.value("SELECT count(*) FROM lm_nudge_log")) == 2, tostring(n))
+    setup({ feedback_retention_days = 0 })
+    check_at(900)
+    check("retention 0: they stay", feedback.prune() == 0 and tonumber(db.value("SELECT count(*) FROM lm_nudge_log")) == 3)
+    db.run("DELETE FROM lm_nudge_log")
+end)
+
 section("0 keeps everything; the daily throttle", function()
     setup({ feedback_retention_days = 0 })
     local scope = "repo:ret-c"

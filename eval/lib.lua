@@ -86,6 +86,16 @@ function M.median(values)
     return (s[n / 2] + s[n / 2 + 1]) / 2
 end
 
+--- Nearest-rank percentile (p in 0..100) of a list of numbers, left unchanged → number | nil (an empty list)
+function M.percentile(values, p)
+    local n = #values
+    if n == 0 then return nil end
+    local s = {}
+    for i = 1, n do s[i] = values[i] end
+    table.sort(s)
+    return s[math.max(1, math.ceil(p / 100 * n))]
+end
+
 function M.screen(text)
     return (tostring(text or ""):gsub("[%z\1-\8\11-\31\127]", "?"):gsub("\194[\128-\159]", "?"))
 end

@@ -94,6 +94,13 @@
 #
 #   memo sense     --scope SCOPE [--generative] [--min-similarity F]
 #                   (stdin: JSON array of {role,text} turns → record reinforcements)
+#   memo nudge     [--why] [--session ID]
+#                   (stdin: the same turns; with MEMO_SENSE_NUDGE on, prints the Claude Code
+#                    hook answer (JSON) that reminds the agent to save what the message
+#                    settles — an approval, an instruction, a fact, a reference — or nothing,
+#                    and starts a detached memo that records the check for memo usage, no text;
+#                    --why: what the check found, on stderr. Internal, what it starts:
+#                    memo nudge --record --fired 0|1 [--reasons LIST] [--session ID])
 #
 #   memo learn      <scope> [--dry-run] [--min-samples N] [--margin F]
 #                   | <scope> --status | <scope> --rollback
@@ -219,7 +226,9 @@
 #   memo usage      [--scope SCOPE] [--days N] [--gap SECONDS] [--json]
 #                   (what the usage log says about real use — searches, follow-ups within a
 #                    couple of minutes, empty results, what was said afterwards, where a
-#                    memory confirmed useful stood; needs MEMO_FEEDBACK_ENABLED=true; reads only)
+#                    memory confirmed useful stood; those need MEMO_FEEDBACK_ENABLED=true; reads
+#                    only; with MEMO_SENSE_NUDGE on, also the nudge: how often it fired, what
+#                    followed — no usage log needed)
 #
 #   memo maintain   [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet]
 #                   [--max-seconds N]
@@ -992,8 +1001,8 @@ cmd_digest() {
 # memo sense — record reinforcements from relayed conversation turns (Phase 9).
 # stdin: a JSON ARRAY of {role,text} turns (oldest first). The agent relays these
 # since luamemo can't read the chat. Heuristics always run; --generative also runs
-# the in-process instruct model (needs MEMO_GEN_MODEL + LuaJIT). Idempotent. A standing
-# rule no memory holds is stored as a decision (MEMO_SENSE_CAPTURE): "captured" in the answer.
+# the in-process instruct model (needs MEMO_GEN_MODEL + LuaJIT). Idempotent. It never
+# writes a memory: saving a rule is the agent's call (memory_write).
 cmd_sense() {
     require_jq
     local scope="${MEMO_SCOPE:-}"
@@ -2354,6 +2363,7 @@ case "$sub" in
     consolidate) cmd_consolidate "$@" ;;
     digest) cmd_digest "$@" ;;
     sense)  cmd_sense  "$@" ;;
+    nudge)  cmd_local_lua nudge "$@" ;;
     learn)  cmd_learn  "$@" ;;
     reembed) cmd_reembed "$@" ;;
     index)     cmd_local_lua index "$@" ;;

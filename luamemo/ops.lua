@@ -208,14 +208,11 @@ end
 function M.sense(p, scope)
     if not str(scope) then return nil, "sense: scope required" end
     if type(p.turns) ~= "table" then return nil, "sense: turns array required" end
-    local cfg = require("luamemo").config
     return { ok = true, result = require("luamemo.sensing").process(scope, p.turns, {
         generative     = to_bool(p.generative) == true,
         min_confidence = tonumber(p.min_confidence),
         min_similarity = tonumber(p.min_similarity),
         delta_scale    = tonumber(p.delta_scale),
-        capture            = cfg.sense_capture ~= false,   -- (MEMO_SENSE_CAPTURE: on unless turned off)
-        capture_similarity = tonumber(cfg.sense_capture_similarity),
     }) }
 end
 

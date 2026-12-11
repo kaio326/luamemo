@@ -78,21 +78,8 @@ function M.record(m, rank, rows, bytes_of)
     end
 end
 
-local function sorted_copy(t)
-    local s = {}
-    for i, v in ipairs(t) do s[i] = v end
-    table.sort(s)
-    return s
-end
-
 local median = require("eval.lib").median
-
---- Nearest-rank percentile (p in 0..100).
-local function percentile(t, p)
-    if #t == 0 then return nil end
-    local s = sorted_copy(t)
-    return s[math.max(1, math.ceil(p / 100 * #s))]
-end
+local percentile = require("eval.lib").percentile   -- (nearest rank, p in 0..100)
 
 local function mean(t)
     if #t == 0 then return nil end
