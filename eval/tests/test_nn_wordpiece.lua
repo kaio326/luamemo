@@ -234,10 +234,15 @@ section("a limit, added tokens in bulk, and the normalization cache", function()
     local ok_order = #toks == 2000
     for i = 1, #toks, 2 do ok_order = ok_order and toks[i] == "a" and toks[i + 1] == "[SEP]" end
     check("1,000 [SEP] between letters: all of them, in order", ok_order, #toks)
+    -- (the fastest of three runs: a few ms measured once failed under the suite's parallel load, 2026-12-10)
     local function cost(n)
-        local c0 = os.clock()
-        tok:tokens(seps(n))
-        return os.clock() - c0
+        local best = math.huge
+        for _ = 1, 3 do
+            local c0 = os.clock()
+            tok:tokens(seps(n))
+            best = math.min(best, os.clock() - c0)
+        end
+        return best
     end
     cost(500)   -- (warm)
     local small, big = cost(4000), cost(16000)
@@ -253,6 +258,152 @@ section("a limit, added tokens in bulk, and the normalization cache", function()
     tok:tokens(table.concat(parts, " "))
     local n = wordpiece._norm_count()
     check("69,633 distinct code points: the cache holds at most 0x10000 (it starts over)", n > 0 and n <= 0x10000, n)
+end)
+
+section("tokenizer.wordpiece: the compact form, the same tokens, every field checked (plan 6.9)", function()
+    local dir = H.tmp_path("wp_compact_" .. (os.time() % 100000))
+    assert(os.execute("mkdir -p " .. util.shell_quote(dir)))
+    -- the fixture's vocabulary, with a tokenizer.json's settings that differ from the defaults, so each is carried
+    local list = {}
+    for line in io.lines(FIX .. "/vocab.txt") do list[#list + 1] = line end
+    local vocab = {}
+    for i, t in ipairs(list) do vocab[t] = i - 1 end
+    local added = {}
+    for _, s in ipairs({ "[SEP]", "[CLS]", "[UNK]" }) do
+        added[#added + 1] = { content = s, normalized = false, lstrip = false, rstrip = false, single_word = false }
+    end
+    H.write_file(dir .. "/tokenizer.json", json.encode({
+        normalizer = { type = "BertNormalizer", clean_text = true, handle_chinese_chars = true, lowercase = true },
+        pre_tokenizer = { type = "BertPreTokenizer" },
+        model = { type = "WordPiece", vocab = vocab, unk_token = "[UNK]", continuing_subword_prefix = "##",
+            max_input_chars_per_word = 37 }, added_tokens = added }))
+    local src = assert(wordpiece.load(dir .. "/tokenizer.json"))
+    local text = assert(wordpiece.compact(src))
+    H.write_file(dir .. "/tokenizer.wordpiece", text)
+    local back, err = wordpiece.load(dir .. "/tokenizer.wordpiece")
+    check("it loads", back ~= nil, err)
+    if not back then return end
+    check("the header: size, unk, prefix, max_chars, the added tokens' ids in the JSON's order",
+        text:sub(1, 200):find(("luamemo-wordpiece 1\ntokens %d\nunk %d\nprefix ##\nmax_chars 37\nadded %d %d %d\n")
+            :format(#list, vocab["[UNK]"], vocab["[SEP]"], vocab["[CLS]"], vocab["[UNK]"]), 1, true) == 1, text:sub(1, 120))
+    check("the same tokenizer: size, unk, prefix, max_chars, added tokens in order", back.vocab_size == src.vocab_size
+        and back.unk_id == src.unk_id and back.prefix == src.prefix and back.max_chars == 37
+        and table.concat(back.added, " ") == "[SEP] [CLS] [UNK]")
+    local differ = 0
+    for _, r in ipairs(corpus) do
+        local a, b = src:ids(r.text), back:ids(r.text)
+        if table.concat(a, ",") ~= table.concat(b, ",") then differ = differ + 1 end
+    end
+    check(("all %d corpus strings: the same ids as the tokenizer.json (0 differ)"):format(#corpus), differ == 0, differ)
+    check("written again: the same bytes (the asset is reproducible)", wordpiece.compact(back) == text)
+
+    -- a file is data: each field broken in turn
+    local head, body = text:match("^(.-\nadded[^\n]*\n)(.*)$")
+    local function try(name, bytes, want)
+        H.write_file(dir .. "/" .. name .. ".wordpiece", bytes)
+        local t, e = wordpiece.load(dir .. "/" .. name .. ".wordpiece")
+        check(("%s: refused, said (%s)"):format(name, want), t == nil and tostring(e):find(want, 1, true) ~= nil, e)
+    end
+    local function sub_head(pat, rep) return (head:gsub(pat, rep, 1)) .. body end
+    try("magic", "luamemo-wordpiece 2" .. text:sub(#"luamemo-wordpiece 1" + 1), "first line")
+    try("empty", "", "first line")
+    try("count_huge", sub_head("tokens %d+", "tokens 999999999"), "tokens line")
+    try("count_zero", sub_head("tokens %d+", "tokens 0"), "tokens line")
+    try("count_more", sub_head("tokens (%d+)", function(n) return "tokens " .. (n + 1) end), "not the")
+    try("count_less", sub_head("tokens (%d+)", function(n) return "tokens " .. (n - 1) end), "more than")
+    try("unk_past", sub_head("unk %d+", "unk " .. #list), "unk line")
+    try("unk_word", sub_head("unk %d+", "unk x"), "unk line")
+    try("prefix_none", sub_head("prefix ##", "prefix "), "prefix")
+    try("max_chars_big", sub_head("max_chars 37", "max_chars " .. (wordpiece.MAX_WORD_CHARS + 1)), "max_chars")
+    try("max_chars_zero", sub_head("max_chars 37", "max_chars 0"), "max_chars")
+    try("added_past", sub_head("added [%d ]+", "added " .. #list), "added line")
+    try("added_twice", sub_head("added [%d ]+", "added 1 1"), "added line")
+    try("added_spaces", sub_head("added [%d ]+", "added 1  2"), "added line")
+    try("added_word", sub_head("added [%d ]+", "added one"), "added line")
+    try("dup_token", head .. body:gsub("^([^\n]+)\n([^\n]+)\n", "%1\n%1\n", 1), "the same")
+    try("empty_token", head .. body:gsub("^([^\n]+)\n", "\n", 1), "empty")
+    try("cr_token", head .. body:gsub("^([^\n]+)\n", "%1\r\n", 1), "\\r")
+    try("trailing", text .. "extra\n", "more than")
+    try("no_newline", text:sub(1, -2), "not the")
+    try("crlf", text:gsub("\n", "\r\n"), "first line")
+
+    -- what compact refuses to write
+    local function fake(v, extra)
+        local t = { vocab = v, unk_id = 0, prefix = "##", max_chars = 100, added = {} }
+        for k, x in pairs(extra or {}) do t[k] = x end
+        return t
+    end
+    local s, why = wordpiece.compact(fake({ ["[UNK]"] = 0, a = 2 }))
+    check("compact: ids with a gap — refused, said", s == nil and tostring(why):find("no token has id 1", 1, true) ~= nil, why)
+    s, why = wordpiece.compact(fake({ ["[UNK]"] = 0, a = 0 }))
+    check("compact: two tokens on one id — refused", s == nil and tostring(why):find("share id", 1, true) ~= nil, why)
+    s, why = wordpiece.compact(fake({ ["[UNK]"] = 0, ["a\nb"] = 1 }))
+    check("compact: a token with a line break — refused", s == nil and tostring(why):find("line break", 1, true) ~= nil, why)
+    s, why = wordpiece.compact(fake({ ["[UNK]"] = 0 }, { prefix = "" }))
+    check("compact: no prefix — refused", s == nil and tostring(why):find("prefix", 1, true) ~= nil, why)
+    os.execute("rm -rf " .. util.shell_quote(dir))
+end)
+
+section("a GGUF's vocabulary: llama.cpp's rewrite undone, Hugging Face's tokens (plan 6.4)", function()
+    local function open(kv) return (H.gguf_open({ kv = kv })) end
+    -- the fixture's vocabulary, rewritten as llama.cpp's converter does (conversion/bert.py: a control token stays,
+    -- "##x" → "x", anything else → "▁x"), plus an older converter's habit of leaving "[…]" as it is
+    local lines, types, toks = {}, {}, {}
+    for line in io.lines(FIX .. "/vocab.txt") do lines[#lines + 1] = line end
+    local SPECIAL = { ["[PAD]"] = true, ["[UNK]"] = true, ["[CLS]"] = true, ["[SEP]"] = true, ["[MASK]"] = true }
+    for i, t in ipairs(lines) do
+        if SPECIAL[t] then toks[i], types[i] = t, 3
+        elseif t:sub(1, 2) == "##" then toks[i], types[i] = t:sub(3), 1
+        else toks[i], types[i] = "\226\150\129" .. t, 1 end
+    end
+    toks[#toks + 1], types[#types + 1] = "[unused0]", 1
+    local function kv(over)
+        local list = {
+            { "tokenizer.ggml.model", "string", "bert" },
+            { "tokenizer.ggml.tokens", "array", "string", over and over.tokens or toks },
+            { "tokenizer.ggml.token_type", "array", "i32", over and over.types or types },
+        }
+        for _, e in ipairs(over and over.kv or {}) do list[#list + 1] = e end
+        return list
+    end
+    local cls_id = 0
+    for i, t in ipairs(lines) do if t == "[CLS]" then cls_id = i - 1 end end
+    local g = open(kv({ kv = { { "tokenizer.ggml.bos_token_id", "u32", cls_id },
+                               { "tokenizer.ggml.unknown_token_id", "u32", tok.unk_id } } }))
+    local gt = assert(wordpiece.from_gguf(g))
+    local same = gt.vocab_size == tok.vocab_size + 1 and gt.vocab["[unused0]"] == #lines
+    for t, id in pairs(tok.vocab) do if gt.vocab[t] ~= id then same = false end end
+    check("the vocabulary reads back as the original, id for id", same)
+    check("the special ids come from the file", gt.cls_id == cls_id and gt.unk_id == tok.unk_id and gt.sep_id == nil)
+    local differ = 0
+    for _, r in ipairs(corpus) do
+        if table.concat(gt:tokens(r.text), " ") ~= r.tokens then differ = differ + 1 end
+    end
+    check(("all %d strings tokenized as the reference does"):format(#corpus), differ == 0, differ)
+    check("a control token written in the text is that token", table.concat(gt:tokens("a [SEP] b"), " "):find("[SEP]", 1, true) ~= nil)
+    local other = assert(wordpiece.from_gguf(open(kv({ tokens = { "\226\150\129a", "<oov>" }, types = { 1, 3 },
+                                                       kv = { { "tokenizer.ggml.unknown_token_id", "u32", 1 } } }))))
+    check("the unknown token is the one the file names", other.unk == "<oov>" and other.unk_id == 1
+          and table.concat(other:ids("a zz"), " ") == "0 1", table.concat(other:ids("a zz"), " "))
+
+    local function refused(name, kvs, pattern)
+        local t, why = wordpiece.from_gguf(open(kvs))
+        check(name, t == nil and type(why) == "string" and why:find(pattern) ~= nil, why)
+    end
+    refused("not a BERT vocabulary", { { "tokenizer.ggml.model", "string", "gpt2" } }, "not a BERT vocabulary")
+    refused("a cased vocabulary", kv({ kv = { { "tokenizer.ggml.normalizer.lowercase", "bool", false } } }), "uncased")
+    refused("accents kept", kv({ kv = { { "tokenizer.ggml.normalizer.strip_accents", "bool", false } } }), "uncased")
+    local dup = { toks[1], toks[2], "\226\150\129x", "[x]", "x" }
+    refused("two tokens that read back the same", kv({ tokens = { "\226\150\129##x", "x", "[UNK]" }, types = { 1, 1, 3 } }),
+            "both read back as")
+    refused("a token that reads back as nothing", kv({ tokens = { "\226\150\129", "[UNK]" }, types = { 1, 3 } }),
+            "reads back as no token")
+    refused("token types of another length", kv({ tokens = dup, types = { 1 } }), "1 token types for 5 tokens")
+    refused("an unknown id outside the vocabulary",
+            kv({ kv = { { "tokenizer.ggml.unknown_token_id", "u32", #toks } } }), "not a token id")
+    refused("a separator id outside the vocabulary",
+            kv({ kv = { { "tokenizer.ggml.seperator_token_id", "u32", #toks + 5 } } }), "not a token id")
+    refused("no [UNK] at all", kv({ tokens = { "\226\150\129a" }, types = { 1 } }), "no %[UNK%] token")
 end)
 
 section("speed (a report; the plan's targets are measured on a quiet machine)", function()

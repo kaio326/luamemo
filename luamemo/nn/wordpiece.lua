@@ -5,7 +5,11 @@
 --   local tok, err = wordpiece.load(path)  → a tokenizer | nil, why
 --       path: a tokenizer.json whose pipeline is BERT's uncased one (BertNormalizer with clean_text,
 --       handle_chinese_chars and lowercase, accents stripped; BertPreTokenizer; WordPiece with "##"), or a vocab.txt
---       (one token per line, the id is the line number − 1) for which that pipeline is assumed
+--       (one token per line, the id is the line number − 1) for which that pipeline is assumed, or a tokenizer.wordpiece
+--       (luamemo's compact form of a tokenizer.json, below)
+--   wordpiece.compact(tok) → the tokenizer.wordpiece text | nil, why    (written by eval/release/static_copy.lua)
+--   local tok, err = wordpiece.from_gguf(g) → the same, from a GGUF model's BERT vocabulary (g: luamemo.nn.gguf);
+--       also tok.cls_id, tok.sep_id, tok.pad_id from the file (see from_gguf below for llama.cpp's rewrite, undone)
 --   tok:tokens(text[, limit]) → { "token", … }     tok:ids(text[, limit]) → { id, … }
 --       (no [CLS]/[SEP]: the caller adds them; limit: stop once that many tokens are there, reading no further)
 --   tok.vocab_size, tok.unk_id
@@ -23,6 +27,18 @@
 --
 -- Words seen are cached, up to CACHE_WORDS, then the cache starts over: a long-running MCP server's memory stays
 -- bounded.
+--
+-- tokenizer.wordpiece (plan 6.9): a tokenizer.json's vocabulary without the JSON, read in a fraction of the time
+-- (potion-base-8M → its f16 copy: 684 → 220 KB; a fresh process from loading the model to its first vector 17 → 11 ms
+-- with lua-cjson, 60 → 11 ms with the bundled dkjson). The pipeline is BERT's uncased one, as for a tokenizer.json that loads. Lines end in "\n":
+--     luamemo-wordpiece 1
+--     tokens N                          the vocabulary's size
+--     unk ID                            the unknown token's id
+--     prefix P                          the continuation prefix (the rest of the line)
+--     max_chars N                       max_input_chars_per_word
+--     added ID ID …                     the added tokens' ids, in the tokenizer.json's order (none: "added")
+--   then N lines, the tokens in id order, and nothing after. A file is data: every field is checked, a token that is
+--   empty, holds "\r" or comes twice is refused, so is a count that does not match.
 
 local json = require("luamemo.json")
 
@@ -313,20 +329,170 @@ local function from_vocab_txt(text)
     return { vocab = vocab, unk = "[UNK]", prefix = "##", max_chars = 100, added = added }
 end
 
+local COMPACT_MAGIC = "luamemo-wordpiece 1"
+
+-- A tokenizer.wordpiece → the spec | nil, why. (string.find over the text and a table sized up front: gmatch, or a
+-- table grown as it fills, took longer than lua-cjson's decode of the whole JSON)
+local function from_compact(text)
+    local find, sub = string.find, string.sub
+    local pos = 1
+    local function line()
+        local e = find(text, "\n", pos, true)
+        if not e then return nil end
+        local l = sub(text, pos, e - 1)
+        pos = e + 1
+        return l
+    end
+    if line() ~= COMPACT_MAGIC then return nil, "not a tokenizer.wordpiece (its first line is not \"" .. COMPACT_MAGIC .. "\")" end
+    local function whole(l, key, lo, hi)
+        local v = l and l:match("^" .. key .. " (%d+)$")
+        v = tonumber(v)
+        if not v or v < lo or v > hi then return nil end
+        return v
+    end
+    -- (each token takes two bytes at least: a count beyond that is refused before a table is sized by it)
+    local n = whole(line(), "tokens", 1, math.floor(#text / 2))
+    if not n then return nil, "its tokens line is not a count that fits the file" end
+    local unk_id = whole(line(), "unk", 0, n - 1)
+    if not unk_id then return nil, "its unk line is not a token id" end
+    local prefix = (line() or ""):match("^prefix ([^\r]+)$")
+    if not prefix then return nil, "its prefix line names no prefix" end
+    local max_chars = whole(line(), "max_chars", 1, M.MAX_WORD_CHARS)
+    if not max_chars then return nil, ("its max_chars line is not a whole number from 1 to %d"):format(M.MAX_WORD_CHARS) end
+    local al = line()
+    if not al or not (al == "added" or al:match("^added [%d ]+$")) or al:find("  ", 1, true) or al:sub(-1) == " " then
+        return nil, "its added line is not a list of token ids"
+    end
+    local added_ids, seen = {}, {}
+    for d in al:gmatch("%d+") do
+        local id = tonumber(d) or n
+        if id >= n or seen[id] then return nil, "its added line names an id twice or past the vocabulary" end
+        seen[id] = true
+        added_ids[#added_ids + 1] = id
+    end
+    local vocab, text_of = require("table.new")(0, n), {}
+    for id = 0, n - 1 do
+        local e = find(text, "\n", pos, true)
+        if not e then return nil, ("it holds %d tokens, not the %d its tokens line says"):format(id, n) end
+        local tok = sub(text, pos, e - 1)
+        pos = e + 1
+        if tok == "" or find(tok, "\r", 1, true) then return nil, ("its token %d is empty or holds a \"\\r\""):format(id) end
+        if vocab[tok] ~= nil then return nil, ("its tokens %d and %d are the same"):format(vocab[tok], id) end
+        vocab[tok] = id
+        if id == unk_id or seen[id] then text_of[id] = tok end
+    end
+    if pos <= #text then return nil, ("it holds more than the %d tokens its tokens line says"):format(n) end
+    local added = {}
+    for i, id in ipairs(added_ids) do added[i] = text_of[id] end
+    return { vocab = vocab, unk = text_of[unk_id], prefix = prefix, max_chars = max_chars, added = added }
+end
+
+--- A tokenizer (as loaded from a tokenizer.json) → its tokenizer.wordpiece text | nil, why (ids that are not 0 … N−1
+--- once each, or a token or prefix the format can't hold).
+function M.compact(tok)
+    local list, n = {}, 0
+    for t, id in pairs(tok.vocab) do
+        if t == "" or t:find("[\r\n]") then return nil, ("token %d is empty or holds a line break"):format(id) end
+        if list[id + 1] ~= nil then return nil, ("tokens %q and %q share id %d"):format(list[id + 1], t, id) end
+        list[id + 1] = t
+        n = n + 1
+    end
+    for i = 1, n do
+        if list[i] == nil then return nil, ("no token has id %d: the ids are not 0 … %d"):format(i - 1, n - 1) end
+    end
+    if tok.prefix == "" or tok.prefix:find("[\r\n]") then return nil, "the prefix is empty or holds a line break" end
+    local added = {}
+    for _, a in ipairs(tok.added or {}) do added[#added + 1] = tostring(tok.vocab[a]) end
+    local head = { COMPACT_MAGIC, "tokens " .. n, "unk " .. tok.unk_id, "prefix " .. tok.prefix,
+                   "max_chars " .. tok.max_chars, #added > 0 and ("added " .. table.concat(added, " ")) or "added" }
+    return table.concat(head, "\n") .. "\n" .. table.concat(list, "\n") .. "\n"
+end
+
+-- A GGUF's BERT vocabulary (tokenizer.ggml.model "bert") → the spec | nil, why. llama.cpp's converter rewrites the
+-- vocabulary for its own tokenizer (conversion/bert.py, "phantom space"): a control token stays as it is, a "##"
+-- continuation loses its "##", and every other token gains "▁" in front; older converters also left "[…]" tokens
+-- ([unused0] …) as they were. Undone here, so the pipeline is still Hugging Face's — the model's own, which
+-- llama.cpp's WPM tokenizer is not (plan 6.4: it differs on Hangul, Devanagari, keycaps, NEL, a literal [SEP]).
+-- The rewrite is undone only when it is unambiguous: two tokens that would read back the same are refused.
+local PHANTOM = "\226\150\129"
+local function from_gguf(g)
+    local model = g:get("tokenizer.ggml.model")
+    if model ~= "bert" then return nil, ("not a BERT vocabulary (tokenizer.ggml.model is %s)"):format(tostring(model)) end
+    -- llama.cpp's defaults: lowercase, accents stripped (as the lowercase setting), no NFC
+    local lower, strip, nfc = g:get("tokenizer.ggml.normalizer.lowercase"), g:get("tokenizer.ggml.normalizer.strip_accents"),
+                              g:get("tokenizer.ggml.normalizer.nfc")
+    if lower == false or strip == false or nfc == true then
+        return nil, "its normalizer is not BERT's uncased one (lowercase, accents stripped)"
+    end
+    local tokens, types = g:vocabulary()
+    if not tokens then return nil, types end
+    types = types or {}
+    local vocab, added, text_of = {}, {}, {}
+    for i, t in ipairs(tokens) do
+        local hf
+        if types[i] == 3 then
+            hf = t
+            added[#added + 1] = t
+        elseif t:sub(1, #PHANTOM) == PHANTOM then
+            hf = t:sub(#PHANTOM + 1)
+        elseif t:match("^%[.+%]$") then
+            hf = t
+        else
+            hf = "##" .. t
+        end
+        if hf == "" or hf == "##" then return nil, ("token %d (%q) reads back as no token"):format(i - 1, t) end
+        if vocab[hf] ~= nil then
+            return nil, ("tokens %d and %d both read back as %q"):format(vocab[hf], i - 1, hf)
+        end
+        vocab[hf], text_of[i - 1] = i - 1, hf
+    end
+    local unk_id, uwhy = g:token_id("tokenizer.ggml.unknown_token_id", #tokens)
+    if unk_id == false then return nil, uwhy end
+    local unk = unk_id and text_of[unk_id] or "[UNK]"
+    local ids = {}
+    for name, keys in pairs({ cls = { "tokenizer.ggml.cls_token_id", "tokenizer.ggml.bos_token_id" },
+                              sep = { "tokenizer.ggml.seperator_token_id", "tokenizer.ggml.eos_token_id" },
+                              pad = { "tokenizer.ggml.padding_token_id" } }) do
+        for _, k in ipairs(keys) do
+            local v, why = g:token_id(k, #tokens)
+            if v == false then return nil, why end
+            if v and ids[name] == nil then ids[name] = v end
+        end
+    end
+    return { vocab = vocab, unk = unk, prefix = "##", max_chars = 100, added = added,
+             cls_id = ids.cls, sep_id = ids.sep, pad_id = ids.pad }
+end
+
+-- A spec → a tokenizer | nil, why.
+local function build(spec, where)
+    local vocab, unk = spec.vocab, spec.unk
+    if vocab[unk] == nil then return nil, "wordpiece: " .. where .. ": no " .. unk .. " token in its vocabulary" end
+    local size = 0
+    for _ in pairs(vocab) do size = size + 1 end
+    return setmetatable({ vocab = vocab, unk = unk, unk_id = vocab[unk], prefix = spec.prefix,
+                          max_chars = spec.max_chars, added = spec.added, vocab_size = size,
+                          cls_id = spec.cls_id, sep_id = spec.sep_id, pad_id = spec.pad_id, _cache = {}, _cached = 0 },
+                        Tok)
+end
+
 --- Load a tokenizer → it | nil, why.
 function M.load(path)
     local text, err = require("luamemo.util").read_file(path)
     if not text then return nil, "wordpiece: can't read " .. tostring(path) .. ": " .. tostring(err) end
     local spec, why
-    if path:match("%.json$") then spec, why = from_json(text) else spec, why = from_vocab_txt(text) end
+    if path:match("%.json$") then spec, why = from_json(text)
+    elseif path:match("%.wordpiece$") then spec, why = from_compact(text)
+    else spec, why = from_vocab_txt(text) end
     if not spec then return nil, "wordpiece: " .. path .. ": " .. why end
-    local vocab, unk = spec.vocab, spec.unk
-    if vocab[unk] == nil then return nil, "wordpiece: " .. path .. ": no " .. unk .. " token in its vocabulary" end
-    local size = 0
-    for _ in pairs(vocab) do size = size + 1 end
-    return setmetatable({ vocab = vocab, unk = unk, unk_id = vocab[unk], prefix = spec.prefix,
-                          max_chars = spec.max_chars, added = spec.added, vocab_size = size, _cache = {}, _cached = 0 },
-                        Tok)
+    return build(spec, path)
+end
+
+--- A GGUF model's BERT vocabulary (g: an open luamemo.nn.gguf file) → a tokenizer | nil, why. Also tok.cls_id,
+--- tok.sep_id, tok.pad_id from the file (nil when it names none).
+function M.from_gguf(g)
+    local spec, why = from_gguf(g)
+    if not spec then return nil, "wordpiece: " .. why end
+    return build(spec, "the GGUF")
 end
 
 return M

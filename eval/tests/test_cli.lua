@@ -375,9 +375,16 @@ end
 local p1 = base .. "-p1"
 local out = cal(p1)
 local rc1 = H.slurp(p1 .. "/.luamemorc") or ""
-check("not installed: the probe says so, and calibrate offers it with its size",
-    out:find("Static: not set up — potion-base-8M: not installed", 1, true) ~= nil
-    and out:find("Static embedder: potion-base-8M (29.5 MB) runs in pure Lua", 1, true) ~= nil, out:sub(1, 2000))
+-- (the model calibrate picks by this machine's free memory — q8 under 1 GiB available, f16 otherwise or unknown —
+-- taken from what calibrate printed: free memory read again here could fall on the other side of the line; the pick
+-- by memory itself is test_nn_static's, with the memory stubbed)
+local models = require("luamemo.models")
+local pick = out:match("Static: not set up — (%S+): not installed")
+local pick_size = pick and models.get(pick) and require("luamemo.util").size_text(models.size(models.get(pick)))
+check("not installed: the probe says so, and calibrate offers the model picked for a machine (q8 or f16), with its "
+    .. "size", (pick == models.pick_static(0) or pick == models.pick_static(nil)) and pick_size
+    and out:find("Static embedder: " .. pick .. " (" .. pick_size .. ") runs in pure Lua", 1, true) ~= nil,
+    tostring(pick) .. "\n" .. out:sub(1, 2000))
 check("… asked first: nothing is downloaded without an answer (non-interactive: skipped), hash is recorded",
     out:find("Download and install it? [y/N] (non-interactive: skipping)", 1, true) ~= nil
     and H.rc_get(rc1, "MEMO_EMBEDDER") == "hash" and H.rc_get(rc1, "MEMO_STATIC_MODEL") == nil
@@ -390,8 +397,8 @@ check("a static model that answers: picked, and recorded — the embedder, the m
     out:find("Static: ready", 1, true) ~= nil and H.rc_get(rc2, "MEMO_EMBEDDER") == "static"
     and H.rc_get(rc2, "MEMO_STATIC_MODEL") == model and H.rc_get(rc2, "MEMO_EMBED_DIM") == tostring(H.STATIC.DIM)
     and not out:find("Static embedder: ", 1, true), rc2 .. "\n" .. out:sub(1, 1500))
--- The offer answered. A models release of the test's own (file://, H.models_release), whose default static model is
--- a small working one; curl answers file:// (the download) and nothing else (no embedding service here either).
+-- The offer answered. A models release of the test's own (file://, H.models_release), whose static model picked for
+-- any machine is a small working one; curl answers file:// (the download) and nothing else (no embedding service here either).
 if not (sh("command -v script")):find("script", 1, true) then
     io.write("[INFO] `script` (util-linux) not found — the offer's answers skipped\n")
 else

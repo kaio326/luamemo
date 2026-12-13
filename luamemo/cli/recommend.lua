@@ -185,7 +185,8 @@ function M.decide(profile)
     end
 
     -- The static embedder (pure Lua, a Model2Vec model's word vectors; plan Phase 5.4): no service, no native
-    -- code, one ~30 MB model. Below a set-up GGUF model or a running service, above hash.
+    -- code, a model of 7.5–15 MB (calibrate picks it by free memory: luamemo.models.pick_static). Below a set-up GGUF
+    -- model or a running service, above hash.
     local static = profile.static_ready   -- { name, dim }: installed, and it answered an embedding
     if not result and static then
         note("The static embedder's model " .. static.name .. " is installed and answered -> static (pure Lua, "

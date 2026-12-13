@@ -1,0 +1,142 @@
+-- eval/nn/nn_test.lua — what the engine's tests share (test_nn_kernels, test_nn_llama, test_nn_bert,
+-- test_nn_fixture) and eval/nn/nn_fixture.lua: the C library built as a user builds it, a seeded generator, the GGUF
+-- type ids, the scale fields of quantised blocks, a weight's values as the engine reads them, and comparisons.
+--
+--   NT.native(base)          the C library built into <base>/data/luamemo/native (nnkern/build.sh, as a user builds
+--                            it) → { K = the pure-Lua twin, N = the library's kernels | nil, built, out (the build's
+--                            output), have_cc, path }. Needs the test harness (a test file's own process).
+--   NT.random(seed)          → rnd() in (0, 1), normal(), irand(n) in 0 .. n − 1: eval/lib's MINSTD stream, the same
+--                            numbers every run and on every machine
+--   NT.TYPE_ID               a kernel type name ("q4_k") → its GGUF type id (12), from luamemo.nn.gguf.TYPES
+--   NT.each_scale(wt, n, f)  calls f(offset) for each fp16 scale field of n values of type wt, block after block (Q4_K:
+--                            d, then dmin); nothing for a type without block scales
+--   NT.values(K, wt, bytes, n)  the n values a weight's bytes hold, as the engine reads them (a 1-based list)
+--   NT.model(kv, o, make_weight, normal)  → B, a test model being built: the metadata kv with o.kv_extra added,
+--                            o.kv_set's entries in place of theirs (key → entry), o.drop's keys and tensor names left
+--                            out (a dropped tensor still gets its reference values). B.weight(name, wt, d_in, d_out,
+--                            sigma) (make_weight(wt, d_in, d_out, sigma) → bytes, values); B.vector(name, n, around,
+--                            spread) (F32 values around + normal() · spread, spread 0.1 when nil); B.ref = { W = { name
+--                            → { d_in, d_out, v } }, V = { name → values } }; B.write(path) writes the GGUF, with
+--                            o.tensors_extra added. Needs the test harness.
+--   NT.cosine(a, b, n)       a: a float *, b: a 1-based list
+--   NT.bits_of(p, n)         n floats at p as their bits (a 1-based list of integers)
+--   NT.same_bits(a, b)       → true | false, which value differs (or that the lengths do)
+
+local ffi = require("luamemo.native.loader").ffi
+local kernels = require("luamemo.nn.kernels")
+
+local NT = {}
+
+function NT.native(base)
+    local H = require("eval.tests._harness")
+    local q = require("luamemo.util").shell_quote
+    local r = { path = base .. "/data/luamemo/native/nnkern.so", out = "", built = false,
+        have_cc = (H.sh("command -v cc")) ~= "" }
+    if r.have_cc then
+        local code
+        r.out, code = H.sh(("XDG_DATA_HOME=%s bash nnkern/build.sh 2>&1"):format(q(base .. "/data")))
+        r.built = code == 0
+    end
+    r.K = assert(kernels.load({ kernels = "pure" }))
+    r.N = r.built and assert(kernels.load({ kernels = "native", path = r.path })) or nil
+    return r
+end
+
+function NT.random(seed)
+    local rnd = require("eval.lib").uniform(seed)
+    local function normal() return math.sqrt(-2 * math.log(rnd() + 1e-300)) * math.cos(2 * math.pi * rnd()) end
+    local function irand(n) return math.floor(rnd() * n) end
+    return rnd, normal, irand
+end
+
+NT.TYPE_ID = {}
+do
+    local names = require("luamemo.nn.tensor").TYPES   -- (the GGUF names the engine computes → the kernels' names)
+    for id, t in pairs(require("luamemo.nn.gguf").TYPES) do
+        if names[t.name] then NT.TYPE_ID[names[t.name]] = id end
+    end
+end
+
+-- where each block's fp16 scales are (byte offsets in the block)
+local SCALES = { q8_0 = { 0 }, q5_0 = { 0 }, q4_k = { 0, 2 }, q4_kx8 = { 0, 2 }, q6_k = { 208 } }
+function NT.each_scale(wt, n, f)
+    local at = SCALES[wt]
+    if not at then return end
+    local per, bytes = kernels.block(wt)
+    for b = 0, n / per - 1 do
+        for _, o in ipairs(at) do f(bytes * b + o) end
+    end
+end
+
+function NT.values(K, wt, bytes, n)
+    local vals = {}
+    if wt == "f32" then
+        local u = ffi.new("uint32_t[?]", n)   -- (the file's floats as bits, made floats through luamemo.native.floats)
+        ffi.copy(u, bytes, 4 * n)
+        local get = require("luamemo.native.floats").get
+        for i = 0, n - 1 do vals[i + 1] = get(u, i) end
+        return vals
+    end
+    local src = ffi.new("uint8_t[?]", #bytes)
+    ffi.copy(src, bytes, #bytes)
+    local out = ffi.new("float[?]", n)
+    K.dequant(wt, src, n, out)
+    for i = 0, n - 1 do vals[i + 1] = out[i] end
+    return vals
+end
+
+function NT.model(kv, o, make_weight, normal)
+    for _, e in ipairs(o.kv_extra or {}) do kv[#kv + 1] = e end
+    local drop = {}
+    for _, k in ipairs(o.drop or {}) do drop[k] = true end
+    local kept = {}
+    for _, e in ipairs(kv) do
+        if o.kv_set and o.kv_set[e[1]] then e = o.kv_set[e[1]] end
+        if not drop[e[1]] then kept[#kept + 1] = e end
+    end
+    local tensors = {}
+    local B = { ref = { W = {}, V = {} } }
+    function B.weight(name, wt, d_in, d_out, sigma)
+        local bytes, vals = make_weight(wt, d_in, d_out, sigma)
+        if not drop[name] then
+            tensors[#tensors + 1] = { name = name, dims = { d_in, d_out }, type = NT.TYPE_ID[wt], data = bytes }
+        end
+        B.ref.W[name] = { d_in = d_in, d_out = d_out, v = vals }
+    end
+    function B.vector(name, n, around, spread)
+        local x = ffi.new("float[?]", n)
+        local vals = {}
+        for i = 0, n - 1 do x[i] = around + normal() * (spread or 0.1); vals[i + 1] = x[i] end
+        if not drop[name] then tensors[#tensors + 1] = { name = name, dims = { n }, type = 0, data = ffi.string(x, 4 * n) } end
+        B.ref.V[name] = vals
+    end
+    function B.write(path)
+        local H = require("eval.tests._harness")
+        for _, t in ipairs(o.tensors_extra or {}) do tensors[#tensors + 1] = t end
+        H.write_file(path, H.gguf({ kv = kept, tensors = tensors }))
+    end
+    return B
+end
+
+function NT.cosine(a, b, n)
+    local ab, aa, bb = 0, 0, 0
+    for i = 0, n - 1 do ab = ab + a[i] * b[i + 1]; aa = aa + a[i] * a[i]; bb = bb + b[i + 1] * b[i + 1] end
+    return ab / math.sqrt(aa * bb)
+end
+
+function NT.bits_of(p, n)
+    local u = ffi.cast("const uint32_t *", p)
+    local t = {}
+    for i = 0, n - 1 do t[i + 1] = u[i] end
+    return t
+end
+
+function NT.same_bits(a, b)
+    if #a ~= #b then return false, ("lengths differ: %d vs %d"):format(#a, #b) end
+    for i = 1, #a do
+        if a[i] ~= b[i] then return false, ("value %d differs: %08x vs %08x"):format(i - 1, a[i], b[i]) end
+    end
+    return true
+end
+
+return NT

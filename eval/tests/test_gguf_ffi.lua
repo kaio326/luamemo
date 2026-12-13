@@ -20,6 +20,40 @@ local ok_req, g = pcall(require, "luamemo.embedders.gguf_ffi")
 check("module loads without error", ok_req, tostring(g))
 if not ok_req then io.write("\n0 passed, 1 failed\n"); os.exit(1) end
 
+-- The stand-in shim (eval/fixtures/stub_gguf_shim.c): a "@@NAN" text gives every value as a NaN LuaJIT would read as a
+-- table, as llama.cpp does for a model whose weights are such NaNs. The output is looked at as bits first: the embed
+-- fails with a reason and the process lives (before: 384 tables, then a segfault on the first arithmetic).
+do
+    local H = require("eval.tests._harness")
+    local stub = H.stub_shim(H.tmp_path("gguf_ffi_stub.so"))
+    if not stub then
+        io.write("[SKIP] the stand-in shim did not build (no cc)\n")
+    else
+        -- (a loaded shim stays loaded for the process: fresh module copies here, and again after for the live checks)
+        H.fresh_gguf()
+        g = require("luamemo.embedders.gguf_ffi")
+        local scfg = { embedder_model = H.tmp_path("unused.gguf"), gguf_shim_path = stub }
+        local sv, serr = g.embed("the memory store", scfg)
+        check("stand-in shim: a text embeds (384 numbers)", type(sv) == "table" and #sv == 384 and type(sv[1]) == "number",
+            serr)
+        for _, text in ipairs({ "@@NAN", "@@NAN_END" }) do
+            local nv, nerr = g.embed(text, scfg)
+            check(("stand-in shim: a crafted NaN as the %s value — nil and the reason, no crash"):format(
+                text == "@@NAN" and "first" or "last"), nv == nil
+                and tostring(nerr):find("not a finite number", 1, true) ~= nil, nv and "a vector" or nerr)
+        end
+        local mcfg = { embedder_model = scfg.embedder_model, gguf_shim_path = stub, embed_dim = 128 }
+        local mv, merr = g.embed("@@NAN", mcfg)
+        check("… also when the vector is cut to embed_dim (the branch that computes on the values)", mv == nil
+            and tostring(merr):find("not a finite number", 1, true) ~= nil, mv and "a vector" or merr)
+        local av = g.embed("the memory store", scfg)
+        check("… and the next text embeds as before", type(av) == "table" and #av == 384)
+        g.reset()
+        H.fresh_gguf()
+        g = require("luamemo.embedders.gguf_ffi")
+    end
+end
+
 -- The shim + a model are needed to exercise the real embed.
 local model = os.getenv("MEMO_GGUF_MODEL")
 if not model or model == "" then model = (os.getenv("HOME") or "") .. "/models/embeddinggemma-300M-Q8_0.gguf" end

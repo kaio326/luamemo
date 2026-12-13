@@ -86,7 +86,11 @@ end
 local function inject_static_nocap(parsed)
     local model, err = require("luamemo.embedders.static").load(parsed.dir, { max_tokens = 0 })
     if not model then return nil, err end
-    return inject(function(text) return model:embed(text) end, model.dim)
+    return inject(function(text)
+        local v, cut = model:embed(text)
+        if not v then return nil, cut end
+        return v, nil, cut
+    end, model.dim)
 end
 
 --- A fresh, private place for the scratch database: <data dir>/eval-data/scratch/rank-<unique> (0700).

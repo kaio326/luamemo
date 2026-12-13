@@ -1,0 +1,544 @@
+-- eval/tests/test_nn_llama.lua — luamemo.nn.llama, the own engine's Llama graph (plan Phase 6.7), on GGUF files
+-- written here (H.gguf): small models of random weights whose every number is known.
+--
+-- What is checked, and against what:
+--   * the pure-Lua kernels and the C library give the same logits, bit for bit, step after step (KV f32 and f16; every
+--     weight type the engine computes, the repacked Q4_K included)
+--   * the logits agree with a reference written here in float64 (no kernel, no float rounding but the weights'), the
+--     graph worked out from its definition: RMS norm, adjacent-pair RoPE, grouped-query attention, SwiGLU, residuals,
+--     biases, a tied head. The reference can tell: a reference with another RoPE pairing, the default frequency base,
+--     the default attention scale or the default epsilon is far from the engine (so the engine takes them from the file)
+--   * every constant comes from the file's metadata, or llama.cpp's default when the file has none
+--   * llama.cpp's rule for the repacked Q4_K kernel: a matmul weight with a multiple of 8 rows; never token_embd
+--   * the context: exactly ctx steps run, one more is a clean error; reset starts again at position 0
+--   * what the engine does not compute is refused by name: another architecture, rope scaling, rope_freqs, experts,
+--     a rope dimension that is not the head size, a weight type it has no kernel for, a wrong shape, a norm that holds
+--     a NaN; bad options and tokens outside the vocabulary are errors.
+-- Bit-exactness with llama.cpp itself is a dev check on real models (plan.md 6.7: CI has no llama.cpp).
+--
+--   luajit eval/tests/run.lua --only nn_llama
+
+package.path = "./?.lua;./?/init.lua;" .. package.path
+local H = require("eval.tests._harness")
+local T = H.new("nn llama")
+local check, section = T.check, T.section
+local ffi = require("luamemo.native.loader").ffi
+local kernels = require("luamemo.nn.kernels")
+local pure = require("luamemo.nn.kernels_pure")
+local gguf = require("luamemo.nn.gguf")
+local llama = require("luamemo.nn.llama")
+local util = require("luamemo.util")
+local q = util.shell_quote
+
+local base = H.tmp_path("nn_llama")
+assert(os.execute(("rm -rf %s && mkdir -p %s"):format(q(base), q(base))))
+
+-- the C library, built as a user builds it (into <data dir>/native)
+local NT = require("eval.nn.nn_test")
+local NAT = NT.native(base)
+local K, N = NAT.K, NAT.N
+
+-- seeded: the same model every run
+local _, normal, irand = NT.random(20261212)
+
+local f32 = require("luamemo.native.floats").f32
+local cosine, bits_of, same_bits = NT.cosine, NT.bits_of, NT.same_bits
+
+-- A weight of d_out rows of d_in values in type `wt` → its bytes, and its values as the engine reads them (a Lua list
+-- of doubles, row after row). F32 / F16 / BF16 / Q8_0 are written from random values; Q5_0 / Q4_K / Q6_K are random
+-- bytes with small scales (any bytes are a valid block), their values read back through the twin's dequantisation.
+local function make_weight(wt, d_in, d_out, sigma)
+    local n = d_in * d_out
+    local x = ffi.new("float[?]", n)
+    for i = 0, n - 1 do x[i] = normal() * sigma end
+    local bytes
+    if wt == "f32" then
+        bytes = ffi.string(x, 4 * n)
+    elseif wt == "f16" or wt == "bf16" or wt == "q8_0" then
+        local out = ffi.new("uint8_t[?]", kernels.row_bytes(wt, d_in) * d_out)
+        K.quant(wt, x, d_out, d_in, out)
+        bytes = ffi.string(out, ffi.sizeof(out))
+    else
+        local nb = kernels.row_bytes(wt, d_in) * d_out
+        local p = ffi.new("uint8_t[?]", nb)
+        for i = 0, nb - 1 do p[i] = irand(256) end
+        local s = (wt == "q5_0" and 0.004 or wt == "q4_k" and 0.0006 or 0.0001) * sigma   -- (q6_k: 0.0001)
+        NT.each_scale(wt, n, function(o)
+            local h = pure.f32_to_f16(math.abs(normal()) * s + 1e-6)
+            p[o] = h % 256; p[o + 1] = math.floor(h / 256)
+        end)
+        bytes = ffi.string(p, nb)
+    end
+    return bytes, NT.values(K, wt, bytes, n)
+end
+
+-- A Llama model: o.d, o.n_layer, o.n_ff, o.n_head, o.n_head_kv, o.vocab, o.ctx_train, o.eps, o.base (nil: not in the
+-- file), o.scale (nil: not in the file), o.types[layer][name] ("f32" when not named), o.tok, o.out (nil: tied head),
+-- o.bias (every optional bias), o.kv_extra / o.tensors_extra (added), o.drop (keys or tensor names left out), o.kv_set
+-- (keys written with another type and value). → path, ref (the values the reference computes with)
+local function write_model(name, o)
+    local hd = o.d / o.n_head
+    local kv = {
+        { "general.architecture", "string", o.arch or "llama" },
+        { "llama.embedding_length", "u32", o.d }, { "llama.block_count", "u32", o.n_layer },
+        { "llama.feed_forward_length", "u32", o.n_ff }, { "llama.attention.head_count", "u32", o.n_head },
+        { "llama.attention.head_count_kv", "u32", o.n_head_kv }, { "llama.context_length", "u32", o.ctx_train },
+        { "llama.attention.layer_norm_rms_epsilon", "f32", o.eps }, { "llama.rope.dimension_count", "u32", hd },
+    }
+    if o.base then kv[#kv + 1] = { "llama.rope.freq_base", "f32", o.base } end
+    if o.scale then kv[#kv + 1] = { "llama.attention.scale", "f32", o.scale } end
+    local B = NT.model(kv, o, make_weight, normal)
+    local weight, vector, ref = B.weight, B.vector, B.ref
+    local nkv = o.n_head_kv * hd
+    weight("token_embd.weight", o.tok or "f32", o.d, o.vocab, 1)
+    for l = 0, o.n_layer - 1 do
+        local p, ty = "blk." .. l .. ".", (o.types or {})[l] or {}
+        local s_in, s_ff = 1 / math.sqrt(o.d), 1 / math.sqrt(o.n_ff)
+        vector(p .. "attn_norm.weight", o.d, 1)
+        weight(p .. "attn_q.weight", ty.q or "f32", o.d, o.d, 2 * s_in)
+        weight(p .. "attn_k.weight", ty.k or "f32", o.d, nkv, 2 * s_in)
+        weight(p .. "attn_v.weight", ty.v or "f32", o.d, nkv, s_in)
+        weight(p .. "attn_output.weight", ty.o or "f32", o.d, o.d, s_in)
+        vector(p .. "ffn_norm.weight", o.d, 1)
+        weight(p .. "ffn_gate.weight", ty.g or "f32", o.d, o.n_ff, 2 * s_in)
+        weight(p .. "ffn_up.weight", ty.u or "f32", o.d, o.n_ff, s_in)
+        weight(p .. "ffn_down.weight", ty.dn or "f32", o.n_ff, o.d, s_ff)
+        if o.bias then
+            vector(p .. "attn_q.bias", o.d, 0); vector(p .. "attn_k.bias", nkv, 0)
+            vector(p .. "attn_v.bias", nkv, 0); vector(p .. "attn_output.bias", o.d, 0)
+            vector(p .. "ffn_gate.bias", o.n_ff, 0); vector(p .. "ffn_up.bias", o.n_ff, 0)
+            vector(p .. "ffn_down.bias", o.d, 0)
+        end
+    end
+    vector("output_norm.weight", o.d, 1)
+    if o.out then weight("output.weight", o.out, o.d, o.vocab, 2 / math.sqrt(o.d)) end
+    local path = base .. "/" .. name .. ".gguf"
+    B.write(path)
+    ref.o, ref.hd = o, hd
+    return path, ref
+end
+
+-- ── the float64 reference ─────────────────────────────────────────────────────────────────────────────────────────
+-- The graph from its definition, in doubles. how.pairing: "adjacent" (GGUF's permuted q / k: RoPE NORM) or "halves"
+-- (NEOX); how.base / how.scale / how.eps: the constants to use (default: the file's, or llama.cpp's defaults).
+local function reference(ref, how)
+    how = how or {}
+    local o, hd = ref.o, ref.hd
+    local eps = how.eps or f32(o.eps)
+    local fbase = how.base or (o.base and f32(o.base) or 10000)
+    local scale = how.scale or (o.scale and f32(o.scale) or 1 / math.sqrt(hd))
+    local group = o.n_head / o.n_head_kv
+    local nkv = o.n_head_kv * hd
+    local W, V = ref.W, ref.V
+    local function mat(name, x, bias)
+        local w = W[name]
+        local out = {}
+        for r = 0, w.d_out - 1 do
+            local s, off = 0, r * w.d_in
+            for i = 1, w.d_in do s = s + w.v[off + i] * x[i] end
+            out[r + 1] = s + (bias and V[bias] and V[bias][r + 1] or 0)
+        end
+        return out
+    end
+    local function norm(x, wname)
+        local ss = 0
+        for i = 1, #x do ss = ss + x[i] * x[i] end
+        local r = 1 / math.sqrt(ss / #x + eps)
+        local out, w = {}, V[wname]
+        for i = 1, #x do out[i] = x[i] * r * w[i] end
+        return out
+    end
+    local function rope(v, heads, pos)
+        for h = 0, heads - 1 do
+            for i = 0, hd / 2 - 1 do
+                local theta = pos * fbase ^ (-2 * i / hd)
+                local c, s = math.cos(theta), math.sin(theta)
+                local a, b
+                if how.pairing == "halves" then a, b = h * hd + i + 1, h * hd + i + hd / 2 + 1
+                else a, b = h * hd + 2 * i + 1, h * hd + 2 * i + 2 end
+                local x0, x1 = v[a], v[b]
+                v[a], v[b] = x0 * c - x1 * s, x0 * s + x1 * c
+            end
+        end
+    end
+    local st = { pos = 0, K = {}, V = {} }
+    for l = 0, o.n_layer - 1 do st.K[l], st.V[l] = {}, {} end
+    function st.step(token)
+        local pos = st.pos
+        local tw = W["token_embd.weight"]
+        local x = {}
+        for i = 1, o.d do x[i] = tw.v[token * o.d + i] end
+        for l = 0, o.n_layer - 1 do
+            local p = "blk." .. l .. "."
+            local h = norm(x, p .. "attn_norm.weight")
+            local Q = mat(p .. "attn_q.weight", h, p .. "attn_q.bias")
+            local Kc = mat(p .. "attn_k.weight", h, p .. "attn_k.bias")
+            local Vc = mat(p .. "attn_v.weight", h, p .. "attn_v.bias")
+            rope(Q, o.n_head, pos); rope(Kc, o.n_head_kv, pos)
+            st.K[l][pos], st.V[l][pos] = Kc, Vc
+            local A = {}
+            for hh = 0, o.n_head - 1 do
+                local kvh = math.floor(hh / group)
+                local s, mx = {}, -math.huge
+                for t = 0, pos do
+                    local d = 0
+                    for j = 1, hd do d = d + Q[hh * hd + j] * st.K[l][t][kvh * hd + j] end
+                    s[t] = d * scale
+                    if s[t] > mx then mx = s[t] end
+                end
+                local sum = 0
+                for t = 0, pos do s[t] = math.exp(s[t] - mx); sum = sum + s[t] end
+                for j = 1, hd do
+                    local a = 0
+                    for t = 0, pos do a = a + s[t] / sum * st.V[l][t][kvh * hd + j] end
+                    A[hh * hd + j] = a
+                end
+            end
+            local Ov = mat(p .. "attn_output.weight", A, p .. "attn_output.bias")
+            for i = 1, o.d do x[i] = x[i] + Ov[i] end
+            h = norm(x, p .. "ffn_norm.weight")
+            local G = mat(p .. "ffn_gate.weight", h, p .. "ffn_gate.bias")
+            local U = mat(p .. "ffn_up.weight", h, p .. "ffn_up.bias")
+            for i = 1, o.n_ff do U[i] = G[i] / (1 + math.exp(-G[i])) * U[i] end
+            local Dn = mat(p .. "ffn_down.weight", U, p .. "ffn_down.bias")
+            for i = 1, o.d do x[i] = x[i] + Dn[i] end
+        end
+        local h = norm(x, "output_norm.weight")
+        st.pos = pos + 1
+        return mat(W["output.weight"] and "output.weight" or "token_embd.weight", h)
+    end
+    return st
+end
+
+local function open_model(path, opts)
+    local g = assert(gguf.open(path))
+    local m, why = llama.load(g, opts)
+    return m, why, g
+end
+
+-- runs tokens through a model → { the logits' bits per step }, { the logits as floats per step }
+local function run(m, tokens)
+    local bits, vals = {}, {}
+    for s, t in ipairs(tokens) do
+        local lg = m:step(t)
+        bits[s] = bits_of(lg, m.vocab_size)
+        local v = ffi.new("float[?]", m.vocab_size)
+        ffi.copy(v, lg, 4 * m.vocab_size)
+        vals[s] = v
+    end
+    return bits, vals
+end
+
+-- ── the models ────────────────────────────────────────────────────────────────────────────────────────────────────
+-- A: every weight F32, every bias, grouped-query attention (4 heads on 2), an output.weight of its own, constants far
+-- from the defaults (so a default used instead shows)
+local A_OPTS = { d = 32, n_layer = 2, n_ff = 48, n_head = 4, n_head_kv = 2, vocab = 19, ctx_train = 64,
+                 eps = 0.05, base = 7, scale = 0.6, bias = true, out = "f32" }
+local A_path, A_ref = write_model("a_f32", A_OPTS)
+-- B: every weight type, each where a real model has it, a tied Q4_K head, no freq_base or scale in the file (llama.cpp's
+-- defaults), multi-query attention (4 heads on 1), the default context (8192 in the file: at most 4096)
+local B_OPTS = { d = 256, n_layer = 2, n_ff = 256, n_head = 4, n_head_kv = 1, vocab = 24, ctx_train = 8192,
+                 eps = 1e-5, tok = "q4_k",
+                 types = { [0] = { q = "q4_k", k = "q8_0", v = "q5_0", o = "f16", g = "bf16", u = "q6_k", dn = "q4_k" },
+                           [1] = { q = "q6_k", k = "q4_k", v = "f16", o = "q8_0", g = "q4_k", u = "q5_0", dn = "q6_k" } } }
+local B_path, B_ref = write_model("b_types", B_OPTS)
+local A_TOKENS = { 3, 0, 18, 3, 7, 11 }
+local B_TOKENS = { 5, 23, 0, 5, 12 }
+
+section("constants: each from the file's metadata, or llama.cpp's default when the file has none", function()
+    local m, why = open_model(A_path, { kernels = K })
+    check("A loads", m ~= nil, why)
+    if not m then return end
+    local c = m.constants
+    check("sizes from the file (embedding 32, 2 layers, ffn 48, 4 heads on 2, head size 8)",
+        c.n_embd == 32 and c.n_layer == 2 and c.n_ff == 48 and c.n_head == 4 and c.n_head_kv == 2 and c.hd == 8
+        and c.n_rot == 8 and c.group == 2)
+    check("eps, freq_base, the attention scale: the file's f32 values", c.eps == f32(0.05) and c.freq_base == f32(7)
+        and c.kq_scale == f32(0.6), ("%.9g %.9g %.9g"):format(c.eps, c.freq_base, c.kq_scale))
+    check("ctx: the given one", select(1, open_model(A_path, { kernels = K, ctx = 5 })).ctx == 5)
+    check("vocabulary from token_embd's rows", m.vocab_size == 19)
+    local mb = assert(open_model(B_path, { kernels = K }))
+    check("B: no freq_base in the file → 10000; no scale → 1/sqrtf(head size) as a float",
+        mb.constants.freq_base == 10000 and mb.constants.kq_scale == f32(1 / f32(math.sqrt(64))))
+    check("B: the default context is the file's, at most 4096", mb.ctx == 4096 and llama.MAX_DEFAULT_CTX == 4096)
+    check("B: a cache of f16 unless asked", mb.kv == "f16")
+    local p0 = write_model("scale0", { d = 32, n_layer = 1, n_ff = 32, n_head = 2, n_head_kv = 2, vocab = 4,
+        ctx_train = 16, eps = 1e-6, scale = 0 })
+    local m0 = assert(open_model(p0, { kernels = K }))
+    check("attention.scale 0 means unset (1/sqrtf(16))", m0.constants.kq_scale == f32(1 / f32(math.sqrt(16))))
+    local pkv = write_model("no_kv_count", { d = 32, n_layer = 1, n_ff = 32, n_head = 2, n_head_kv = 2, vocab = 4,
+        ctx_train = 16, eps = 1e-6, drop = { "llama.attention.head_count_kv" } })
+    local mkv = assert(open_model(pkv, { kernels = K }))
+    check("no head_count_kv: as many as the heads", mkv.constants.n_head_kv == 2)
+end)
+
+section("the repacked Q4_K: a matmul weight with a multiple of 8 rows, never token_embd", function()
+    local m = assert(open_model(B_path, { kernels = K }))
+    local L0, L1 = m.L[0], m.L[1]
+    check("attn_q Q4_K of 256 rows → q4_kx8", L0.q.type == "q4_kx8")
+    check("ffn_down Q4_K of 256 rows → q4_kx8", L0.dn.type == "q4_kx8")
+    check("attn_k Q4_K of 64 rows → q4_kx8", L1.k.type == "q4_kx8")
+    check("the other types as they are", L0.k.type == "q8_0" and L0.v.type == "q5_0" and L0.o.type == "f16"
+        and L0.g.type == "bf16" and L0.u.type == "q6_k" and L1.q.type == "q6_k")
+    check("token_embd Q4_K (24 rows): not repacked, and the tied head is token_embd",
+        m.tok.type == "q4_k" and m.out == m.tok)
+    local o24 = {}
+    for k, v in pairs(B_OPTS) do o24[k] = v end
+    o24.out = "q4_k"
+    local mo = assert(open_model((write_model("b_out24", o24)), { kernels = K }))
+    check("output.weight Q4_K of 24 rows → q4_kx8 (a matmul weight)", mo.out.type == "q4_kx8")
+    local o20 = {}
+    for k, v in pairs(o24) do o20[k] = v end
+    o20.vocab = 20
+    local m20 = assert(open_model((write_model("b_out20", o20)), { kernels = K }))
+    check("output.weight Q4_K of 20 rows → q4_k", m20.out.type == "q4_k")
+end)
+
+-- the reference's agreement, measured here once per case (a cosine near 1 for every step)
+local function worst_cosine(vals, ref_steps, n)
+    local worst = 1
+    for s = 1, #vals do worst = math.min(worst, cosine(vals[s], ref_steps[s], n)) end
+    return worst
+end
+local function ref_run(ref, tokens, how)
+    local st, out = reference(ref, how), {}
+    for s, t in ipairs(tokens) do out[s] = st.step(t) end
+    return out
+end
+
+section("the logits agree with the float64 reference, and the reference can tell", function()
+    local refA = ref_run(A_ref, A_TOKENS)
+    for _, kv in ipairs({ "f32", "f16" }) do
+        local m = assert(open_model(A_path, { kernels = K, kv = kv }))
+        local _, vals = run(m, A_TOKENS)
+        local w = worst_cosine(vals, refA, 19)
+        local need = kv == "f32" and 0.9999999 or 0.99999
+        check(("A, KV %s: every step's cosine ≥ %s (worst %.9f)"):format(kv, need, w), w >= need)
+    end
+    local m = assert(open_model(A_path, { kernels = K, kv = "f32" }))
+    local _, vals = run(m, A_TOKENS)
+    for _, wrong in ipairs({
+        { "RoPE on halves (NEOX) instead of adjacent pairs", { pairing = "halves" } },
+        { "freq_base 10000 (the default) instead of the file's", { base = 10000 } },
+        { "the default attention scale instead of the file's", { scale = 1 / math.sqrt(8) } },
+        { "eps 1e-5 instead of the file's", { eps = 1e-5 } },
+    }) do
+        local w = worst_cosine(vals, ref_run(A_ref, A_TOKENS, wrong[2]), 19)
+        check(("the engine is far from a reference with %s (worst %.6f)"):format(wrong[1], w), w < 0.9999)
+    end
+    local refB = ref_run(B_ref, B_TOKENS)
+    for _, kv in ipairs({ "f32", "f16" }) do
+        local mb = assert(open_model(B_path, { kernels = K, kv = kv }))
+        local _, bv = run(mb, B_TOKENS)
+        local w = worst_cosine(bv, refB, 24)
+        check(("B (every type, activations quantised as llama.cpp does), KV %s: every step's cosine ≥ 0.9999 "
+            .. "(worst %.9f)"):format(kv, w), w >= 0.9999)
+    end
+end)
+
+section("the twin and the C library: the same logits, bit for bit", function()
+    if not N then io.write("[SKIP] no native library: " .. (NAT.have_cc and NAT.out or "no C compiler") .. "\n") return end
+    for _, case in ipairs({ { "A", A_path, A_TOKENS }, { "B", B_path, B_TOKENS } }) do
+        for _, kv in ipairs({ "f32", "f16" }) do
+            local mp = assert(open_model(case[2], { kernels = K, kv = kv }))
+            local mn = assert(open_model(case[2], { kernels = N, kv = kv }))
+            local bp, bn = run(mp, case[3]), run(mn, case[3])
+            local ok, why = true, nil
+            for s = 1, #bp do
+                local same, w = same_bits(bp[s], bn[s])
+                if not same then ok, why = false, ("step %d: %s"):format(s, w); break end
+            end
+            check(("%s, KV %s: %d steps, every logit's bits equal"):format(case[1], kv, #case[3]), ok, why)
+        end
+    end
+    -- a context of 300 positions: past 256 the padded length grows to 300 (min(ctx, 512)), the softmax's last lanes
+    local mp = assert(open_model(A_path, { kernels = K, kv = "f16", ctx = 300 }))
+    local mn = assert(open_model(A_path, { kernels = N, kv = "f16", ctx = 300 }))
+    local ok, why = true, nil
+    for s = 1, 300 do
+        local t = (s * 7) % 19
+        local same, w = same_bits(bits_of(mp:step(t), 19), bits_of(mn:step(t), 19))
+        if not same then ok, why = false, ("step %d: %s"):format(s, w); break end
+    end
+    check("A, 300 steps with ctx 300 (the padded length 256, then 300): equal at every step", ok, why)
+end)
+
+section("the context: exactly ctx steps, then a clean error; reset starts again", function()
+    local m = assert(open_model(A_path, { kernels = K, kv = "f32", ctx = 3 }))
+    local first = bits_of(m:step(4), 19)
+    m:step(5); m:step(6)
+    check("three steps in a context of three", m.pos == 3)
+    local ok, err = pcall(m.step, m, 7)
+    check("the fourth is an error naming the full context", not ok and tostring(err):find("context is full", 1, true)
+        and tostring(err):find("3 positions", 1, true), tostring(err))
+    check("… and changes nothing", m.pos == 3)
+    m:reset()
+    check("reset: position 0", m.pos == 0)
+    check("the same token at position 0 again: the same logits", same_bits(bits_of(m:step(4), 19), first))
+    local m2 = assert(open_model(A_path, { kernels = K, kv = "f32", ctx = 3 }))
+    m2:step(4); m2:step(9)
+    m:step(9)
+    check("after reset the cache is overwritten (a fresh model gives the same second step)",
+        same_bits(bits_of(m.logits, 19), bits_of(m2.logits, 19)))
+end)
+
+section("tokens and options: errors, not guesses", function()
+    local m = assert(open_model(A_path, { kernels = K }))
+    for _, t in ipairs({ -1, 19, 1.5, "3", 0 / 0 }) do
+        local ok, err = pcall(m.step, m, t)
+        check(("token %s is refused, naming the range"):format(tostring(t)), not ok and tostring(err):find("0..18", 1, true),
+            tostring(err))
+    end
+    check("a refused token leaves the position", m.pos == 0)
+    for _, o in ipairs({ { ctx = 0 }, { ctx = 2.5 }, { ctx = "8" } }) do
+        local mm, why = open_model(A_path, { kernels = K, ctx = o.ctx })
+        check(("ctx %s is refused"):format(tostring(o.ctx)), mm == nil and why:find("ctx", 1, true), why)
+    end
+    local mm, why = open_model(A_path, { kernels = K, kv = "q8_0" })
+    check("kv q8_0 is refused (f16 or f32)", mm == nil and why:find("f16 or f32", 1, true), why)
+end)
+
+section("what the engine does not compute is refused by name", function()
+    local small = { d = 32, n_layer = 1, n_ff = 32, n_head = 2, n_head_kv = 2, vocab = 4, ctx_train = 16, eps = 1e-6 }
+    local function with(t)
+        local o = {}
+        for k, v in pairs(small) do o[k] = v end
+        for k, v in pairs(t) do o[k] = v end
+        return o
+    end
+    local nan = ffi.new("uint32_t[32]")
+    for i = 0, 31 do nan[i] = 0x3f800000 end
+    nan[5] = 0x7fc00001
+    for _, case in ipairs({
+        { "another architecture", with({ arch = "qwen2" }), "architecture is qwen2" },
+        { "rope scaling", with({ kv_extra = { { "llama.rope.scaling.type", "string", "linear" } } }), "rope scaling linear" },
+        { "rope_freqs factors", with({ tensors_extra = { { name = "rope_freqs.weight", dims = { 8 }, type = 0,
+            data = ("\0"):rep(32) } } }), "rope_freqs" },
+        { "experts", with({ kv_extra = { { "llama.expert_count", "u32", 8 } } }), "experts" },
+        { "a rope dimension that is not the head size",
+            with({ kv_set = { ["llama.rope.dimension_count"] = { "llama.rope.dimension_count", "u32", 8 } } }),
+            "rope.dimension_count 8 is not the head size 16" },
+        { "an odd head size", with({ d = 30, n_head = 2, n_ff = 30 }), "head size is odd" },
+        { "heads not a multiple of the kv heads", with({ n_head = 4, n_head_kv = 3 }), "multiple of head_count_kv" },
+        { "a missing size", with({ drop = { "llama.block_count" } }), "block_count is missing" },
+        { "a size that is no whole number",
+            with({ kv_set = { ["llama.feed_forward_length"] = { "llama.feed_forward_length", "f32", 31.5 } } }),
+            "feed_forward_length is not a whole number" },
+        { "a negative attention scale", with({ scale = -1 }), "attention.scale" },
+        { "a weight type with no kernel (Q4_0)", with({ tensors_extra = {}, drop = { "blk.0.ffn_up.weight" },
+            extra_q40 = true }), "is Q4_0" },
+        { "a missing weight", with({ drop = { "blk.0.attn_k.weight" } }), "blk.0.attn_k.weight" },
+        { "a weight of another shape", with({ swap_shape = true }), "metadata says" },
+        { "a norm holding a NaN", with({ nan_norm = true }), "not a finite number" },
+        { "an embedding length the heads don't divide", with({ n_head = 3, n_head_kv = 3 }),
+            "embedding_length is not a multiple of head_count" },
+        { "a rope base of 0", with({ base = 0 }), "rope.freq_base is not positive" },
+        { "no layers", with({ kv_set = { ["llama.block_count"] = { "llama.block_count", "u32", 0 } } }),
+            "llama.block_count is 0, less than 1" },
+        { "a size that is no number",
+            with({ kv_set = { ["llama.embedding_length"] = { "llama.embedding_length", "string", "32" } } }),
+            "llama.embedding_length is not a number" },
+        { "a token embedding that is no matrix (1-D)", with({ drop = { "token_embd.weight" },
+            tensors_extra = { { name = "token_embd.weight", dims = { 128 }, type = 0, data = ("\0"):rep(512) } } }),
+            "token_embd.weight is 128, not a matrix" },
+    }) do
+        local o = case[2]
+        if o.extra_q40 then
+            o.tensors_extra = { { name = "blk.0.ffn_up.weight", dims = { 32, 32 }, type = 2, data = ("\0"):rep(18 * 32) } }
+        elseif o.swap_shape then
+            o.drop = { "blk.0.ffn_gate.weight" }
+            o.tensors_extra = { { name = "blk.0.ffn_gate.weight", dims = { 32, 31 }, type = 0, data = ("\0"):rep(4 * 32 * 31) } }
+        elseif o.nan_norm then
+            o.drop = { "blk.0.ffn_norm.weight" }
+            o.tensors_extra = { { name = "blk.0.ffn_norm.weight", dims = { 32 }, type = 0, data = ffi.string(nan, 128) } }
+        end
+        local p = write_model("refuse_" .. case[1]:gsub("%W", "_"), o)
+        local m, why = open_model(p, { kernels = K })
+        check(case[1] .. " is refused, by name", m == nil and tostring(why):find(case[3], 1, true), tostring(why))
+    end
+    local ok = open_model((write_model("scaling_none", with({ kv_extra = { { "llama.rope.scaling.type", "string", "none" } } }))),
+        { kernels = K })
+    check("rope scaling \"none\" is no scaling", ok ~= nil)
+end)
+
+section("the trace hook: llama.cpp's stages in order", function()
+    local m = assert(open_model(A_path, { kernels = K, kv = "f32" }))
+    local seen = {}
+    m.trace = function(stage, layer, _, n, head)
+        if layer == nil or (layer == 0 and (head == nil or head == 0)) then seen[#seen + 1] = stage .. ":" .. n end
+    end
+    m:step(1)
+    local want = { "embd:32", "attn_norm:32", "Qcur:32", "Kcur:16", "Vcur:16", "Qcur_rope:32", "Kcur_rope:16", "kq:1",
+                   "kq_soft_max:1", "kqv_out:32", "attn_out:32", "ffn_inp:32", "ffn_norm:32", "ffn_gate:48", "ffn_up:48",
+                   "ffn_swiglu:48", "ffn_out:32", "l_out:32", "result_norm:32", "result_output:19" }
+    check("each stage once (layer 0, head 0), with its length", table.concat(seen, " ") == table.concat(want, " "),
+        table.concat(seen, " "))
+end)
+
+section("luamemo.nn.tensor directly: vectors of each type, the refusals, buffers", function()
+    local tensor = require("luamemo.nn.tensor")
+    local function halves(list) return ffi.string(ffi.new("uint16_t[?]", #list, list), 2 * #list) end
+    local tensors = {
+        { name = "v.f32", dims = { 4 }, type = 0, data = ffi.string(ffi.new("float[4]", { 1.5, -2, 0.25, 3 }), 16) },
+        -- 1.5, −2, 0.25, 3 as halves and as bfloat16s
+        { name = "v.f16", dims = { 4 }, type = 1, data = halves({ 0x3e00, 0xc000, 0x3400, 0x4200 }) },
+        { name = "v.bf16", dims = { 4 }, type = 30, data = halves({ 0x3fc0, 0xc000, 0x3e80, 0x4040 }) },
+        { name = "v.f16nan", dims = { 4 }, type = 1, data = halves({ 0x3e00, 0x7e00, 0x3400, 0x4200 }) },
+        { name = "v.bf16nan", dims = { 4 }, type = 30, data = halves({ 0x3fc0, 0xc000, 0x3e80, 0x7fc1 }) },
+        { name = "v.q8_0", dims = { 32 }, type = 8, data = ("\0"):rep(34) },
+        { name = "m.q8_0", dims = { 32, 1 }, type = 8, data = ("\0"):rep(34) },
+        { name = "m.f32", dims = { 4, 2 }, type = 0, data = ("\0"):rep(32) },
+        { name = "m.3d", dims = { 4, 2, 1 }, type = 0, data = ("\0"):rep(32) },
+        -- row 1: 1, a NaN whose payload LuaJIT reads as a table, 2, 3
+        { name = "m.f32nan", dims = { 4, 2 }, type = 0, data = ffi.string(ffi.new("uint32_t[8]",
+            { 0, 0, 0, 0, 0x3f800000, 0xffd00001, 0x40000000, 0x40400000 }), 32) },
+    }
+    local path = base .. "/tensor_direct.gguf"
+    H.write_file(path, H.gguf({ kv = { { "general.architecture", "string", "llama" } }, tensors = tensors }))
+    local g = assert(gguf.open(path))
+    local function values(p) return p and ("%g %g %g %g"):format(p[0], p[1], p[2], p[3]) or "nil" end
+    for _, name in ipairs({ "v.f32", "v.f16", "v.bf16" }) do
+        local v, why = tensor.vector(g, name, 4)
+        check(name .. ": read back exactly", values(v) == "1.5 -2 0.25 3", values(v) .. " " .. tostring(why))
+    end
+    for _, name in ipairs({ "v.f16nan", "v.bf16nan" }) do
+        local v, why = tensor.vector(g, name, 4)
+        check(name .. ": a NaN is refused", v == nil and tostring(why):find("not a finite number", 1, true), why)
+    end
+    local v, why = tensor.vector(g, "v.q8_0", 32)
+    check("a Q8_0 vector is refused (F32, F16 or BF16)", v == nil and tostring(why):find("must be F32, F16 or BF16", 1, true), why)
+    v, why = tensor.vector(g, "v.f32", 5)
+    check("a vector of another length is refused", v == nil and tostring(why):find("v.f32 is 4, the model's metadata says 5", 1, true), why)
+    v, why = tensor.vector(g, "m.f32", 8)
+    check("a matrix is no vector", v == nil and tostring(why):find("m.f32 is 4x2", 1, true), why)
+    local w, wwhy = tensor.weight(g, "v.f32", 4, nil)
+    check("a 1-D tensor as a weight: refused with a reason, never an error", w == nil
+        and tostring(wwhy):find("v.f32 is 4, the model's metadata says 4xnil", 1, true), wwhy)
+    w, wwhy = tensor.weight(g, "m.3d", 4, 2)
+    check("a 3-D tensor as a weight: refused", w == nil and tostring(wwhy):find("m.3d is 4x2x1", 1, true), wwhy)
+    w, wwhy = tensor.weight(g, "m.q8_0", 32, 1)
+    check("a weight of a type the engine computes reads as one", w ~= nil and w.type == "q8_0" and w.row_bytes == 34, wwhy)
+    w = assert(tensor.weight(g, "m.f32", 4, 2))
+    check("a weight's shape and row size", w.d_in == 4 and w.d_out == 2 and w.row_bytes == 16)
+    -- tensor.row of an F32 matrix reads each value through its bits: a NaN from the file becomes luamemo's one NaN
+    -- (copied out as bits: the floats were stored through a float view, so never read back through a cast one)
+    local nanw = assert(tensor.weight(g, "m.f32nan", 4, 2))
+    local row1, bits1 = ffi.new("float[4]"), ffi.new("uint32_t[4]")
+    local rok, rerr = pcall(tensor.row, require("luamemo.nn.kernels").load({ kernels = "pure" }), nanw, 1, row1)
+    ffi.copy(bits1, row1, 16)
+    check("tensor.row: an F32 row's NaN read as bits — luamemo's NaN, the other values exact", rok
+        and bits1[0] == 0x3f800000 and bits1[1] == 0x7fc00000 and bits1[2] == 0x40000000 and bits1[3] == 0x40400000,
+        rok and ("%08x %08x %08x %08x"):format(bits1[0], bits1[1], bits1[2], bits1[3]) or tostring(rerr))
+    local L = tensor.loader(g, "llama")
+    check("loader.rows: a matrix's rows; absent and optional: nil, no refusal", L.rows("m.f32") == 2
+        and L.rows("none", true) == nil and L.err == nil)
+    check("loader.rows: a 1-D tensor refused, and nothing after the first refusal", L.rows("v.f32") == nil
+        and L.err == "llama: v.f32 is 4, not a matrix" and L.rows("m.f32") == nil, L.err)
+    for _, n in ipairs({ 0, 1.5, -1 }) do
+        check(("tensor.floats(%s) is an error"):format(n), not pcall(tensor.floats, n))
+    end
+    g:close()
+end)
+
+os.execute("rm -rf " .. q(base))
+T.finish()

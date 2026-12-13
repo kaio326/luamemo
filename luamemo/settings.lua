@@ -64,12 +64,14 @@ S{ env = "MEMO_EMBEDDER", key = "embedder_local", type = "string", group = "embe
       .. "from use; the base unchanged until one is trained)." }
 S{ env = "MEMO_STATIC_MODEL", key = "static_model", type = "string", group = "embedder", reembed = true,
    mcp_env = true,
-   implied = function(cfg) if cfg.embedder_local == "static" then return require("luamemo.models").DEFAULT_STATIC end end,
    doc = "The static embedder's model (MEMO_EMBEDDER=static): a model luamemo lists, installed by memo model "
-      .. "install (potion-base-8M: 256 dimensions, 29.5 MB), or a folder's path (anything with a \"/\": ./my-model) "
-      .. "holding a Model2Vec model luamemo can read — model.safetensors with one F32 \"embeddings\" table (no "
-      .. "per-token \"weights\"), a tokenizer.json with BERT's uncased WordPiece, config.json optional. Unset: "
-      .. "potion-base-8M, which must be installed." }
+      .. "install (potion-base-8M-f16: 256 dimensions, 14.6 MB; potion-base-8M-q8: the same in 8 bits, 7.5 MB; "
+      .. "potion-base-8M: in full precision, 29.5 MB), or a folder's path (anything with a \"/\": ./my-model) "
+      .. "holding a Model2Vec model luamemo can read — model.safetensors with one F32, F16 or I8 (with its F32 "
+      .. "\"scales\") \"embeddings\" table (no per-token \"weights\"), a tokenizer.json with BERT's uncased "
+      .. "WordPiece (or its compact tokenizer.wordpiece), config.json optional. No default: memo calibrate picks "
+      .. "potion-base-8M-q8 when the machine has less than 1 GiB of memory available, potion-base-8M-f16 otherwise; "
+      .. "unset, the static embedder refuses to start." }
 S{ env = "MEMO_EMBEDDER_URL", key = "embedder_url", type = "string", group = "embedder", reembed = true,
    mcp_env = true, doc = "HTTP embedder endpoint; when set, it is used instead of the in-process one." }
 S{ env = "MEMO_EMBEDDER_ADAPTER", key = "embedder_adapter", type = "string", default = "generic",
@@ -275,7 +277,7 @@ S{ env = "MEMO_MISS_THRESHOLD", key = "miss_threshold", type = "number", min = 0
    doc = "Similarity at which a new write reveals a memory a search missed (unset: the dedup threshold — one definition of \"the same memory\")." }
 S{ env = "MEMO_GEN_MODEL", key = "gen_model", type = "string", group = "learning",
    doc = "GGUF instruct model, in-process, for every generative feature: memo sense --generative, the scheduled summaries (MEMO_SUMMARIZER_ADAPTER=auto), consolidate's merge and the wording of the digest's observations." }
-S{ env = "MEMO_GEN_MARKUP", key = "gen_markup", type = "string", values = { "gemma4", "gemma", "chatml", "granite" }, group = "learning",
+S{ env = "MEMO_GEN_MARKUP", key = "gen_markup", type = "string", values = require("luamemo.chat").markups(), group = "learning",
    doc = "Chat format of the language model's turns: gemma4 (<|turn>), gemma (Gemma 1–3's <start_of_turn>), chatml (<|im_start|>) or granite (<|start_of_role|>). Unset: read from the chat template the model ships; a model with none, or one in another format, gets no prompt until this is set (memo doctor shows what was found). Set, no template is read: the template's default system turn and its empty thinking block are then not sent — leave it unset for a model whose template names its format." }
 S{ env = "MEMO_GEN_NCTX", key = "gen_n_ctx", type = "integer", implied = 4096, min = 1, group = "learning",
    doc = "Context size of the generative model." }
@@ -395,6 +397,11 @@ end
 -- conversation grows) are each found at least 95 % of the time, by eval/clustering_probe.lua on the real notes of
 -- the benchmark corpus — and the value it gave for each embedder measured so far. A new embedder is measured the
 -- same way and added here; until then it gets SAME_MEMORY_UNMEASURED, and memo doctor says so.
+local function static_named(name)   -- (the static embedder running the model `name`: embed.model_name's rule)
+    return function(cfg)
+        return cfg.embedder_local == "static" and require("luamemo.embed").model_name(cfg) == name
+    end
+end
 M.SAME_MEMORY = {
     { name = "hash", value = 0.90, match = function(cfg) return cfg.embedder_local == "hash" end,
       measured = "2026-11-27: 0.7 % wrongly matched, near-duplicates 100 %, snapshots 97.8 % (at 0.95: snapshots 51 %)" },
@@ -405,12 +412,15 @@ M.SAME_MEMORY = {
           return file:find("^embeddinggemma%-2") ~= nil
       end,
       measured = "2026-10-25, again 2026-11-27: 0.7 % wrongly matched, near-duplicates 100 %, snapshots 100 %" },
-    { name = "potion-base-8M (static)", value = 0.95,
-      match = function(cfg)
-          return cfg.embedder_local == "static" and require("luamemo.embed").model_name(cfg) == "potion-base-8M"
-      end,
+    { name = "potion-base-8M (static)", value = 0.95, match = static_named("potion-base-8M"),
       measured = "2026-12-05: 0.7 % wrongly matched, near-duplicates 100 %, snapshots 100 % (at 0.93: 2.3 % wrongly "
           .. "matched; at 0.97: snapshots 62 %)" },
+    { name = "potion-base-8M-f16 (static)", value = 0.95, match = static_named("potion-base-8M-f16"),
+      measured = "2026-12-12: the same table as potion-base-8M's at every threshold (0.7 % wrongly matched, "
+          .. "near-duplicates 100 %, snapshots 100 %)" },
+    { name = "potion-base-8M-q8 (static)", value = 0.95, match = static_named("potion-base-8M-q8"),
+      measured = "2026-12-12: 0.7 % wrongly matched, near-duplicates 100 %, snapshots 100 %, as potion-base-8M's "
+          .. "(at 0.90: 8.8 % wrongly matched, potion-base-8M's 9.3 %)" },
 }
 M.SAME_MEMORY_UNMEASURED = 0.95
 
@@ -458,13 +468,13 @@ function M.hybrid_weights(cfg, call)
     return out
 end
 
---- The static embedder's model → what MEMO_STATIC_MODEL says (a listed name or a folder's path), else the listed
---- default (luamemo.models.DEFAULT_STATIC). The one rule the embedder, the same-memory table, the embedding-space
---- signature and memo embed use.
+--- The static embedder's model → what MEMO_STATIC_MODEL says (a listed name or a folder's path) | nil: it has no
+--- default (owner, 2026-12-12 — memo calibrate picks it for the machine, luamemo.models.pick_static). The one rule the
+--- embedder, the same-memory table, the embedding-space signature and memo embed use.
 function M.static_model(cfg)
-    local v = (cfg or {}).static_model
-    if v == nil or v == "" then v = os.getenv("MEMO_STATIC_MODEL") end
-    if v == nil or v == "" then v = require("luamemo.models").DEFAULT_STATIC end
+    local v = (cfg or {}).static_model   -- (false: unset, as a merged config says it)
+    if not v or v == "" then v = os.getenv("MEMO_STATIC_MODEL") end
+    if not v or v == "" then return nil end
     return v
 end
 

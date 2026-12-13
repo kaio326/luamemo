@@ -1,0 +1,124 @@
+-- eval/nn/bpe_corpus.lua — the texts luamemo.nn.bpe is checked on against llama.cpp (plan Phase 6.4); never shipped.
+-- eval/nn/gen_bpe_fixture.lua records llama.cpp's answers for them, and eval/tests/test_nn_bpe.lua checks the Lua
+-- tokenizer gives the same; both build the list here, so nothing but the answers is stored.
+--
+--   require("eval.nn.bpe_corpus").texts(repo) → { text, … }   (repo: the checkout's root)
+--   .vocab_gguf(v) → an eval/nn/gguf_write spec of a vocabulary-only GGUF (v: eval/fixtures/bpe/vocab.json's table)
+--
+-- 1. The WordPiece corpus's texts (eval/fixtures/wordpiece/corpus.jsonl: English, Portuguese, CJK, emoji, code,
+--    every class of code point, controls). 2. Edges written by hand: whitespace runs of every kind, contractions,
+--    numbers in several scripts, special tokens inside text (whole, partial, adjacent, repeated), bytes that are not
+--    UTF-8, code points Unicode 16 added (llama.cpp's table is 15.1), long runs. 3. Seeded mixes over every block.
+-- No text holds a NUL byte: llama_ref reads the texts NUL-separated.
+
+local json = require("luamemo.json")
+
+local M = {}
+
+M.SEED = 20261210
+M.MIXES = 1400
+
+local function u(cp)
+    if cp < 0x80 then return string.char(cp) end
+    if cp < 0x800 then return string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64) end
+    if cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+    end
+    return string.char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64,
+                       0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+end
+
+local EDGES = {
+    "  leading", "trailing  ", "a  b", "a   b", "a\tb", "a\n\nb", "a \n b", "\n", "  ", " ", "\t\t", "x\r\ny",
+    "a" .. u(0xA0) .. "b", "a" .. u(0x3000) .. u(0x3000) .. "b", u(0x2028) .. "x", "x" .. u(0x85) .. "y",
+    u(0x1680) .. " a", " " .. u(0xA0) .. " x", "x " .. u(0x2003),
+    "it's", "IT'S", "we're they've I'm you'll he'd", "'s", "''", "'", "' s", "o'clock", "rock'n'roll", "don't'",
+    "'re'll'", "x'", "x'r", "x'l",
+    "123", "1234567", "3.14159", "v1.2.3", "x2", "2x", u(0xFF11) .. u(0xFF12), u(0x663) .. u(0x664), u(0x6F1),
+    u(0xB2) .. u(0xB3), u(0xBD) .. " " .. u(0xBC), u(0x216B), u(0x1D7D8) .. u(0x1D7D9), u(0x2460) .. " " .. u(0x2461),
+    "a 1 b", " 1 ", "1 2  3", " 12ab", "ab12 ",
+    "<|im_start|>", "<|im_end|>", "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n", "x<|endoftext|>y",
+    "<|im_start|><|im_end|>", "<|im_", "<|im_start", "|im_start|>", "<<|im_start|>>", "<|im_start|><|im_start|>",
+    "<repo_name>a<file_sep>b", " <|im_end|> ", "<|endoftext|><|endoftext|>", "text <filename>x.lua\n<gh_stars>5",
+    "<tool>run</tool>", "<|im<tool>", "a<unk>b", "<|im_start|>x<tool>y<|im_end|>",
+    "\xff", "a\xffb", "\xc3", "\xc3(", "\xe2\x82", "\xf0\x9f\x98", "\xed\xa0\x80", "\xc0\xaf", "\xf4\x90\x80\x80",
+    "\x80\x80", "\xe0\x80\xaf", "ok\xfe\xfd", "\xf8\x88\x80\x80\x80",
+    u(0x897) .. "x", u(0x1C89) .. u(0x1C8A), u(0x2427) .. "!", u(0x31E4), "a" .. u(0x1B4E) .. "b",
+    ("a"):rep(5000), ("="):rep(3000), (" "):rep(1000) .. "x", ("ab "):rep(1500), ("9"):rep(2000),
+    (u(0x1F600)):rep(500), (u(0x4E2D) .. u(0x6587)):rep(800),
+    u(0xFB01) .. " " .. u(0xFB02) .. " " .. u(0x212B) .. " " .. u(0xC5) .. " e" .. u(0x301) .. " " .. u(0xE9),
+    u(0x1F1E7) .. u(0x1F1F7) .. u(0x1F1F5) .. u(0x1F1F9),
+    u(0x1F469) .. u(0x200D) .. u(0x1F469) .. u(0x200D) .. u(0x1F467), "a" .. u(0x200D) .. "b",
+    "function f(x) return x * 2 end -- 'q'", "if (a && b) { c->d[i++] = 0x1F; }", "SELECT * FROM t WHERE id='5';",
+    "https://example.com/a?b=c&d=e#f", "user@example.org", "C:\\Users\\x", "#!/bin/bash\nset -eu\n", "$HOME/~",
+}
+
+-- code point blocks the mixes draw from (ASCII three times as often)
+local POOLS = {
+    { 0x20, 0x7E }, { 0x20, 0x7E }, { 0x20, 0x7E }, { 0xA0, 0x24F }, { 0x370, 0x3FF }, { 0x400, 0x4FF },
+    { 0x590, 0x6FF }, { 0x900, 0x97F }, { 0xE00, 0xE7F }, { 0x1100, 0x11FF }, { 0x2000, 0x206F }, { 0x2070, 0x22FF },
+    { 0x3000, 0x30FF }, { 0x4E00, 0x9FFF }, { 0xAC00, 0xD7A3 }, { 0xFF00, 0xFFEF }, { 0x1F300, 0x1FAFF },
+    { 0x10000, 0x1FFFF }, { 0x20000, 0x2FFFF }, { 0xE0000, 0x10FFFF }, { 0x1, 0x1F },
+}
+local WORDS = { " ", "  ", "\n", "\t", "'s", "'ll", "123", "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<tool>",
+                "<|im" }
+
+-- The keys llama.cpp needs to load a vocabulary alone (llama_ref tokenize loads vocab_only). v.tokens, v.token_type
+-- (nil: every token normal), v.merges (nil: none); v.model / v.pre (nil: gpt2 / smollm); v.bos_token_id,
+-- v.eos_token_id, v.add_bos_token, v.add_eos_token each written when given; v.kv: more entries, last.
+function M.vocab_gguf(v)
+    local types = v.token_type
+    if not types then
+        types = {}
+        for i = 1, #v.tokens do types[i] = 1 end
+    end
+    local kv = {
+        { "general.architecture", "string", "llama" },
+        { "tokenizer.ggml.model", "string", v.model or "gpt2" },
+        { "tokenizer.ggml.pre", "string", v.pre or "smollm" },
+        { "tokenizer.ggml.tokens", "array", "string", v.tokens },
+        { "tokenizer.ggml.token_type", "array", "i32", types },
+        { "tokenizer.ggml.merges", "array", "string", v.merges or {} },
+    }
+    for _, e in ipairs({ { "bos_token_id", "u32" }, { "eos_token_id", "u32" }, { "add_bos_token", "bool" },
+                         { "add_eos_token", "bool" } }) do
+        if v[e[1]] ~= nil then kv[#kv + 1] = { "tokenizer.ggml." .. e[1], e[2], v[e[1]] } end
+    end
+    for _, e in ipairs(v.kv or {}) do kv[#kv + 1] = e end
+    return { kv = kv }
+end
+
+function M.texts(repo)
+    local out = {}
+    local function add(s)
+        assert(not s:find("\0", 1, true), "bpe_corpus: a text holds a NUL")
+        if #s > 0 then out[#out + 1] = s end
+    end
+    for line in io.lines(repo .. "/eval/fixtures/wordpiece/corpus.jsonl") do
+        local t = json.decode(line).text
+        if not t:find("\0", 1, true) then add(t) end
+    end
+    for _, e in ipairs(EDGES) do add(e) end
+    local seed = M.SEED
+    local function rnd(n)
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        return seed % n + 1
+    end
+    local target = #out + M.MIXES
+    while #out < target do
+        local parts = {}
+        for _ = 1, rnd(40) do
+            if rnd(6) == 1 then
+                parts[#parts + 1] = WORDS[rnd(#WORDS)]
+            else
+                local p = POOLS[rnd(#POOLS)]
+                local cp = p[1] + rnd(p[2] - p[1] + 1) - 1
+                if not (cp >= 0xD800 and cp <= 0xDFFF) then parts[#parts + 1] = u(cp) end
+            end
+        end
+        add(table.concat(parts))
+    end
+    return out
+end
+
+return M

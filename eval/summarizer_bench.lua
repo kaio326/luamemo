@@ -271,7 +271,7 @@ local function parse_plain(text)
     return (common.summary_of({ title = first, body = rest }))
 end
 
--- The model's prompts go in its own chat format, as luamemo's summarizer writes them (generate.markup and wrap):
+-- The model's prompts go in its own chat format, as luamemo's summarizer writes them (generate.prompt):
 -- a bench that wrote its own markers once measured a model fed another model's format (plan W2).
 -- --full: the context and the request of summarizers/gguf.lua (gguf.request), not the bench's own.
 local gguf_cfg = { gen_model = args.gguf_model, gen_n_ctx = args.full and 4096 or 8192, max_tokens = 700,

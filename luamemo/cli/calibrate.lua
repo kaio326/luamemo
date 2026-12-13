@@ -534,7 +534,7 @@ function M.run(argv)
     -- The static embedder (pure Lua): checked when neither the GGUF embedder nor a service is in play.
     local static_state = { checked = false }
     if not gguf_state.ready and not ollama_state.ready and not tei_state.ready then
-        static_state = probe.static_ready(); static_state.checked = true
+        static_state = probe.static_ready(ram); static_state.checked = true
     end
     local scan   = probe.scan_project(flags.root)
 

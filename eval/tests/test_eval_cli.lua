@@ -279,8 +279,11 @@ section("embedders", function()
         and tostring(why):find("is not a folder", 1, true) ~= nil and tostring(why):find("memo model status", 1, true) ~= nil, why)
     ffi.C.unsetenv("MEMO_STATIC_MODEL")
     e, why = ev.embedder("static")
-    check("static with nothing set: the listed default, refused while not installed (the install command)", e == nil
-        and tostring(why):find("memo model install potion-base-8M", 1, true) ~= nil, why)
+    check("static with nothing set: refused — no default model; memo calibrate named", e == nil
+        and tostring(why):find("MEMO_STATIC_MODEL is not set — memo calibrate", 1, true) ~= nil, why)
+    e, why = ev.embedder("static:potion-base-8M-q8")
+    check("static:<a listed name> not installed: refused with the install command", e == nil
+        and tostring(why):find("memo model install potion-base-8M-q8", 1, true) ~= nil, why)
     ffi.C.setenv("MEMO_EMBEDDER", "static", 1)
     ffi.C.setenv("MEMO_STATIC_MODEL", model, 1)
     local m = ev.embedder("mine")

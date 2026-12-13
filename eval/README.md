@@ -302,7 +302,8 @@ ConvoMem also lacks `--skip-observations`, which is its default);
 the `--rerank*` flags.
 
 Environment the runners read: `MEMO_STATIC_MODEL` (static: a listed model, installed, or a
-Model2Vec folder's path luamemo can read — EMBEDDERS.md says which; default potion-base-8M; its own dimension), `OLLAMA_URL` / `OLLAMA_MODEL` / `OLLAMA_DIM`,
+Model2Vec folder's path luamemo can read — EMBEDDERS.md says which; required: the static embedder has no default,
+`memo calibrate` picks potion-base-8M-f16 or -q8; its own dimension), `OLLAMA_URL` / `OLLAMA_MODEL` / `OLLAMA_DIM`,
 `TEI_URL` / `TEI_MODEL` / `TEI_DIM`, `OPENAI_URL` / `OPENAI_MODEL` /
 `OPENAI_DIM` / `OPENAI_API_KEY`, `MEMO_GGUF_MODEL` / `MEMO_GGUF_DIM`,
 `RERANK_URL` / `RERANK_MODEL` / `RERANK_API_KEY` (cross-encoder),

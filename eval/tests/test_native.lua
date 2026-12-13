@@ -242,5 +242,142 @@ check("a wrong key size raises", not pcall(na.aead_encrypt, "m", "", nonce, "sho
 check("a wrong seed size raises", not pcall(na.sign_seed_keypair, "short"))
 end)
 
+-- ---------------------------------------------------------------------------
+-- LuaJIT keeps its values' types in the spare bits of a NaN: a float or double NaN read from memory whose payload reaches
+-- them is a value of another type (nil, a boolean, a string, a table), and arithmetic on some kinds crashes the process.
+section("floats read from memory luamemo did not write", function()
+io.write("\n--- floats ---\n")
+local floats = require("luamemo.native.floats")
+local vectors = require("luamemo.vectors")
+-- (a union, not a float pointer cast over a uint32_t: under the JIT, accesses through pointers of different types do
+-- not alias, so a read after a store through the other one can be hoisted and give the old bits — seen in a loop)
+local pun = ffi.new("union { float f; uint32_t u; }")
+local function bits_of(v) pun.f = v; return tonumber(pun.u) end
+check("NAN is a number that is NaN, stored as a float 0x7fc00000", type(floats.NAN) == "number"
+    and floats.NAN ~= floats.NAN and bits_of(floats.NAN) == 0x7fc00000, ("%08x"):format(bits_of(floats.NAN)))
+local nan32 = { [0x7f800001] = true, [0x7fc00000] = true, [0xffffffff] = true, [0xffd00001] = true,
+                [0x7f800000] = false, [0xff800000] = false, [0] = false, [0x80000000] = false, [0x7f7fffff] = false,
+                [0xff7fffff] = false, [0x3f800000] = false }
+local wrong = {}
+for u, want in pairs(nan32) do
+    if floats.nan32(u) ~= want then wrong[#wrong + 1] = ("nan32 %08x"):format(u) end
+    local nf = want or u == 0x7f800000 or u == 0xff800000
+    if floats.nonfinite32(u) ~= nf then wrong[#wrong + 1] = ("nonfinite32 %08x"):format(u) end
+end
+check("nan32 and nonfinite32: NaNs of both signs and any payload; infinities only non-finite; the largest finite neither",
+    #wrong == 0, table.concat(wrong, ", "))
+check("nan64: an infinity is not; low-word-only, high-word-only and negative payloads are; the largest finite is not",
+    not floats.nan64(0, 0x7ff00000) and floats.nan64(1, 0x7ff00000) and floats.nan64(0, 0x7ff00001)
+    and floats.nan64(0, 0xfffa0000) and not floats.nan64(0xffffffff, 0x7fefffff) and not floats.nan64(0, 0xfff00000))
+-- every NaN class LuaJIT could misread: the 5 payload bits that reach its type tags, both signs, quiet or not
+local bad = {}
+local buf = ffi.new("uint32_t[64]")
+for x = 0, 31 do
+    for s = 0, 1 do
+        local u = s * 0x80000000 + 0x7f800000 + x * 0x40000 + 1
+        buf[x * 2 + s] = u
+        local a = floats.from_bits(u)
+        if type(a) ~= "number" or a == a then bad[#bad + 1] = ("from_bits %08x"):format(u) end
+    end
+end
+for i = 0, 63 do
+    local v = floats.get(buf, i)
+    if type(v) ~= "number" or v == v then bad[#bad + 1] = ("get %d"):format(i) end
+end
+check("from_bits and get: all 64 NaN classes come back as a number that is NaN", #bad == 0, table.concat(bad, ", "))
+check("from_bits: a finite float and an infinity are themselves", floats.from_bits(0x3fc00000) == 1.5
+    and floats.from_bits(0xff800000) == -math.huge and floats.from_bits(0x00000001) == 2 ^ -149)
+buf[0], buf[1] = 0x3fc00000, 0xc0000000
+do
+    -- (a NaN whose payload LuaJIT reads as a table, low-word-only and negative ones, then finite doubles and infinities)
+    local nans = { { 0, 0xfffa0000 }, { 1, 0x7ff00000 }, { 0, 0x7ff80001 }, { 0xffffffff, 0xffffffff } }
+    local all = true
+    for _, w in ipairs(nans) do
+        local v = floats.from_bits64(w[1], w[2])
+        if type(v) ~= "number" or v == v then all = false end
+    end
+    check("from_bits64: NaNs of any payload come back as a number that is NaN", all)
+    check("from_bits64: a finite double and an infinity are themselves (low word first)",
+        floats.from_bits64(0, 0x3ff80000) == 1.5 and floats.from_bits64(1, 0x3ff00000) == 1 + 2 ^ -52
+        and floats.from_bits64(0, 0xfff00000) == -math.huge and floats.from_bits64(0, 0) == 0)
+end
+check("get: a finite float is itself (made from the bits it read)", floats.get(buf, 0) == 1.5 and floats.get(buf, 1) == -2)
+buf[0], buf[1], buf[2], buf[3] = 0x3f800000, 0x40000000, 0x7f800000, 0xffd00001
+check("first_nonfinite: the first index, from the given start, nil when none (or none asked)",
+    floats.first_nonfinite(buf, 0, 4) == 2 and floats.first_nonfinite(buf, 3, 1) == 3
+    and floats.first_nonfinite(buf, 0, 2) == nil and floats.first_nonfinite(buf, 0, 0) == nil)
+
+-- halves: every one of the 65,536 against the float32 it widens to, built from its bits another way (sign, the
+-- exponent rebased from 15 to 127, the mantissa moved up 13 bits; a subnormal half normalised first)
+local function half_as_bits(h)
+    local s, e, m = math.floor(h / 0x8000) * 0x80000000, math.floor(h / 0x400) % 32, h % 0x400
+    if e == 31 then return s + 0x7f800000 + m * 0x2000 end
+    if e == 0 then
+        if m == 0 then return s end
+        local k = 0
+        while m < 0x400 do m = m * 2; k = k + 1 end
+        return s + (113 - k) * 0x800000 + (m - 0x400) * 0x2000
+    end
+    return s + (e + 112) * 0x800000 + m * 0x2000
+end
+local tab = floats.f16_table()
+local hbad = {}
+for h = 0, 65535 do
+    local want = half_as_bits(h)
+    local nan = floats.nan32(want)
+    local v, t = floats.from_f16(h), tab[h]
+    local ok
+    if nan then ok = type(v) == "number" and v ~= v and bits_of(t) == 0x7fc00000
+    else ok = bits_of(v) == want and bits_of(t) == want and (want ~= 0x80000000 or 1 / v < 0) end
+    if floats.nonfinite16(h) ~= floats.nonfinite32(want) then ok = false end
+    if not ok and #hbad < 5 then hbad[#hbad + 1] = ("%04x"):format(h) end
+end
+check("from_f16, f16_table, nonfinite16: all 65,536 halves exact (−0 kept, a NaN → NAN, infinities themselves)",
+    #hbad == 0 and floats.f16_table() == tab and floats.from_f16(0x7bff) == 65504 and floats.from_f16(0x0001) == 2 ^ -24,
+    table.concat(hbad, ", "))
+
+-- vectors: a stored BLOB read as bits first
+local function blob(...) local n = select("#", ...); return ffi.string(ffi.new("uint32_t[?]", n, ...), 4 * n) end
+local okv = vectors.unpack(blob(0x3f800000, 0xbf800000, 0x00000000))
+check("unpack: a finite blob → its numbers", okv and #okv == 3 and okv[1] == 1 and okv[2] == -1 and okv[3] == 0)
+local refused = {}
+for _, u in ipairs({ 0xffd00001, 0xffec0001, 0xffffffff, 0x7fc00000, 0x7f800000, 0xff800000 }) do
+    if vectors.unpack(blob(0x3f800000, u)) ~= nil then refused[#refused + 1] = ("%08x"):format(u) end
+end
+check("unpack: a blob holding a NaN of any payload or an infinity → nil (no vector)", #refused == 0,
+    table.concat(refused, ", "))
+local q = vectors.query({ 1, 0 })
+local good = blob(0x3f800000, 0x00000000)
+check("cosine_ptr: a finite blob scores", math.abs(vectors.cosine_ptr(good, 8, 1, q) - 1) < 1e-12)
+local scores = {}
+for _, u in ipairs({ 0xffd00001, 0xffec0001, 0xffffffff, 0x7f800000 }) do
+    local s = vectors.cosine_ptr(blob(0x3f800000, u), 8, 1, q)
+    if s ~= 0 then scores[#scores + 1] = ("%08x → %s"):format(u, type(s)) end
+end
+check("cosine_ptr: a blob holding a NaN of any payload or an infinity scores 0", #scores == 0, table.concat(scores, ", "))
+
+-- the assumption floats.lua states: SQLite gives NULL for a stored NaN REAL, so its numbers are safe
+local sqlite = require("luamemo.native.sqlite")
+local path = TMP .. "/nan.db"
+local sdb = assert(sqlite.open(path))
+assert(sdb:exec("PRAGMA journal_mode = DELETE"))          -- (the row in the main file, where it is patched)
+assert(sdb:exec("CREATE TABLE t (x REAL)"))
+assert(sdb:run("INSERT INTO t (x) VALUES (?)", { 1.2345678901234567, n = 1 }))
+sdb:close()
+local fh = assert(io.open(path, "rb")); local bytes = fh:read("*a"); fh:close()
+local needle = string.char(63, 243, 192, 202, 66, 140, 89, 251)   -- 1.2345678901234567, big-endian as SQLite stores it
+local at = bytes:find(needle, 1, true)
+check("the REAL is found in the file", at ~= nil)
+if at then
+    bytes = bytes:sub(1, at - 1) .. string.char(255, 250, 0, 0, 0, 0, 0, 1) .. bytes:sub(at + 8)   -- 0xfffa…01: a "table"
+    fh = assert(io.open(path, "wb")); fh:write(bytes); fh:close()
+    sdb = assert(sqlite.open(path))
+    local r = sdb:first("SELECT x, typeof(x) AS ty FROM t", {})
+    check("a stored NaN REAL with a payload LuaJIT would misread comes back as NULL", r and r.x == nil and r.ty == "null",
+        r and (type(r.x) .. "/" .. tostring(r.ty)))
+    sdb:close()
+end
+end)
+
 os.execute("rm -rf " .. TMP)
 finish()

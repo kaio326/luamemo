@@ -5,9 +5,12 @@
 -- only where it already does: the project's releases), checks each against the SHA-256 listed here — which comes
 -- with the rock, not with the download — and installs the folder by renaming it into place: a new folder, never
 -- files rewritten under a process that has the old ones mapped (a file truncated while mapped raises SIGBUS).
--- Any other model is used by path. Gemma-licensed files are never mirrored (D7).
+-- Any other model is used by path. Gemma-licensed files are never mirrored (D7). The copies luamemo made of a listed
+-- model (potion-base-8M-f16: half precision; potion-base-8M-q8: 8 bits; both with a compact vocabulary) are pinned
+-- the same way; anyone can make them again, byte for byte, with eval/release/static_copy.lua.
 --
---   models.LIST, models.get(name) → entry | nil      models.DEFAULT_STATIC
+--   models.LIST, models.get(name) → entry | nil
+--   models.pick_static(ram_mb) → name   the static model for a machine (calibrate; memo model install with no name)
 --   models.dir(entry)        → <data dir>/models/<name>-<revision, 7 hex>
 --   models.check(entry, dir, {verify}) → true | nil, why  (DIR holds the listed files: sizes; verify: SHA-256s)
 --   models.installed(entry, {verify}) → dir | nil, why   (sizes always; verify: every SHA-256 too)
@@ -25,23 +28,20 @@ M.REPO_URL = "https://github.com/kaio326/luamemo"
 -- luamemo, so its URL stays the same across releases. Its assets are named <name>-<revision, 7 hex>-<file>.
 M.RELEASE = "models-1"
 
-M.DEFAULT_STATIC = "potion-base-8M"
+-- The static model memo calibrate (and memo model install with no name, by memory alone) picks for a machine (owner,
+-- 2026-12-12: the static embedder has no default; calibrate defines it): the 8-bit copy when the machine reports less
+-- memory available than this, the half-precision copy otherwise — and when it can't tell (macOS has no MemAvailable).
+-- The full-precision potion-base-8M stays listed, and is never picked: the half-precision copy gives the same vectors
+-- to 3·10⁻⁸.
+M.LOW_RAM_MB = 1024
 
-M.LIST = {
-    {
-        name = "potion-base-8M", kind = "static", dim = 256,
-        source = "https://huggingface.co/minishlab/potion-base-8M",
-        revision = "bf8b056651a2c21b8d2565580b8569da283cab23",
-        licence = "MIT",
-        about = "Model2Vec static embeddings (English), distilled from BAAI/bge-base-en-v1.5 by Minish Lab",
-        notice = [[
-potion-base-8M — Model2Vec static embeddings by Minish Lab (Stephan Tulkens, Thomas van Dongen),
-distilled from BAAI/bge-base-en-v1.5.
-Source: https://huggingface.co/minishlab/potion-base-8M, revision bf8b056651a2c21b8d2565580b8569da283cab23,
-copied unchanged into luamemo's GitHub releases (https://github.com/kaio326/luamemo/releases/tag/models-1).
-Licence: MIT, as the model card states (it gives no copyright line; the Model2Vec library's licence reads
-"Copyright (c) 2024 Thomas van Dongen"). The MIT licence's permission notice:
+--- The listed static model for a machine with `ram_mb` MiB available (nil: unknown) → name.
+function M.pick_static(ram_mb)
+    if type(ram_mb) == "number" and ram_mb < M.LOW_RAM_MB then return "potion-base-8M-q8" end
+    return "potion-base-8M-f16"
+end
 
+local MIT_PERMISSION = [[
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the Software without restriction, including without limitation
 the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
@@ -55,16 +55,92 @@ THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRI
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-]],
-        files = {
-            { name = "model.safetensors", size = 30236760,
-              sha256 = "f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2" },
-            { name = "tokenizer.json", size = 683666,
-              sha256 = "e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50" },
-            { name = "config.json", size = 202,
-              sha256 = "2a6ac0e9aaa356a68a5688070db78fc3a464fefe85d2f06a1905ce3718687553" },
-        },
+]]
+
+local RELEASE_PAGE = M.REPO_URL .. "/releases/tag/" .. M.RELEASE
+
+-- potion-base-8M, as Minish Lab publishes it. Its licence paragraph is every copy's too.
+local POTION_LICENCE = [[
+Licence: MIT, as the model card states (it gives no copyright line; the Model2Vec library's licence reads
+"Copyright (c) 2024 Thomas van Dongen"). The MIT licence's permission notice:
+
+]] .. MIT_PERMISSION
+local POTION_CONFIG = { name = "config.json", size = 202,
+    sha256 = "2a6ac0e9aaa356a68a5688070db78fc3a464fefe85d2f06a1905ce3718687553" }
+local POTION = {
+    name = "potion-base-8M", kind = "static", dim = 256,
+    source = "https://huggingface.co/minishlab/potion-base-8M",
+    revision = "bf8b056651a2c21b8d2565580b8569da283cab23",
+    licence = "MIT",
+    about = "Model2Vec static embeddings (English), distilled from BAAI/bge-base-en-v1.5 by Minish Lab",
+    files = {
+        { name = "model.safetensors", size = 30236760,
+          sha256 = "f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2" },
+        { name = "tokenizer.json", size = 683666,
+          sha256 = "e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50" },
+        POTION_CONFIG,
     },
+}
+POTION.notice = ([[
+potion-base-8M — Model2Vec static embeddings by Minish Lab (Stephan Tulkens, Thomas van Dongen),
+distilled from BAAI/bge-base-en-v1.5.
+Source: %s, revision %s,
+copied unchanged into luamemo's GitHub releases (%s).
+]]):format(POTION.source, POTION.revision, RELEASE_PAGE) .. POTION_LICENCE
+
+-- tokenizer.json in the compact form both copies share (static_copy.lua writes it the same for either).
+local POTION_WORDPIECE = { name = "tokenizer.wordpiece", size = 219769,
+    sha256 = "766008afc5911f4706dc28860563c58093e29abda351cf34945db2f41bd0e5ab" }
+
+-- One of luamemo's own copies of potion-base-8M (plan 6.9), made by `eval/release/static_copy.lua potion-base-8M
+-- FORMAT`, byte for byte the same each time: potion-base-8M's source, revision, licence, kind and dimension, its config.json
+-- unchanged, the compact vocabulary, and the table c.table (the copy's model.safetensors). c.title: the notice's
+-- first line ("<name> — c.title"); c.change: what the table became, the notice's "Modified by" text.
+local function potion_copy(c)
+    return {
+        name = c.name, kind = POTION.kind, dim = POTION.dim,
+        source = POTION.source, revision = POTION.revision, licence = POTION.licence,
+        about = c.about,
+        notice = ([[
+%s — luamemo's %s copy of potion-base-8M, Model2Vec static embeddings by Minish Lab
+(Stephan Tulkens, Thomas van Dongen), distilled from BAAI/bge-base-en-v1.5.
+Source: %s, revision %s.
+Modified by luamemo (eval/release/static_copy.lua): %s
+]]):format(c.name, c.title, POTION.source, POTION.revision, c.change:format(RELEASE_PAGE)) .. POTION_LICENCE,
+        files = { c.table, POTION_WORDPIECE, POTION_CONFIG },
+    }
+end
+
+M.LIST = {
+    -- (the table rounded to half precision; vectors within 3·10⁻⁸ of the full-precision model's in cosine, the same
+    -- search results on the golden set)
+    potion_copy({
+        name = "potion-base-8M-f16", title = "half-precision",
+        about = "potion-base-8M in half precision, made by luamemo: half the download and about half the memory, the "
+            .. "same vectors to 3·10⁻⁸",
+        change = [[
+the "embeddings" table rounded from 32-bit to 16-bit floats,
+and tokenizer.json rewritten as tokenizer.wordpiece (the same vocabulary, one token per line); config.json
+unchanged. Published in luamemo's GitHub releases (%s).]],
+        table = { name = "model.safetensors", size = 15118424,
+            sha256 = "3955b8a3acf2d48c6a88e980c002eb842336cafee896ee39e15007e05ee16229" },
+    }),
+    -- (each row as 8-bit integers times one 32-bit scale: the scale is the row's largest magnitude / 127 as a float,
+    -- each value / scale rounded half away from zero; vectors within 8·10⁻⁵ of the full-precision model's in cosine,
+    -- the same golden-set scores)
+    potion_copy({
+        name = "potion-base-8M-q8", title = "8-bit",
+        about = "potion-base-8M in 8 bits, made by luamemo for machines with little memory: a quarter of the download "
+            .. "and a third of the memory, the same vectors to 8·10⁻⁵",
+        change = [[
+each row of the "embeddings" table stored as 8-bit integers
+and one 32-bit scale (a new "scales" table), and tokenizer.json rewritten as tokenizer.wordpiece (the same
+vocabulary, one token per line); config.json unchanged. Published in luamemo's GitHub releases
+(%s).]],
+        table = { name = "model.safetensors", size = 7677440,
+            sha256 = "980a34b9ae3590d3d5702fb952be9a115091788f7b66311668bf071c10fade6e" },
+    }),
+    POTION,
 }
 
 --- A listed model by name → entry | nil.

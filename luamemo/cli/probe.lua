@@ -248,20 +248,36 @@ function M.gguf_model_settings(path)
 end
 
 --- The static embedder (pure Lua, luamemo.embedders.static): can it run RIGHT NOW? → { ready, name, dim, size,
---- reason }. The model is the one MEMO_STATIC_MODEL names, else the listed default; ready when it is installed
---- (or a folder) and one real embedding succeeds in this process — the loader is safe on any file, and nothing native
---- is loaded. size: the listed model's download in bytes (what calibrate offers when it is not installed).
-function M.static_ready()
-    local static = require("luamemo.embedders.static")
-    local dir, why, spec = static.locate({})
-    local e = require("luamemo.models").get(spec)
-    local out = { name = spec, size = e and require("luamemo.models").size(e) or nil }
-    if not dir then out.reason = why; return out end
-    local cfg = { static_model = spec }
-    local ok, err = static.selftest(cfg)
-    if not ok then out.reason = "selftest failed: " .. tostring(err); return out end
-    out.ready, out.dim = true, static.dim(cfg)
-    return out
+--- reason }. `ram` is ram_mb()'s answer. The model is the one MEMO_STATIC_MODEL names; unset (the static embedder has
+--- no default), the one luamemo.models.pick_static picks for this machine's free memory, else another listed static
+--- model that is installed and answers. Ready when one real embedding succeeds in this process — the loader is safe
+--- on any file, and nothing native is loaded. Not ready and unset: name is the pick, size its download in bytes (what
+--- calibrate offers).
+function M.static_ready(ram)
+    local static, models = require("luamemo.embedders.static"), require("luamemo.models")
+    local function try(spec)
+        local cfg = { static_model = spec }
+        local e = models.get(spec)
+        local out = { name = spec, size = e and models.size(e) or nil }
+        local dir, why = static.locate(cfg)
+        if not dir then out.reason = why; return out end
+        local ok, err = static.selftest(cfg)
+        if not ok then out.reason = "selftest failed: " .. tostring(err); return out end
+        out.ready, out.dim = true, static.dim(cfg)
+        return out
+    end
+    local set = require("luamemo.settings").static_model({})
+    if set then return try(set) end
+    local pick = models.pick_static(ram and ram.ok and ram.value or nil)
+    local first = try(pick)
+    if first.ready then return first end
+    for _, e in ipairs(models.LIST) do   -- (an installed one is kept: never a second download; try() finds it)
+        if e.kind == "static" and e.name ~= pick then
+            local other = try(e.name)
+            if other.ready then return other end
+        end
+    end
+    return first
 end
 
 -- Directory holding the luamemo/ module tree this file was loaded from, so a

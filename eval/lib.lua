@@ -126,7 +126,7 @@ function M.embedder_setup(name, setup)
     if name == "hash" then
         setup.embedder_local, setup.embed_dim = "hash", 384
     elseif name == "static" then
-        -- (MEMO_STATIC_MODEL, else the listed one)
+        -- (MEMO_STATIC_MODEL; unset, refused — the static embedder has no default model)
         return static_setup(setup, require("luamemo.settings").static_model({}), "--embedder static: ")
     elseif name == "gguf" then
         -- In-process GGUF embedder (EmbeddingGemma via LuaJIT FFI). Raw text (no task prompts) for a fair comparison.

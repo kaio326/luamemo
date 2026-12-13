@@ -103,6 +103,15 @@ is published once per model listed, by the owner:
    ```bash
    luajit eval/release/model_assets.lua potion-base-8M ~/models/nn/potion-base-8M /tmp/model-assets
    ```
+   A copy luamemo makes (potion-base-8M-f16, potion-base-8M-q8) is made from the checked source folder first, then
+   staged the same way — `static_copy.lua` checks the source against the listing and prints each file's SHA-256,
+   which must be the ones `models.lua` lists (it makes the same bytes every time):
+   ```bash
+   luajit eval/release/static_copy.lua potion-base-8M f16 ~/models/nn/potion-base-8M /tmp/potion-base-8M-f16
+   luajit eval/release/model_assets.lua potion-base-8M-f16 /tmp/potion-base-8M-f16 /tmp/model-assets
+   luajit eval/release/static_copy.lua potion-base-8M q8 ~/models/nn/potion-base-8M /tmp/potion-base-8M-q8
+   luajit eval/release/model_assets.lua potion-base-8M-q8 /tmp/potion-base-8M-q8 /tmp/model-assets
+   ```
 3. Publish with the `gh` commands it prints: `gh release create models-1 …` the first time,
    `gh release upload models-1 …` for a model added later. Then `memo model install` on a clean
    machine.

@@ -42,7 +42,7 @@ Every other lever multiplies the embedder's quality.
 | Embedder | Runs | Quality | Setup |
 |---|---|---|---|
 | `hash` | in-process, pure Lua | lexical only | none (the default) |
-| `static` (potion-base-8M) | in-process, pure Lua, no native code | word vectors: closer to meaning than hash, below a model that reads the sentence | `memo model install` (29.5 MB) |
+| `static` (potion-base-8M-f16 / -q8) | in-process, pure Lua, no native code | word vectors: closer to meaning than hash, below a model that reads the sentence | `memo model install` (14.6 MB; 7.5 MB with under 1 GiB free) |
 | `gguf_ffi` (EmbeddingGemma) | in-process, CPU (GPU optional) | semantic, bge-m3 class | a one-time runtime (prebuilt or built) + a ~300 MB model |
 | Ollama `nomic-embed-text` | a local service | semantic, English-tuned, 2,048-token context | `ollama pull nomic-embed-text` |
 | TEI `bge-m3` | a local service (GPU or CPU) | the best measured; 8,192 tokens, 100+ languages | one `docker run` |
@@ -62,20 +62,47 @@ so it knows what words mean but not what a sentence says: word order, negation a
 Model2Vec computes, to a cosine of 1.0000000, read through luamemo's own tokenizer and weights reader; nothing native
 is loaded, so it runs wherever luamemo does.
 
+The static embedder has **no default model**: `memo calibrate` picks one for the machine, and records it in the
+project's `.luamemorc`; with `MEMO_EMBEDDER=static` and no `MEMO_STATIC_MODEL` it refuses to start and says to run
+`memo calibrate`. Two copies luamemo made of potion-base-8M are listed for it, both with the vocabulary in a compact
+form (`tokenizer.wordpiece`) and both made by `eval/release/static_copy.lua` — byte for byte the same files each
+time it is run:
+
+- **potion-base-8M-f16**, the table in half precision: half the download (14.6 MB, not 29.5) and about half the
+  memory (17.5 MB with every vector read, not 32); its vectors are within 3·10⁻⁸ of the full-precision model's in cosine (8,472 real memories, 20,000
+  LongMemEval turns, 2,000 tokenizer test strings), the golden set's searches return the same top 20.
+- **potion-base-8M-q8**, each row as 8-bit whole numbers times one scale: a quarter of the download (7.5 MB) and the
+  least memory (10 MB with every vector read, against 17.5 MB for f16); its vectors are within 8·10⁻⁵ of the
+  full-precision model's in cosine (the same texts), and the golden set's scores are the same to the last digit
+  (every query's best answer is the same; 27 of 50 top-20 lists are identical, the rest differ lower down).
+
+calibrate picks **q8 when the machine reports less than 1 GiB of memory available**, f16 otherwise — and f16 when it
+can't tell (macOS reports no available memory to read); a listed static model already installed and answering is kept
+rather than downloading another, and a model the project names is kept. `memo model install` with no name goes by
+the free memory only (q8 under 1 GiB, f16 otherwise): unlike calibrate, it does not look at what is installed or
+set. The same-memory threshold is 0.95 for both, measured as for the full-precision model.
+Both start sooner than the full-precision model: reading `tokenizer.wordpiece` instead of parsing `tokenizer.json`
+takes a fresh process from loading the model to its first vector in about 11 ms instead of 17 with lua-cjson, and
+11–13 ms instead of 60 without it. The full-precision **potion-base-8M** stays listed (a project that names it keeps it) and is never
+picked. The three are separate embedding spaces, so moving from one to another is a `memo reembed --all`, like any
+change of model.
+
 ```bash
-memo model install                       # potion-base-8M: from luamemo's GitHub releases, every file's SHA-256 checked
+memo model install                       # the pick for this machine: from luamemo's GitHub releases, every file's SHA-256 checked
 memo config set MEMO_EMBEDDER static
-memo config set MEMO_STATIC_MODEL potion-base-8M     # or a Model2Vec folder's path (below)
+memo config set MEMO_STATIC_MODEL potion-base-8M-f16     # (or -q8) or a Model2Vec folder's path (below)
 memo config set MEMO_EMBED_DIM 256
 memo reembed --all
 ```
 
 `memo calibrate` does this when no GGUF model or embedding service is set up (it asks before downloading).
 A model of your own is a folder's path — anything with a `/` in it (`./my-model`, not `my-model`, which is taken for
-a listed name) — holding what luamemo can read: `model.safetensors` with one F32 `embeddings` table (one row per
-token id; a model with a per-token `weights` table, or F16 / BF16 rows, is refused), a `tokenizer.json` with BERT's
-uncased WordPiece (BertNormalizer with lowercase, BertPreTokenizer; another tokenizer is refused), and optionally
-`config.json` (`normalize`). Its dimension is the table's width.
+a listed name) — holding what luamemo can read: `model.safetensors` with one F32 or F16 `embeddings` table, or an I8
+one with its `scales` (one F32 per row: a value is the byte times its row's scale) — one row per token id; a model
+with a per-token `weights` table, or BF16 rows, is refused — a `tokenizer.json` with BERT's
+uncased WordPiece (BertNormalizer with lowercase, BertPreTokenizer; another tokenizer is refused) — or its compact
+`tokenizer.wordpiece`, read first when the folder has one — and optionally `config.json` (`normalize`). Its
+dimension is the table's width.
 Measured against hash with its own blend (0.5 / 0.5 since plan Phase 5.6; 95 % paired intervals; English text):
 
 | | hash | static (potion-base-8M) | difference |
@@ -87,7 +114,12 @@ Measured against hash with its own blend (0.5 / 0.5 since plan Phase 5.6; 95 % p
 | ConvoMem (2,478): R@1 | 82.9 % | 82.4 % | −0.5 (−2.2 to +1.2) |
 | Personalization (36): R@1 | 58.3 % | 61.1 % | +2.8 (−13.9 to +19.4) |
 | On one core: ready · a short text · 270 words | 1.6 ms · 0.14 ms · 0.9 ms | 16 ms · 1.1 ms · 3.4 ms | |
-| Memory | 4 MB | 15 MB (45 MB with every vector read) | |
+| Memory it adds to the process: after one text · with every vector read | 0.2 MB | 3 MB · 32 MB (the f16 copy: 7 · 17.5 MB, the q8 copy: 5 · 10 MB) | |
+
+(The quality rows were measured on potion-base-8M; the f16 and q8 copies give the same golden-set scores. The cost
+row is the full-precision model's, measured for plan Phase 5.4; the copies start quicker, as above; an embed of 270
+words takes the f16 copy about 8 % longer — each value is widened from half precision through a table — and the q8
+copy about as long as the full-precision model.)
 
 Its "same memory" threshold is 0.95, measured as hash's was. A text longer than 512 tokens is embedded from its start
 (the row is marked truncated); embedding it in 512-token pieces and averaging them did not help on the golden set
@@ -95,7 +127,7 @@ Its "same memory" threshold is 0.95, measured as hash's was. A text longer than 
 
 **Good at:** finding a memory that says the same thing in other words ("the deploy waits for the migration" for "do
 we migrate before restarting?"); a word it doesn't know whole is split into pieces it does; cheap enough to embed
-every write and every search with nothing installed but 29.5 MB. **Bad at:** anything a sentence says through its
+every write and every search with nothing installed but 14.6 MB (7.5 MB). **Bad at:** anything a sentence says through its
 order — "A replaced B" and "B replaced A" get the same vector, and "not" barely moves it; languages other than English (the vocabulary is English
 BERT's: Portuguese and the like split into many pieces, CJK into single characters); and long memories, cut at 512
 tokens. A model that reads the sentence (the GGUF embedder, an embedding service) does better on all of these; static
@@ -108,8 +140,10 @@ releases and kept only when every file matches the SHA-256 this install ships; a
 is read by a weights parser that checks the header's size, every tensor's type, shape and offsets against the file
 before it touches a byte of data, and refuses anything else (a hostile-file test suite runs with every test run,
 including 300 random corruptions of a valid header); the tokenizer file is parsed as JSON and refused unless it is
-BERT's WordPiece with BERT's uncased normalizer, and every added token is checked. Nothing in a model folder is ever
-run.
+BERT's WordPiece with BERT's uncased normalizer, and every added token is checked (a `tokenizer.wordpiece` has every
+field and every token checked the same way: counts, ids, duplicates, line endings). A row's values are checked
+before they are used, and an F16 table's values are never read as floats from the file at all: each half is widened
+through a table luamemo builds itself. Nothing in a model folder is ever run.
 
 ---
 

@@ -138,7 +138,7 @@ function M.model_name(c)
     local settings = require("luamemo.settings")
     local p
     if c.embedder_local == "gguf_ffi" then p = settings.gguf_model(c) or ""
-    elseif c.embedder_local == "static" then p = settings.static_model(c):gsub("/+$", "")
+    elseif c.embedder_local == "static" then p = (settings.static_model(c) or ""):gsub("/+$", "")
     else return c.embedder_model or "" end
     return p:match("[^/\\]+$") or p
 end

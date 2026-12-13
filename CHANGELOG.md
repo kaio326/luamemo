@@ -15,8 +15,28 @@ says so; and, from plan Phase 5, a static embedder in pure Lua (`MEMO_EMBEDDER=s
 with the hash embedder weighing meaning and words equally (0.5 / 0.5, measured better than 0.7 / 0.3), and a
 `memo doctor` that reports an embedder that doesn't answer instead of stopping; and, from plan Phase 1, feedback
 sensing that reads only what a person typed, an optional one-line reminder to save when a prompt settles
-something, and no more rules stored by keyword. The entries marked "(development)" or "(tests)", and the eval runners'
+something, and no more rules stored by keyword; and a crafted model file or a crafted vector in a database that can
+no longer crash luamemo (a security fix); and, from plan Phase 6, the static embedder's model in half precision or
+8 bits, picked by `memo calibrate` for the machine's free memory, and the first parts of an engine of luamemo's own
+that computes what llama.cpp computes (development: nothing uses it yet). The entries marked "(development)" or "(tests)", and the eval runners'
 shared helpers, are development tooling.
+
+- **Fixed (security): a crafted model file or a crafted vector in a database could crash luamemo.** LuaJIT keeps
+  the type of each of its values in the spare bits of a NaN ("not a number"). A float read straight from a file or
+  a C library is a value of another type to Lua when it is a NaN whose spare bits are set a certain way: nil, a
+  boolean, a string, or a table made from the file's bytes, and arithmetic on the last kinds crashes the process.
+  Three places read floats that way, each reproduced: a Model2Vec folder for the static embedder (the embed
+  crashed), one vector in a database (every search crashed; a database adopted or copied from elsewhere could hold
+  it), and a GGUF embedding model whose weights are such NaNs (llama.cpp carries them through to its output, so the
+  embed crashed). Now every such float is looked at as bits before it becomes a Lua number
+  (`luamemo/native/floats.lua`), and the number is made from the bits that were looked at, read once: a file
+  rewritten while luamemo has it mapped cannot change a value between the check and its use (reproduced: the embed
+  after such a rewrite crashed). A static model's row holding a NaN or an infinity makes the embed that uses it fail
+  with a reason, each time a text uses the row; a stored vector holding one is no vector (it gets no meaning score; its words still match), and
+  a model that gives one makes that embed fail. `memo import` did not crash (the vector was written again, which
+  turned such a value into 0); now such a vector is not reused and the memory is embedded here. Federation was
+  safe: vectors travel as JSON numbers. Numbers stored in SQLite are safe too: it returns a stored NaN as NULL (now
+  tested). A search costs no more (measured over 20,000 vectors of 768 values).
 
 - **Added: a reminder to save, when a prompt settles something (`MEMO_SENSE_NUDGE`, off by default).** The agent
   is the one that judges what is worth keeping, but it forgets to write. With the setting on, the Claude Code
@@ -92,8 +112,23 @@ shared helpers, are development tooling.
 - **Added: the static embedder (`MEMO_EMBEDDER=static`), pure Lua, no service, no native code.** A Model2Vec model's
   word vectors: a text's vector is the mean of its tokens' rows (the first 512 tokens), L2-normalised — what Model2Vec
   computes, to a cosine of 1.0000000 on 2,000 public texts and 8,472 real memories. The model, `MEMO_STATIC_MODEL`:
-  a model luamemo lists — **potion-base-8M** (Minish Lab, MIT, 256 dimensions, 29.5 MB) — or the path of a
-  Model2Vec folder luamemo can read (one F32 table of rows and BERT's uncased WordPiece tokenizer; EMBEDDERS.md). `memo model install` downloads a listed model from a copy in luamemo's own GitHub releases, checks
+  a model luamemo lists — **potion-base-8M-f16** (256 dimensions, 14.6 MB), **potion-base-8M-q8** (the same in 8
+  bits, 7.5 MB) or **potion-base-8M** (Minish Lab, MIT, the same model in full precision, 29.5 MB) — or the path of a
+  Model2Vec folder luamemo can read (one F32 or F16 table of rows, or an I8 one with a scale per row, and BERT's
+  uncased WordPiece tokenizer; EMBEDDERS.md). **It has no default model:** `memo calibrate` picks potion-base-8M-q8
+  when the machine reports less than 1 GiB of memory available and potion-base-8M-f16 otherwise (or when it can't
+  tell), keeps a listed static model already installed that answers, and records the choice; unset, the static
+  embedder refuses to start and names `memo calibrate`. `memo model install` with no name goes by the free memory
+  only (q8 under 1 GiB, f16 otherwise): unlike calibrate, it does not look at what is installed or set.
+  The f16 and q8 copies are luamemo's own, made reproducibly by `eval/release/static_copy.lua`. f16: the table in
+  half precision (half the download; 17.5 MB of memory instead of 32 with every row read; vectors within 3·10⁻⁸ in
+  cosine of the full model's, the same golden-set rankings). q8: each row as 8-bit whole numbers times one scale (a
+  quarter of the download, 10 MB of memory; vectors within 8·10⁻⁵, the same golden-set scores). Both have the
+  full model's same-memory threshold (0.95, measured for each) and the vocabulary in a compact form,
+  `tokenizer.wordpiece`, which takes a fresh process from loading the model to its first vector in about 11 ms instead of 17 with lua-cjson,
+  11–13 instead of 60 without it (the JSON parse was most of the start). An F16 table's values are widened through a table
+  luamemo builds itself, and an I8 table's scales are checked as bits first: never a float read from the file as a
+  float before its bits are known. `memo model install` downloads a listed model from a copy in luamemo's own GitHub releases, checks
   every file against the SHA-256 this install ships, and puts the folder in place by renaming it (never rewriting a
   file a running process has mapped; `--quiet`: only the download and its result); `memo model status` shows what is
   listed and installed, every checksum checked.
@@ -106,7 +141,7 @@ shared helpers, are development tooling.
   default embedder (it passed against the old blend: LoCoMo +2.0, +0.1 to +3.9); calibrate still prefers it to hash,
   as the better embedder this machine can run. On one
   core: ready in 16 ms, a short text 1 ms, 270 words
-  3.4 ms, 15 MB resident (45 MB with every row read). Its same-memory threshold, measured as hash's was: 0.95. The
+  3.4 ms, 3 MB of memory added after one text (32 MB with every row read). Its same-memory threshold, measured as hash's was: 0.95. The
   weights are read through a parser that checks every offset and size before using it, and the tokenizer matches
   Hugging Face's id for id on the same texts. `memo eval` and the benchmark runners take `--embedder static`.
 - **Changed: with the hash embedder, search weighs meaning and words equally.** `MEMO_HYBRID_WEIGHTS` has no fixed
@@ -118,6 +153,24 @@ shared helpers, are development tooling.
   `_s` R@1 +1.0 points (+0.2 to +2.0); LoCoMo +0.4 (not clear), ConvoMem and the personalization set identical on every
   question. For the static embedder 0.7 / 0.3 stays best. `memo tune-weights` marks the embedder's own blend as the one
   in force.
+- **Added (development): luamemo's own engine, the first parts — llama.cpp's arithmetic in Lua and C (plan Phase
+  6).** Nothing in luamemo uses it yet; it is the ground the in-process models can later move onto. `luamemo.nn.gguf`
+  reads a GGUF file (version 3) safely whatever it holds, on llama.cpp's own rules or stricter (it agrees with
+  llama.cpp's reader on 27 real files). `luamemo.nn.bpe` is a GGUF's byte-level BPE tokenizer, id for id llama.cpp's
+  (SmolLM2's pre-tokenizer; 3,459 test texts and 8,472 real memories, 0 differ), with `luamemo.nn.bpe_unicode`, the
+  Unicode 15.1 table llama.cpp really uses; `wordpiece.from_gguf` reads a BERT GGUF's vocabulary back to Hugging
+  Face's. `luamemo.nn.kernels` computes with `nnkern/nnkern.c` (built by `nnkern/build.sh`; not in the rock yet;
+  never loaded from a data directory that depends on the working directory, and refused unless it exports every
+  function luamemo calls) or its pure-Lua twin `luamemo.nn.kernels_pure`, the two bit for bit the same: F32, F16, BF16, Q8_0, Q5_0, Q4_K and
+  Q6_K weights, the norms, RoPE, softmax, SwiGLU and GELU. `luamemo.nn.llama` (the generation path, one token at a
+  time) and `luamemo.nn.bert` (an embedding) run a model on them, its weights read in place from the mapped file
+  (`luamemo.nn.tensor`). Both give llama.cpp b11829's x86-64 results bit for bit: SmolLM2-135M in five weight types
+  and 360M, 2,947 and 1,443 steps, every logit equal; MiniLM's embeddings equal with flash attention off.
+  `luamemo.chat` is now the one place that knows the chat formats (moved out of `sensing/generate.lua`, unchanged in
+  what it writes) and where an answer ends (`chat.stops`, from the file's end tokens). Tests: models written at test
+  time against a float64 reference; `eval/nn/kern_check.sh` checks the C kernels against ggml itself (a dev check);
+  and `test_nn_fixture` runs two tiny models against llama.cpp's own answers, pinned in `eval/fixtures/nn/` — CI has
+  no llama.cpp.
 - **Added (development): a small classifier on frozen vectors, `luamemo.nn.head`.** Multinomial logistic regression
   trained in pure Lua (soft targets, a temperature fitted on held-out data, nothing allocated per training step); its
   saved weights carry the embedding space they were trained in and are refused in any other. Nothing in luamemo uses it

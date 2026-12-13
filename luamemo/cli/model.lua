@@ -2,9 +2,10 @@
 --
 -- `memo model [status]` — the models luamemo lists (luamemo.models): each one's size, licence and source, whether
 -- it is installed and intact (every file's SHA-256 checked), and the static embedder's model in use here.
--- `memo model install [NAME]` — download a listed model (default: the static embedder's, potion-base-8M) from
--- luamemo's GitHub releases, check every file against the SHA-256 this install ships, put it in place; then print
--- the settings that switch a project to it. Nothing is switched for you: the embedder is a project's choice.
+-- `memo model install [NAME]` — download a listed model (no name: luamemo.models.pick_static for this machine's
+-- free memory, potion-base-8M-q8 with less than 1 GiB available, potion-base-8M-f16 otherwise; unlike memo
+-- calibrate, it does not look at what is installed or set) from luamemo's GitHub releases, check every file against
+-- the SHA-256 this install ships, put it in place; then print the settings that switch a project to it. Nothing is switched for you: the embedder is a project's choice.
 -- --quiet: only what is downloaded and the result (memo calibrate's offer, which sets the project up itself).
 -- Exit: 0 ok, 1 not possible / failed, 2 usage.
 
@@ -36,14 +37,14 @@ local function status()
     local cfg = require("luamemo.cli._common").config_from_env()
     if cfg.embedder_local == "static" then
         local dir, why, spec = require("luamemo.embedders.static").locate(cfg)
-        io.write(("\nThis project's embedder: static, MEMO_STATIC_MODEL=%s → %s\n"):format(spec,
+        io.write(("\nThis project's embedder: static, MEMO_STATIC_MODEL=%s → %s\n"):format(spec or "(not set)",
             dir or ("not usable: " .. tostring(why))))
     end
     return 0
 end
 
 local function install(name, quiet)
-    name = name or models.DEFAULT_STATIC
+    name = name or models.pick_static(require("luamemo.cli.probe").ram_mb().value)
     local e = models.get(name)
     if not e then
         io.stderr:write(("memo model install: %s is not a model luamemo lists (%s)\n"):format(name, models.names()))

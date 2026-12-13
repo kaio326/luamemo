@@ -42,7 +42,8 @@ memo calibrate
 1. picks the best embedder that **answers a real embedding on this machine** — a
    running Ollama or TEI, or the in-process GGUF model ([EMBEDDERS.md](EMBEDDERS.md)).
    When none of them is set up, it offers the static embedder's model (pure Lua,
-   29.5 MB, asking before it downloads) rather than settling for hash;
+   14.6 MB — 7.5 MB on a machine with under 1 GiB free — asking before it downloads)
+   rather than settling for hash;
 2. creates the project's database (`~/.local/share/luamemo/my-app-<checksum>.db`)
    and records it in the project's `.luamemorc`, which it keeps out of git;
 3. reads what the project already knows into memories — agent instruction files,
@@ -114,7 +115,7 @@ symbols for languages beyond Lua, Python and JS/TS), and for the in-process GGUF
 embedder either nothing (`memo gguf install` downloads the release's prebuilt runtime
 for Linux x86_64 and macOS arm64, checked against a checksum the rock ships) or a C
 toolchain + cmake to build it (`gguf/build.sh`). The static embedder needs only its
-model: `memo model install` (29.5 MB, checked the same way).
+model: `memo model install` (14.6 MB, or 7.5 MB with under 1 GiB free; checked the same way).
 
 | System | Packages |
 |---|---|

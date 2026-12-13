@@ -205,12 +205,17 @@
 #                    the install ships)
 #
 #   memo model      [status | install [NAME] [--quiet]]
-#                   (the models luamemo lists — potion-base-8M, the static embedder's: size,
-#                    licence, source, installed and intact or not; install downloads one from
-#                    luamemo's GitHub releases into ~/.local/share/luamemo/models/, every file
-#                    checked against the SHA-256 the install ships, and prints the settings that
-#                    switch a project to it — nothing is switched for you; --quiet: only the
-#                    download and the result, as memo calibrate's offer shows it)
+#                   (the models luamemo lists — potion-base-8M-f16 and potion-base-8M-q8, the
+#                    static embedder's models in half precision and in 8 bits, and
+#                    potion-base-8M, the same in full precision: size, licence, source,
+#                    installed and intact or not; install downloads one from luamemo's
+#                    GitHub releases into ~/.local/share/luamemo/models/, every file checked
+#                    against the SHA-256 the install ships, and prints the settings that
+#                    switch a project to it — nothing is switched for you; no NAME: the one
+#                    for this machine's free memory (q8 with less than 1 GiB available, f16
+#                    otherwise; unlike memo calibrate, it does not look at what is installed
+#                    or set); --quiet: only the download and the result, as
+#                    memo calibrate's offer shows it)
 #
 #   memo eval       status [--json] | install [--from CHECKOUT] | fetch NAME… [--yes]
 #                   | run [BENCH…] [--tier quick|standard|full|corpus] [--embedder E[,E…]] [--n N]

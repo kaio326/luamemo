@@ -265,6 +265,49 @@ section("one embedding space per database", function()
     db.run("DELETE FROM lm_meta WHERE key = 'embed_dim'")
 end)
 
+-- A database can come from elsewhere (an adopted or copied file). A stored vector holding a NaN whose payload LuaJIT
+-- reads as a table or a string crashed every search (measured: exit 139); one that reads as nil failed it.
+section("a stored vector holding a hostile NaN: searched past, never read as a number", function()
+    db.run("DELETE FROM lm_memories")
+    db.run("DELETE FROM lm_meta WHERE key = 'embed_dim'")
+    setup()
+    local good = assert(store.write({ scope = "nan", title = "kept", body = "the memory store keeps decisions" }))
+    local bad = assert(store.write({ scope = "nan", title = "poisoned", body = "the memory store keeps notes" }))
+    local blob = db.value("SELECT embedding FROM lm_memories WHERE id = ?", bad.id)
+    local ffi = require("luamemo.native.loader").ffi
+    -- (a threshold just above 0 groups any two rows whose vectors are read: the words they share give a cosine > 0)
+    local LOOSE = { scope = "nan", similarity_threshold = 1e-9 }
+    local function in_a_cluster(clusters, id)
+        for _, c in ipairs(clusters) do for _, x in ipairs(c.ids) do if x == id then return true end end end
+        return false
+    end
+    local before = store.find_clusters(LOOSE) or {}
+    check("(control) both rows' vectors read: one cluster of the two at a threshold just above 0", #before == 1
+        and in_a_cluster(before, good.id) and in_a_cluster(before, bad.id), #before)
+    for _, b in ipairs({ 0xffd00001, 0xffec0001, 0xffffffff, 0x7f800000 }) do
+        local u = ffi.new("uint32_t[?]", #blob / 4)
+        ffi.copy(u, blob, #blob)
+        u[7] = b
+        assert(db.run("UPDATE lm_memories SET embedding = ? WHERE id = ?", db.blob(ffi.string(u, #blob)), bad.id))
+        local ok, s = pcall(store.search, { scope = "nan", query = "memory store decisions", skip_observations = true,
+            skip_feedback = true })
+        local by = {}
+        for _, r in ipairs(ok and s or {}) do by[r.title] = r end
+        check(("%08x: the search answers, both found (the words still match)"):format(b), ok and by.kept ~= nil
+            and by.poisoned ~= nil, ok and #(s or {}) or tostring(s))
+        check(("%08x: the poisoned row has no vector score; the other keeps its own"):format(b), by.poisoned ~= nil
+            and (by.poisoned.vec_score or 0) == 0 and by.kept ~= nil and (by.kept.vec_score or 0) > 0,
+            by.poisoned and tostring(by.poisoned.vec_score))
+        local okc, clusters = pcall(store.find_clusters, LOOSE)
+        check(("%08x: a scan that copies vectors into Lua (find_clusters) — no vector for that row (in no cluster), "
+            .. "no error"):format(b), okc and type(clusters) == "table" and not in_a_cluster(clusters, bad.id),
+            okc and #clusters or tostring(clusters))
+    end
+    check("the good row was never touched", db.value("SELECT length(embedding) FROM lm_memories WHERE id = ?", good.id) == #blob)
+    db.run("DELETE FROM lm_memories")
+    db.run("DELETE FROM lm_meta WHERE key = 'embed_dim'")
+end)
+
 section("database files", function()
     io.write("\n--- database files ---\n")
     local xdg = os.getenv("XDG_DATA_HOME")

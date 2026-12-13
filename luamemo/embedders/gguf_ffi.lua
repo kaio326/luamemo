@@ -14,6 +14,7 @@
 --   gguf_n_ctx / MEMO_GGUF_NCTX        context length (unset: the model's trained length, at most 8192)
 
 local ffi     = require("luamemo.native.loader").ffi
+local floats  = require("luamemo.native.floats")
 local ffishim = require("luamemo.embedders.native.ffi_shim")
 
 local M = {}
@@ -35,7 +36,7 @@ local function env(name)  -- MEMO_GGUF_<name>, falling back to MEMO_GEMMA_<name>
     return nil
 end
 
-local _handle, _dim, _outbuf
+local _handle, _dim, _outbuf, _bits
 
 local function ensure_handle(cfg)
     if _handle then return _handle end
@@ -58,6 +59,7 @@ local function ensure_handle(cfg)
     _handle = h
     _dim    = lib.lmembed_dim(h)
     _outbuf = ffi.new("float[?]", _dim)
+    _bits   = ffi.cast("const uint32_t *", _outbuf)   -- (_outbuf keeps the memory alive)
     return _handle
 end
 
@@ -71,6 +73,11 @@ function M.embed(text, cfg)
         local h   = ensure_handle(cfg)
         local n   = lib.lmembed_embed(h, text or "", _outbuf, _dim)
         if n < 0 then error(ffishim.stale(lib) and ("embed failed — " .. ffishim.STALE) or "embed failed") end
+        -- (looked at as bits before a value becomes a Lua number: a model whose weights are crafted NaNs gives NaNs
+        -- that LuaJIT would read as values of other types — luamemo.native.floats)
+        if floats.first_nonfinite(_bits, 0, _dim) then
+            error("the model gave a value that is not a finite number (a damaged or hostile model file)")
+        end
         -- (a shim built before lmembed_last_truncated existed can't tell)
         pcall(function() truncated = lib.lmembed_last_truncated(h) == 1 end)
 
@@ -99,7 +106,7 @@ end
 
 function M.reset()
     if _handle then pcall(function() ffishim.load().lmembed_free(_handle) end) end
-    _handle, _dim, _outbuf = nil, nil, nil
+    _handle, _dim, _outbuf, _bits = nil, nil, nil, nil
 end
 
 function M.selftest(cfg)

@@ -151,6 +151,28 @@ function H.sh(cmd)
     return (out:gsub("@@EXIT=%d+%s*$", ""):gsub("%s+$", "")), code
 end
 
+--- A library planted at so_path (its folder must exist) whose constructor writes LOADED into the working directory
+--- when anything dlopens it — the check that a loader never opened a library it must not; extra_c: more C in it (a
+--- symbol the loader asks for). Without a C compiler, so_path is a file that is not a library. → built (a real
+--- library), was_loaded(dir) → whether dir/LOADED exists (removed, so one plant serves several checks)
+local planted = 0
+function H.planted_library(so_path, extra_c)
+    planted = planted + 1
+    local src = H.tmp_path(("planted_%d.c"):format(planted))
+    H.write_file(src, '#include <stdio.h>\n__attribute__((constructor)) static void init(void) { '
+        .. 'FILE *f = fopen("LOADED", "w"); if (f) fclose(f); }\n' .. (extra_c or ""))
+    local q = require("luamemo.util").shell_quote
+    local built = (H.sh("command -v cc")) ~= ""
+        and select(2, H.sh(("cc -shared -fPIC -o %s %s"):format(q(so_path), q(src)))) == 0
+    if not built then H.write_file(so_path, "not a library") end
+    return built, function(dir)
+        local f = io.open(dir .. "/LOADED")
+        if not f then return false end
+        f:close(); os.remove(dir .. "/LOADED")
+        return true
+    end
+end
+
 --- Write `text` to `path` (the file is replaced) → true. A failure raises: a test fixture that was not written is a broken test.
 function H.write_file(path, text)
     local f = assert(io.open(path, "w"))
@@ -168,14 +190,36 @@ end
 --- the data after it. Hostile files are made by passing a string header or data that doesn't match it.
 function H.safetensors(header, data)
     local h = type(header) == "string" and header or require("luamemo.json").encode(header)
-    return H.u64(#h) .. h .. (data or "")
+    return require("eval.nn.safetensors_write").raw(h, data)
+end
+
+--- A GGUF file's bytes (luamemo.nn.gguf; plan Phase 6.3): eval/nn/gguf_write.lua, whose header describes spec.
+function H.gguf(spec)
+    return require("eval.nn.gguf_write").bytes(spec)
+end
+
+--- spec written as a GGUF file of its own (numbered, in the test's temp dir) → the file opened by luamemo.nn.gguf
+--- (asserted), its path.
+local gguf_files = 0
+function H.gguf_open(spec)
+    local dir = H.tmp_path("gguf_open")
+    if gguf_files == 0 then assert(os.execute("mkdir -p " .. require("luamemo.util").shell_quote(dir))) end
+    gguf_files = gguf_files + 1
+    local p = ("%s/%03d.gguf"):format(dir, gguf_files)
+    H.write_file(p, H.gguf(spec))
+    return assert(require("luamemo.nn.gguf").open(p)), p
 end
 
 --- A Model2Vec folder written at test time (luamemo.embedders.static): an 8-token BERT vocabulary (H.STATIC.VOCAB,
 --- ids 0..7) whose rows are known — row i is H.STATIC.row(i) = { i, 2i, -i, 1 } (H.STATIC.DIM = 4) — so every vector
---- can be worked out by hand. opts.tensors: { name = { dtype, rows, dim, shape? } } instead of the one F32
---- "embeddings" table; opts.vocab: another token list; opts.config: config.json's table (default normalize = true),
---- false for none. → dir
+--- can be worked out by hand. opts.tensors: { name = { dtype, rows, dim, shape?, value?, bits? } } instead of the one
+--- F32 "embeddings" table (dtype F32, F16 or I8 — another is written as zero bytes; value(r, c): the value at row r,
+--- column c (0-based) instead of H.STATIC.row's — an I8 "scales" companion is { dtype = "F32", rows = 8, dim = 1,
+--- shape = { 8 }, value = … }; bits: { [row id] = the uint32 (F32) or uint16 (F16) bits every value of that row is
+--- written as }: a NaN of any payload; bits_at: { { row, col, bits }, … }: one value each); opts.vocab: another token
+--- list;
+--- opts.wordpiece: true also writes tokenizer.wordpiece (luamemo.nn.wordpiece.compact), "only" writes it instead of
+--- tokenizer.json; opts.config: config.json's table (default normalize = true), false for none. → dir
 H.STATIC = { VOCAB = { "[PAD]", "[UNK]", "[CLS]", "[SEP]", "the", "memory", "store", "##s" }, DIM = 4,
              row = function(id) return { id, 2 * id, -id, 1 } end }
 function H.static_model(dir, opts)
@@ -184,25 +228,38 @@ function H.static_model(dir, opts)
     local S = H.STATIC
     assert(os.execute("mkdir -p " .. require("luamemo.util").shell_quote(dir)))
     local tensors = opts.tensors or { embeddings = { dtype = "F32", rows = #S.VOCAB, dim = S.DIM } }
-    local header, blobs, offset = {}, {}, 0
-    for tname, t in pairs(tensors) do
+    local names, written = {}, {}
+    for tname in pairs(tensors) do names[#names + 1] = tname end
+    table.sort(names)   -- (the file's order: by name, the same bytes every run)
+    for _, tname in ipairs(names) do
+        local t = tensors[tname]
         local n = t.rows * t.dim
-        local width = t.dtype == "F32" and 4 or 2
+        local width = t.dtype == "F32" and 4 or t.dtype == "I8" and 1 or 2
         local buf = ffi.new("uint8_t[?]", n * width)
+        local value = t.value or function(r, c) return S.row(r)[c + 1] or 0 end
+        -- (each dtype written through its own view only: never a store through one type read back through another)
         if t.dtype == "F32" then
             local f = ffi.cast("float *", buf)
-            for r = 0, t.rows - 1 do
-                local v = S.row(r)
-                for c = 0, t.dim - 1 do f[r * t.dim + c] = v[c + 1] or 0 end
-            end
+            for r = 0, t.rows - 1 do for c = 0, t.dim - 1 do f[r * t.dim + c] = value(r, c) end end
+        elseif t.dtype == "F16" then
+            -- (the rows' values are small whole numbers: exact as halves)
+            local to_half = require("luamemo.nn.kernels_pure").f32_to_f16
+            local h = ffi.cast("uint16_t *", buf)
+            for r = 0, t.rows - 1 do for c = 0, t.dim - 1 do h[r * t.dim + c] = to_half(value(r, c)) end end
+        elseif t.dtype == "I8" then
+            local q = ffi.cast("int8_t *", buf)
+            for r = 0, t.rows - 1 do for c = 0, t.dim - 1 do q[r * t.dim + c] = value(r, c) end end
         end
-        header[tname] = { dtype = t.dtype, shape = t.shape or { t.rows, t.dim }, data_offsets = { offset, offset + n * width } }
-        blobs[#blobs + 1] = ffi.string(buf, n * width)
-        offset = offset + n * width
+        -- (bits = { [row] = b }: every value of the row; bits_at = { { row, col, b }, … }: one value)
+        if (t.bits or t.bits_at) and (t.dtype == "F32" or t.dtype == "F16") then
+            local u = ffi.cast(t.dtype == "F32" and "uint32_t *" or "uint16_t *", buf)
+            for r, b in pairs(t.bits or {}) do for c = 0, t.dim - 1 do u[r * t.dim + c] = b end end
+            for _, e in ipairs(t.bits_at or {}) do u[e[1] * t.dim + e[2]] = e[3] end
+        end
+        written[#written + 1] = { name = tname, dtype = t.dtype, shape = t.shape or { t.rows, t.dim },
+            bytes = ffi.string(buf, n * width) }
     end
-    local f = assert(io.open(dir .. "/model.safetensors", "wb"))
-    f:write(H.safetensors(header, table.concat(blobs)))
-    f:close()
+    H.write_file(dir .. "/model.safetensors", require("eval.nn.safetensors_write").bytes(written))
     local vocab = {}
     for i, t in ipairs(opts.vocab or S.VOCAB) do vocab[t] = i - 1 end
     local added = {}
@@ -215,6 +272,11 @@ function H.static_model(dir, opts)
         model = { type = "WordPiece", vocab = vocab, unk_token = "[UNK]", continuing_subword_prefix = "##",
             max_input_chars_per_word = 100 },
         added_tokens = added }))
+    if opts.wordpiece then   -- (its compact form too; "only": without the tokenizer.json)
+        local wp = require("luamemo.nn.wordpiece")
+        H.write_file(dir .. "/tokenizer.wordpiece", assert(wp.compact(assert(wp.load(dir .. "/tokenizer.json")))))
+        if opts.wordpiece == "only" then os.remove(dir .. "/tokenizer.json") end
+    end
     if opts.config ~= false then H.write_file(dir .. "/config.json", json.encode(opts.config or { normalize = true })) end
     return dir
 end
@@ -252,8 +314,9 @@ end
 
 --- A models release as another process sees it (memo model install, calibrate's offer, eval/release/model_assets.lua):
 --- LUA_INIT runs `file` first in every luajit of that command; it wraps require, so luamemo.models gets `entry` in its
---- list and `repo_url` (a file:// folder) as its release when it loads; opts.default: `entry` is also the static
---- embedder's default model (what calibrate offers) — nothing else is changed. → the shell assignment
+--- list and `repo_url` (a file:// folder) as its release when it loads; opts.default: `entry` is also the static model
+--- picked for any machine (models.pick_static: what calibrate offers, what memo model install installs unnamed) —
+--- nothing else is changed. → the shell assignment
 --- LUA_INIT='@file', for an env prefix
 function H.models_release(file, entry, repo_url, opts)
     H.write_file(file, ([[
@@ -265,7 +328,7 @@ function require(name)
         local e = real_require("luamemo.json").decode(%q)
         m.REPO_URL = %q
         m.LIST[#m.LIST + 1] = e
-        if %s then m.DEFAULT_STATIC = e.name end
+        if %s then m.pick_static = function() return e.name end end
     end
     return m
 end

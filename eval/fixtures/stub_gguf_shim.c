@@ -4,6 +4,9 @@
  * written, because shared words give similar vectors. 384 dimensions, luamemo's default
  * embed_dim (embed.lua refuses a vector of another size). A text longer than EMBED_CAP bytes is
  * embedded from its start and flagged (lmembed_last_truncated), as a model does past its context.
+ * A text holding "@@NAN" gives its first value as the float bits 0xffd00001 ("@@NAN_END": its last), a NaN LuaJIT
+ * would read as a table: what llama.cpp gives for a model whose weights are such NaNs (measured with
+ * all-MiniLM-L6-v2, 2026-12-11; there every value was one). One value, at either end: a check must read them all.
  *
  * And the lmgen_* symbols luamemo/sensing/generate.lua declares, for a language model that is
  * a text file: the file's text is the model's chat template (an empty file: a model without
@@ -42,6 +45,12 @@ int lmembed_dim(void * handle) { return handle ? DIM : -1; }
 int lmembed_embed(void * handle, const char * text, float * out, int max_dim) {
     if (!handle || !text || !out || max_dim < DIM) return -1;
     memset(out, 0, sizeof(float) * DIM);
+    if (strstr(text, "@@NAN")) {
+        const uint32_t nan_bits = 0xffd00001u;
+        for (int i = 0; i < DIM; i++) out[i] = 0.05f;
+        memcpy(&out[strstr(text, "@@NAN_END") ? DIM - 1 : 0], &nan_bits, sizeof nan_bits);
+        return DIM;
+    }
     const char * end = text + strlen(text);
     g_last_truncated = (end - text) > EMBED_CAP;
     if (g_last_truncated) end = text + EMBED_CAP;

@@ -231,13 +231,9 @@ where("HOME unset", "./.local/share/luamemo/native/gguf_shim.so", nil, true)
 -- library there), and build.sh refuses it. HOME and XDG_DATA_HOME unset, a library at ./.local/share/….
 local rel = base .. "/relative-cwd"
 mkdirs(rel .. "/.local/share/luamemo/native")
--- The fixture: a library whose constructor writes ./LOADED when something dlopens it (not a library at all
--- without a C compiler: then only the error texts below can tell).
-local relso = rel .. "/.local/share/luamemo/native/gguf_shim.so"
-H.write_file(base .. "/ctor.c", '#include <stdio.h>\n__attribute__((constructor)) static void init(void) { FILE *f = fopen("LOADED", "w"); if (f) fclose(f); }\n')
-local built_ctor = have_cc and select(2, H.sh(("cc -shared -fPIC -o %q %q"):format(relso, base .. "/ctor.c"))) == 0
-if not built_ctor then H.write_file(relso, "not a library") end
-local function was_loaded() local f = io.open(rel .. "/LOADED"); if f then f:close(); os.remove(rel .. "/LOADED"); return true end return false end
+-- (without a C compiler the planted file is not a library: then only the error texts below can tell)
+local _, planted_loaded = H.planted_library(rel .. "/.local/share/luamemo/native/gguf_shim.so")
+local function was_loaded() return planted_loaded(rel) end
 local unset = "env -u HOME -u XDG_DATA_HOME -u MEMO_GGUF_SHIM -u MEMO_GEMMA_SHIM PATH=" .. ("%q"):format(lua:match("^(.*)/[^/]+$") .. ":/usr/bin:/bin")
 local lpath = repo .. "/?.lua;" .. repo .. "/?/init.lua;"
 H.write_file(base .. "/relative.lua", ('package.path = %q .. package.path\nlocal s = require("luamemo.embedders.native.ffi_shim")\n'
