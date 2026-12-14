@@ -40,12 +40,15 @@ mkdir -p "$(dirname "$DATA")"
 [ -d "$OUT_DIR" ] || mkdir -m 700 "$OUT_DIR"
 
 # On Linux no symbol may be left undefined. The only library symbols it may use are libm's expf, cosf, sinf, powf,
-# tanhf (sincosf, when the compiler joins the two; fmaf, when the CPU has no fused multiply-add) and the memset / memcpy /
-# memmove a compiler emits for loops it recognises; eval/tests/test_nn_kernels.lua checks the list.
+# tanhf (fmaf, when the CPU has no fused multiply-add), the memset / memcpy / memmove a compiler emits for loops it
+# recognises, and the C runtime's stack check (__stack_chk_fail, where the compiler protects the stack by default, as
+# Ubuntu's does); eval/tests/test_nn_kernels.lua checks the list. -fno-builtin-sinf / -cosf: cosf and sinf of one
+# angle stay two calls — joined, they become sincosf (__sincosf_stret on macOS), which need not round as they do, and
+# the pure-Lua twin calls cosf and sinf.
 LINK=""
 [ "$(uname -s)" = "Linux" ] && LINK="-Wl,-z,defs"
 # shellcheck disable=SC2086  # MARCH and LINK are flags or nothing
-"${CC:-cc}" -O3 $MARCH -ffp-contract=off -fno-math-errno -fPIC -shared $LINK \
+"${CC:-cc}" -O3 $MARCH -ffp-contract=off -fno-math-errno -fno-builtin-sinf -fno-builtin-cosf -fPIC -shared $LINK \
     -Wall -Wextra -Werror "$HERE/nnkern.c" -o "$OUT_DIR/nnkern.so.tmp" -lm
 mv -f "$OUT_DIR/nnkern.so.tmp" "$OUT_DIR/nnkern.so"
 echo "built $OUT_DIR/nnkern.so"

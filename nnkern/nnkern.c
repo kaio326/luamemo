@@ -3,8 +3,9 @@
  * luamemo/nn/kernels_pure.lua with the same arguments, and luamemo/nn/kernels.lua picks one. Bounds are the caller's
  * duty: kernels.lua checks types, counts and block multiples; the buffers' sizes are luamemo/nn/tensor.lua's and the
  * graph's. The only library calls are libm's expf, cosf, sinf, powf and tanhf (llama.cpp calls the same, for the same
- * values; a compiler may join cosf and sinf into sincosf, which glibc answers identically: every float below 2^20
- * compared) and whatever memset / memcpy / memmove / fmaf the compiler emits for a loop or a fused multiply-add the
+ * values; GCC there joins cosf and sinf into sincosf, which glibc answers identically: every float below 2^20
+ * compared — build.sh keeps them two calls, as the twin makes them, because macOS's joined __sincosf_stret need not
+ * round as cosf and sinf do) and whatever memset / memcpy / memmove / fmaf the compiler emits for a loop or a fused multiply-add the
  * CPU lacks — the tests check that list. The exported functions are declared in nnkern.h.
  *
  * What it computes is what llama.cpp computes on the same file (owner's decision D17, 2026-12-11), bit for bit where

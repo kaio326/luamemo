@@ -75,10 +75,17 @@ function M.first_nonfinite(b, i, n)
     return nil
 end
 
+-- (−0 made from its bits, never as −1 · 0: LuaJIT on arm64 counts in integers where it can — dual-number mode — and
+-- there an integer −1 · 0 is 0, the sign lost)
+local NEG_ZERO = from_bits(0x80000000)
+
 function M.from_f16(h)
     local sign = h >= 0x8000 and -1 or 1
     local e, m = math.floor(h / 0x400) % 32, h % 0x400
-    if e == 0 then return sign * m * 2 ^ -24 end
+    if e == 0 then
+        if m == 0 then return sign < 0 and NEG_ZERO or 0 end
+        return sign * m * 2 ^ -24
+    end
     if e == 31 then return m == 0 and sign * math.huge or NAN end
     return sign * (0x400 + m) * 2 ^ (e - 25)
 end
@@ -93,7 +100,8 @@ function M.f16_table()
         local t = ffi.new("float[65536]")
         for s = 0, 1 do
             local sign, base = s == 0 and 1 or -1, s * 0x8000
-            for m = 0, 0x3ff do t[base + m] = sign * m * 2 ^ -24 end
+            t[base] = s == 0 and 0 or NEG_ZERO
+            for m = 1, 0x3ff do t[base + m] = sign * m * 2 ^ -24 end
             for e = 1, 30 do
                 local p, o = sign * 2 ^ (e - 25), base + e * 0x400
                 for m = 0, 0x3ff do t[o + m] = (0x400 + m) * p end

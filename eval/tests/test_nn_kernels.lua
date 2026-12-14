@@ -90,13 +90,15 @@ section("the native library: built by nnkern/build.sh, loaded, nothing linked it
     if (H.sh("command -v nm")) ~= "" and jit.os == "Linux" then
         local out = H.sh("nm -D --undefined-only " .. q(lib_path))
         local extra = {}
+        -- (no sincosf: build.sh keeps cosf and sinf two calls, as the twin makes them; __stack_chk_fail where the
+        -- compiler protects the stack by default, as Ubuntu's does)
         local allowed = { memset = true, memcpy = true, memmove = true, __cxa_finalize = true, __gmon_start__ = true,
-                          expf = true, cosf = true, sinf = true, sincosf = true, powf = true, tanhf = true,
+                          __stack_chk_fail = true, expf = true, cosf = true, sinf = true, powf = true, tanhf = true,
                           fmaf = true }
         for name in out:gmatch("U%s+([%w_]+)") do
             if not (allowed[name] or name:match("^_ITM_")) then extra[#extra + 1] = name end
         end
-        check("its only library symbols are libm's expf / cosf / sinf / powf / tanhf (sincosf, fmaf) and memset / memcpy / "
+        check("its only library symbols are libm's expf / cosf / sinf / powf / tanhf (fmaf) and memset / memcpy / "
             .. "memmove (and the C runtime's own)", #extra == 0, table.concat(extra, " "))
     end
 end)

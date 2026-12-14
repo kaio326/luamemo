@@ -210,7 +210,22 @@ section("one bad value in a row, and a row rewritten in the file after it was re
             m:close()
         end
     end
-    -- rewritten in place: the first embed reads a good row 5, then the file's bytes of it change
+    -- rewritten in place: the first embed reads a good row 5, then the file's bytes of it change. Whether a private
+    -- mapping shows a write made to the file after its page was read is the system's choice (POSIX leaves it open:
+    -- Linux shows it, macOS doesn't); where it doesn't, the next embed reads the good row it read before.
+    local probe = base .. "/map_probe"
+    H.write_file(probe, "AAAAAAAA")
+    local pm = assert(require("luamemo.nn.mapfile").open(probe))
+    local before = pm.ptr[0]
+    local pf = assert(io.open(probe, "r+b")); pf:write("B"); pf:close()
+    local shows = before == 65 and pm.ptr[0] == 66
+    pm:close()
+    if jit.os == "Linux" then check("(Linux: a private mapping shows the later write — the refusal is what is checked)", shows) end
+    local function same_vector(a, b)
+        if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then return false end
+        for i = 1, #a do if a[i] ~= b[i] then return false end end
+        return true
+    end
     local function rewrite(dir, tname, offset, bytes)
         local f = assert(io.open(dir .. "/model.safetensors", "r+b"))
         local n = f:read(8)
@@ -233,9 +248,14 @@ section("one bad value in a row, and a row rewritten in the file after it was re
         local first = m:embed("memory")
         rewrite(dir, case[2], case[3], case[4])
         local v, why = m:embed("memory")
-        check(("%s: read once good, then rewritten in the file — the next embed is refused, not read"):format(case[1]),
-            type(first) == "table" and v == nil and tostring(why):find("row for token 5", 1, true) ~= nil,
-            v and "a vector" or why)
+        if shows then
+            check(("%s: read once good, then rewritten in the file — the next embed is refused, not read"):format(case[1]),
+                type(first) == "table" and v == nil and tostring(why):find("row for token 5", 1, true) ~= nil,
+                v and "a vector" or why)
+        else
+            check(("%s: read once good, then rewritten in the file this mapping doesn't show — the next embed is the "
+                .. "same good vector"):format(case[1]), same_vector(first, v), v and "another vector" or why)
+        end
         m:close()
     end
 end)

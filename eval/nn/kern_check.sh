@@ -25,9 +25,10 @@ case "${1:-}" in
 esac
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
-# (nnkern.c with the flags nnkern/build.sh uses: -ffp-contract=off is what makes the conversions ggml's)
+# (nnkern.c with the flags nnkern/build.sh uses: -ffp-contract=off is what makes the conversions ggml's; cosf and sinf
+# kept two calls, as the twin makes them)
 # shellcheck disable=SC2086  # SAN is a list of flags
-cc -O2 -march=native -ffp-contract=off $SAN -Wall -Wextra "$HERE/kern_check.c" "$ROOT/nnkern/nnkern.c" -o "$OUT/kern_check" \
+cc -O2 -march=native -ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf $SAN -Wall -Wextra "$HERE/kern_check.c" "$ROOT/nnkern/nnkern.c" -o "$OUT/kern_check" \
    -I"$ROOT/nnkern" -I"$LLAMA_DIR/ggml/include" -L"$LIBDIR" -Wl,-rpath,"$LIBDIR" -lggml-cpu -lggml-base -lm
 # shellcheck disable=SC2086  # RUN is one option or none
 "$OUT/kern_check" $RUN
