@@ -6,7 +6,13 @@
 
 #include <stdint.h>
 
-#define NN_ABI 14   /* (14: plan 7.11's kinds of cache, NN_KV_*, where 13 took f16 = 0 or 1) */
+#define NN_ABI 15   /* (15: nn_attention takes one struct nn_attn) */
+
+/* No function here takes more than eight integer and pointer arguments, nor more than eight floats: on arm64 all of
+ * them travel in registers. Further ones go on the stack, which Apple's arm64 packs by size where Linux's gives each 8
+ * bytes. nn_attention, the only one that had more (15), gave wrong values and crashed on macOS arm64 alone, after its
+ * first calls (CI, 2026-12-24) — likely LuaJIT's compiled FFI calls, which must lay those arguments out themselves: it
+ * takes a struct. (x86-64 passes six in registers: nn_linear_*'s seventh is on the stack there, which works.) */
 
 int nn_abi(void);
 
@@ -110,8 +116,14 @@ void nn_softmax(float *s, int n, int npad, float scale);
 #define NN_ATTN_SLOTS 64
 #define NN_ATTN_BLOCK 16
 #define NN_KV_BLOCK 256
-void nn_attention(int kv, int causal, const float *Q, int n, int nh, int group, int hd, const void *Kc, const void *Vc,
-                  int npos, int npad, float scale, float *S, float *kq, float *kp, float *A);
+struct nn_attn {
+    const float *Q;
+    const void *Kc, *Vc;
+    float *S, *kq, *kp, *A;
+    int kv, causal, n, nh, group, hd, npos, npad;
+    float scale;
+};
+void nn_attention(const struct nn_attn *args);
 /* rows of width floats (a position's every kv head) into V at positions pos …: value c of row r as channel c of
  * position pos + r, in the type of kind kv's V (since ABI 10) */
 void nn_store_v(int kv, const float *x, int rows, int width, void *Vc, int pos);

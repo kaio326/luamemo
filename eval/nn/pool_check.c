@@ -274,12 +274,15 @@ static void check_attention(void) {
         for (int causal = 0; causal < 2; causal++)
             for (size_t k = 0; k < sizeof ns / sizeof ns[0]; k++) {
                 const size_t nb = sizeof(float) * ns[k] * NH * HD;
+                struct nn_attn at = { .kv = kind, .causal = causal, .Q = Q, .n = ns[k], .nh = NH, .group = GROUP, .hd = HD,
+                                      .Kc = Kc, .Vc = V1, .npos = NPOS, .npad = NPAD, .scale = 0.125f, .S = S, .A = ref };
                 nn_threads(1);
-                nn_attention(kind, causal, Q, ns[k], NH, GROUP, HD, Kc, V1, NPOS, NPAD, 0.125f, S, NULL, NULL, ref);
+                nn_attention(&at);
+                at.A = o;
                 for (size_t c = 0; c < N_COUNTS; c++) {
                     memset(o, 0xff, nb);   /* a value no run computed shows */
                     nn_threads(COUNTS[c]);
-                    nn_attention(kind, causal, Q, ns[k], NH, GROUP, HD, Kc, V1, NPOS, NPAD, 0.125f, S, NULL, NULL, o);
+                    nn_attention(&at);
                     if (memcmp(o, ref, nb)) {
                         differ++;
                         printf("     differs: attention kind %d causal %d rows %d threads %d\n", kind, causal, ns[k], COUNTS[c]);

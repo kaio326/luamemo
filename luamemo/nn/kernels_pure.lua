@@ -948,10 +948,12 @@ local KV, KV_BLOCK = kernels.KV, kernels.KV_BLOCK
 local function v_index(width, c, j)
     return (floor(j / KV_BLOCK) * width + c) * KV_BLOCK + j % KV_BLOCK
 end
-function M.nn_attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, npos, npad, scale, S, kq, kp, A)
+function M.nn_attention(args)   -- (nnkern.h's struct nn_attn)
+    local kv, causal, n, nh, group, hd = args.kv, args.causal, args.n, args.nh, args.group, args.hd
+    local npos, npad, scale, S, kq, kp = args.npos, args.npad, args.scale, args.S, args.kq, args.kp
     local block = kernels.ATTN_BLOCK
-    local q, a = ffi.cast(fp, Q), ffi.cast(fp, A)
-    local kb, vb = ffi.cast(u8p, Kc), ffi.cast(u8p, Vc)
+    local q, a = ffi.cast(fp, args.Q), ffi.cast(fp, args.A)
+    local kb, vb = ffi.cast(u8p, args.Kc), ffi.cast(u8p, args.Vc)
     local f16 = kv ~= KV.f32.id   -- (V as halves)
     local v16 = n >= 2 and hd % 4 == 0
     local Si = ffi.cast(fp, S)

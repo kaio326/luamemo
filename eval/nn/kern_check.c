@@ -703,7 +703,9 @@ static void check_attention(void) {
                                                                      + 3 * (size_t)n * nh * hd) + ((size_t)4 << 20));
                         const struct attn_ref ref = attn_ggml(g, &a, causal, n, npos, npad, scale);
                         nn_threads(1 + runs++ % 3);
-                        nn_attention(kind, causal, ref.q, n, nh, a.group, hd, a.Kc, a.Vc, npos, npad, scale, S, kqo, kpo, A);
+                        nn_attention(&(struct nn_attn){
+                            .kv = kind, .causal = causal, .Q = ref.q, .n = n, .nh = nh, .group = a.group, .hd = hd, .Kc = a.Kc,
+                            .Vc = a.Vc, .npos = npos, .npad = npad, .scale = scale, .S = S, .kq = kqo, .kp = kpo, .A = A });
                         for (int r = 0; r < n; r++)
                             for (int i = 0; i < nh; i++) {
                                 const size_t ours = (size_t)r * nh + i, theirs = (size_t)i * n + r;   /* (row, head) */

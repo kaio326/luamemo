@@ -253,10 +253,13 @@ static void attention_cases(void) {
                     float *Q = zalloc((size_t)n * nh * hd * 4), *A1 = zalloc((size_t)n * nh * hd * 4),
                           *A3 = zalloc((size_t)n * nh * hd * 4);
                     for (int i = 0; i < n * nh * hd; i++) Q[i] = frand();
+                    struct nn_attn at = { .kv = kind, .causal = causal, .Q = Q, .n = n, .nh = nh, .group = group, .hd = hd,
+                                          .Kc = Kc, .Vc = Vc, .npos = npos, .npad = npad, .scale = 0.125f, .S = S, .A = A1 };
                     nn_threads(1);
-                    nn_attention(kind, causal, Q, n, nh, group, hd, Kc, Vc, npos, npad, 0.125f, S, NULL, NULL, A1);
+                    nn_attention(&at);
+                    at.A = A3;
                     nn_threads(3);
-                    nn_attention(kind, causal, Q, n, nh, group, hd, Kc, Vc, npos, npad, 0.125f, S, NULL, NULL, A3);
+                    nn_attention(&at);
                     char shape[64];
                     snprintf(shape, sizeof shape, "n%d_pos%d", n, npos);
                     snprintf(name, sizeof name, causal ? "attention_%s" : "attention_all_%s", KIND[kind]);

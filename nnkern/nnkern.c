@@ -1676,7 +1676,9 @@ _Static_assert(NN_KV_BLOCK % 64 == 0, "a run of 16 values (the tiles) or 64 (the
  * the numbers tinyBLAS widens from halves at every load. y[r · ys + m] gets output (r, m): ys is the output's row
  * stride (a matmul's d_out; attention's own, plan 7.4). X16_BODY(FN, LD16, LDP, VW, OFF) is the tile with weight
  * offsets OFF (16 values never cross a block of V: NN_KV_BLOCK is a multiple of 16): X16_TILE makes a matmul's
- * (x16t_NAME, contiguous) and its lin_NAME, X16_V the tile over V's blocks (x16v_NAME, attention's V·p). */
+ * (x16t_NAME, contiguous) and its lin_NAME, X16_V the tile over V's blocks (x16v_NAME, attention's V·p). Its end reads
+ * s only where reduce16x16 filled it (full): filled by a loop in the other branch and read after both, s was "maybe
+ * uninitialized" to GCC 13, an error under build.sh's -Werror. */
 static inline v16f ld16fb(const uint8_t *p) { v16f v; __builtin_memcpy(&v, p, 64); return v; }
 #define X16_BODY(FN, LD16, LDP, VW, OFF)                                                                            \
     static inline __attribute__((always_inline)) void FN(const uint8_t *x, size_t xs, const uint8_t *w, size_t ws,   \
@@ -1702,12 +1704,14 @@ static inline v16f ld16fb(const uint8_t *p) { v16f v; __builtin_memcpy(&v, p, 64
                 for (int m = 0; m < nm; m++) acc[m][r] = fma16(wv[m], xv, acc[m][r]);                               \
             }                                                                                                       \
         }                                                                                                           \
-        float s[TILE_RM * TILE_RN];                                                                                 \
-        if (nm * nr == 16) reduce16x16(&acc[0][0], s);                                                              \
-        else for (int m = 0; m < nm; m++) for (int r = 0; r < nr; r++) s[m * TILE_RN + r] = reduce16v(acc[m][r]);   \
+        float s[16];                                                                                                \
+        const int full = nm * nr == 16;                                                                             \
+        if (full) reduce16x16(&acc[0][0], s);                                                                       \
         for (int m = 0; m < nm; m++)                                                                                \
-            for (int r = 0; r < nr; r++)                                                                            \
-                y[(size_t)r * ys + m] = canon(bias ? s[m * TILE_RN + r] + bias[m] : s[m * TILE_RN + r]);           \
+            for (int r = 0; r < nr; r++) {                                                                          \
+                const float v = full ? s[m * TILE_RN + r] : reduce16v(acc[m][r]);                                   \
+                y[(size_t)r * ys + m] = canon(bias ? v + bias[m] : v);                                              \
+            }                                                                                                       \
     }
 #define X16_TILE(NAME, LD16, LDP, VW)                                                                               \
     X16_BODY(x16t_##NAME, LD16, LDP, VW, OFF_ROW)                                                                   \
@@ -2831,11 +2835,8 @@ void nn_store_v(int kv, const float *x, int rows, int width, void *Vc, int pos) 
  * sign of an output that is 0 because an F32 cache's products underflowed: a lane that became −0 that way, which
  * llama.cpp's further 0·V may turn into +0. */
 struct attn {
-    int kv, f16, vstep, n, nh, group, nkv, hd, npos, npad, k16, v16, nblk, items, nchunks;   /* (f16: V as halves) */
-    float scale;
-    const float *Q;
-    const uint8_t *Kc, *Vc;
-    float *S, *kq, *kp, *A;
+    struct nn_attn g;          /* the caller's arguments */
+    int f16, vstep, nkv, k16, v16, nblk, items, nchunks;   /* (f16: V as halves; vstep: attn_block's) */
 };
 /* An item: head i's rows t0 … t0 + nb − 1 (nb at most NN_ATTN_BLOCK), and where they are. */
 struct attn_block {
@@ -2850,7 +2851,7 @@ struct attn_block {
 #define ATTN_VIS(r) (b->vis0 + (r) * a->vstep)
 /* S = K · q */
 static inline __attribute__((always_inline)) void attn_scores(const struct attn *a, const struct attn_block *b) {
-    const int hd = a->hd, npad = a->npad, nb = b->nb;
+    const int hd = a->g.hd, npad = a->g.npad, nb = b->nb;
     const uint8_t *K = b->K;
     const size_t ks = b->ks;
     /* tiles of rows × positions, up to what a tile's last row sees; q (bytes), qs from one of its rows to the next */
@@ -2866,7 +2867,7 @@ static inline __attribute__((always_inline)) void attn_scores(const struct attn 
     if (a->k16) {
         for (int r = 0; r < nb; r++) quant_f16f(b->Q + (size_t)r * b->ys, 1, hd, b->Qf + (size_t)r * hd);
         KQ_TILES(x16t_f16x16, (const uint8_t *)b->Qf, 4 * (size_t)hd)
-    } else if (a->kv == NN_KV_Q8_0) {
+    } else if (a->g.kv == NN_KV_Q8_0) {
         uint8_t *q8 = (uint8_t *)b->Qf;         /* (34 bytes for 32 values: within a row's hd floats) */
         for (int r = 0; r < nb; r++) quant_q8_0(b->Q + (size_t)r * b->ys, 1, hd, q8 + (size_t)r * b->kh);
         if (nb == 1 && hd / QK8_0 <= Q8_ROW_MAX) q8r_q8_0(q8, hd / QK8_0, K, ks, b->vis0, b->S, NULL);
@@ -2887,20 +2888,21 @@ static inline __attribute__((always_inline)) void attn_scores(const struct attn 
 }
 /* the softmax, row by row; p as V's type */
 static inline __attribute__((always_inline)) void attn_probs(const struct attn *a, const struct attn_block *b) {
+    const struct nn_attn *g = &a->g;
     for (int r = 0; r < b->nb; r++) {
         const int vis = ATTN_VIS(r);
-        const size_t c = ((size_t)(b->t0 + r) * a->nh + b->i) * a->npad;
-        float *s = b->S + (size_t)r * a->npad;
-        if (a->kq) __builtin_memcpy(a->kq + c, s, 4 * (size_t)vis);
-        nn_softmax(s, vis, a->npad, a->scale);
-        if (a->kp) __builtin_memcpy(a->kp + c, s, 4 * (size_t)vis);
+        const size_t c = ((size_t)(b->t0 + r) * g->nh + b->i) * g->npad;
+        float *s = b->S + (size_t)r * g->npad;
+        if (g->kq) __builtin_memcpy(g->kq + c, s, 4 * (size_t)vis);
+        nn_softmax(s, vis, g->npad, g->scale);
+        if (g->kp) __builtin_memcpy(g->kp + c, s, 4 * (size_t)vis);
         if (a->f16) quant_f16f(s, 1, vis, s);
     }
 }
 /* A = V · p: as tiles every row of the block over the positions its last row sees (lim), each row's p 0 past its own —
  * the same for every row on every build, whatever the tile's height */
 static inline __attribute__((always_inline)) void attn_values(const struct attn *a, const struct attn_block *b) {
-    const int hd = a->hd, npad = a->npad, nb = b->nb, ys = b->ys;
+    const int hd = a->g.hd, npad = a->g.npad, nb = b->nb, ys = b->ys;
     const uint8_t *V = b->V;
     const size_t bs = b->bs;
     if (!a->v16) {
@@ -2930,17 +2932,18 @@ static inline __attribute__((always_inline)) void attn_values(const struct attn 
     }
 }
 static void attn_item(const struct attn *a, int c, int self) {
-    const int hd = a->hd, i = c % a->nh, kvh = i / a->group, t0 = (a->nblk - 1 - c / a->nh) * NN_ATTN_BLOCK;
+    const struct nn_attn *g = &a->g;
+    const int hd = g->hd, i = c % g->nh, kvh = i / g->group, t0 = (a->nblk - 1 - c / g->nh) * NN_ATTN_BLOCK;
     const size_t w = a->f16 ? 2 : 4;            /* (V's bytes a value) */
-    const size_t kh = a->kv == NN_KV_Q8_0 ? (size_t)(hd / QK8_0) * Q8_0_BYTES : (size_t)hd * w;
-    float *S = a->S + (size_t)self * NN_ATTN_BLOCK * (a->npad + hd);
+    const size_t kh = g->kv == NN_KV_Q8_0 ? (size_t)(hd / QK8_0) * Q8_0_BYTES : (size_t)hd * w;
+    float *S = g->S + (size_t)self * NN_ATTN_BLOCK * (g->npad + hd);
     const struct attn_block b = {
-        .i = i, .t0 = t0, .nb = a->n - t0 < NN_ATTN_BLOCK ? a->n - t0 : NN_ATTN_BLOCK,
-        .vis0 = a->vstep ? a->npos - a->n + t0 + 1 : a->npos, .ys = a->nh * hd,
+        .i = i, .t0 = t0, .nb = g->n - t0 < NN_ATTN_BLOCK ? g->n - t0 : NN_ATTN_BLOCK,
+        .vis0 = a->vstep ? g->npos - g->n + t0 + 1 : g->npos, .ys = g->nh * hd,
         .kh = kh, .ks = kh * a->nkv, .bs = (size_t)a->nkv * hd * NN_KV_BLOCK * w,
-        .K = a->Kc + kvh * kh, .V = a->Vc + (size_t)kvh * hd * NN_KV_BLOCK * w,
-        .Q = a->Q + ((size_t)t0 * a->nh + i) * hd, .A = a->A + ((size_t)t0 * a->nh + i) * hd,
-        .S = S, .Qf = S + (size_t)NN_ATTN_BLOCK * a->npad,
+        .K = (const uint8_t *)g->Kc + kvh * kh, .V = (const uint8_t *)g->Vc + (size_t)kvh * hd * NN_KV_BLOCK * w,
+        .Q = g->Q + ((size_t)t0 * g->nh + i) * hd, .A = g->A + ((size_t)t0 * g->nh + i) * hd,
+        .S = S, .Qf = S + (size_t)NN_ATTN_BLOCK * g->npad,
     };
     attn_scores(a, &b);
     attn_probs(a, &b);
@@ -2952,16 +2955,12 @@ static void attn_chunk(const void *ctx, int c, int self) {
     const int i0 = (int)((int64_t)a->items * c / a->nchunks), i1 = (int)((int64_t)a->items * (c + 1) / a->nchunks);
     for (int i = i0; i < i1; i++) attn_item(a, i, self);
 }
-void nn_attention(int kv, int causal, const float *Q, int n, int nh, int group, int hd, const void *Kc, const void *Vc,
-                  int npos, int npad, float scale, float *S, float *kq, float *kp, float *A) {
-    const int nblk = (n + NN_ATTN_BLOCK - 1) / NN_ATTN_BLOCK, items = nblk * nh;
+void nn_attention(const struct nn_attn *g) {
+    const int nblk = (g->n + NN_ATTN_BLOCK - 1) / NN_ATTN_BLOCK, items = nblk * g->nh;
     const struct attn a = {
-        .kv = kv, .f16 = kv != NN_KV_F32, .vstep = causal != 0,
-        .n = n, .nh = nh, .group = group, .nkv = nh / group, .hd = hd, .npos = npos, .npad = npad,
-        .k16 = kv == NN_KV_F16 && n >= 2 && npad % 4 == 0, .v16 = n >= 2 && hd % 4 == 0,
+        .g = *g, .f16 = g->kv != NN_KV_F32, .vstep = g->causal != 0, .nkv = g->nh / g->group,
+        .k16 = g->kv == NN_KV_F16 && g->n >= 2 && g->npad % 4 == 0, .v16 = g->n >= 2 && g->hd % 4 == 0,
         .nblk = nblk, .items = items, .nchunks = items < 65535 ? items : 65535,
-        .scale = scale, .Q = Q, .Kc = (const uint8_t *)Kc, .Vc = (const uint8_t *)Vc,
-        .S = S, .kq = kq, .kp = kp, .A = A,
     };
     pool_run(attn_chunk, &a, a.nchunks);
 }

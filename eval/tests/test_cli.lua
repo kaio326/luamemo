@@ -435,10 +435,10 @@ else
     check("yes: installed through memo model install --quiet (the download and its result, no switch text)",
         out:find("Static embedder: tiny-model", 1, true) ~= nil and out:find("downloading file://", 1, true) ~= nil
         and out:find("installed, checksums match: " .. installed_dir, 1, true) ~= nil
-        and not out:find("To use it in a project", 1, true), out:sub(1, 2500))
+        and not out:find("To use it in a project", 1, true), out:sub(-3000))   -- (the offer and its answer come last)
     check("… then the probe runs again and finds it: the project is set up with it", H.rc_get(rc3, "MEMO_EMBEDDER") == "static"
         and H.rc_get(rc3, "MEMO_STATIC_MODEL") == "tiny-model" and H.rc_get(rc3, "MEMO_EMBED_DIM") == tostring(H.STATIC.DIM),
-        rc3 .. "\n" .. out:sub(1, 2500))
+        rc3 .. "\n" .. out:sub(-3000))
     -- the download fails (the release is gone, nothing installed): said, and hash stands
     os.execute(("rm -rf %q %q"):format(installed_dir, rel .. "/releases"))
     local p4 = base .. "-p4"
@@ -446,7 +446,7 @@ else
     local rc4 = H.slurp(p4 .. "/.luamemorc") or ""
     check("yes, but the download fails: \"Not installed\", the reason said, hash recorded",
         out:find("Not installed — the recommendation above stands", 1, true) ~= nil
-        and out:find("download failed", 1, true) ~= nil and H.rc_get(rc4, "MEMO_EMBEDDER") == "hash", rc4 .. "\n" .. out:sub(1, 2500))
+        and out:find("download failed", 1, true) ~= nil and H.rc_get(rc4, "MEMO_EMBEDDER") == "hash", rc4 .. "\n" .. out:sub(-3000))
     os.execute(("rm -rf %q %q %q %q %q %q"):format(rel, bin2, p3, p4, base .. "-p--dry-run", base .. "-p--keep-embedder"))
     os.remove(base .. "-init.lua")
 end

@@ -99,7 +99,7 @@ local util = require("luamemo.util")
 
 local M = {}
 
-M.ABI = 14
+M.ABI = 15
 -- the instruction sets a build may need (nnkern.h's NN_ISA_*, by build.sh's --isa names): a library needing one that
 -- nn_isa_cpu() lacks is refused (x86-64's v2 … avxvnni; arm64's dotprod)
 M.ISA = { v2 = 0x01, v3 = 0x02, v4 = 0x04, vnni512 = 0x08, avxvnni = 0x10, dotprod = 0x20 }
@@ -228,6 +228,17 @@ function M.kv_bytes(kv, ctx, nkv, hd)
     return heads * kh, heads * M.row_bytes(t.v, hd)
 end
 
+-- nn_attention's arguments: nnkern.h's struct nn_attn, field for field (the tests compare them). One pointer instead of
+-- sixteen arguments, so none goes on the stack (nnkern.h says why). A type of its own, not a cdef: the twin takes it too.
+M.ATTN_FIELDS = [[
+    const float *Q;
+    const void *Kc, *Vc;
+    float *S, *kq, *kp, *A;
+    int kv, causal, n, nh, group, hd, npos, npad;
+    float scale;
+]]
+local attn_args = ffi.typeof("struct {" .. M.ATTN_FIELDS .. "}")
+
 local CDEF = [[
     int  nn_abi(void);
     unsigned nn_isa_built(void);
@@ -273,8 +284,7 @@ local CDEF = [[
     void nn_softmax(float *s, int n, int npad, float scale);
     void nn_swiglu(const float *g, const float *u, int rows, int n, float *out);
     void nn_add(float *x, const float *y, int n);
-    void nn_attention(int kv, int causal, const float *Q, int n, int nh, int group, int hd, const void *Kc,
-                      const void *Vc, int npos, int npad, float scale, float *S, float *kq, float *kp, float *A);
+    void nn_attention(const void *args);
     void nn_store_v(int kv, const float *x, int rows, int width, void *Vc, int pos);
     void nn_layer_norm(const float *x, int n, float eps, const float *w, const float *b, float *out);
     void nn_gelu(const float *x, int n, float *out);
@@ -318,6 +328,7 @@ local function finite(v) return type(v) == "number" and v == v and v ~= math.hug
 -- The checked interface over a table of nn_* functions (the library's namespace or the twin).
 local function wrap(fns, name, path)
     local k = { name = name, path = path }
+    local at = attn_args()   -- (k.attention's, filled at every call)
     function k.quant(vt, x, rows, n, out)
         if not (TYPE[vt] and TYPE[vt].quant) then error("kernels.quant: no conversion to " .. tostring(vt), 2) end
         local _, why = M.row_bytes(vt, n)
@@ -394,7 +405,10 @@ local function wrap(fns, name, path)
             error(("kernels.attention: a K of %s holds heads of a multiple of %d values, not %d")
                 :format(t.k, TYPE[t.k][1], hd), 2)
         end
-        fns.nn_attention(t.id, causal and 1 or 0, Q, n, nh, group, hd, Kc, Vc, npos, npad, scale, S, kq, kp, A)
+        at.Q, at.Kc, at.Vc, at.S, at.kq, at.kp, at.A = Q, Kc, Vc, S, kq, kp, A
+        at.kv, at.causal, at.n, at.nh, at.group, at.hd = t.id, causal and 1 or 0, n, nh, group, hd
+        at.npos, at.npad, at.scale = npos, npad, scale
+        fns.nn_attention(at)
     end
     function k.store_v(kv, x, rows, width, Vc, pos, ctx)
         local t = M.KV[kv]

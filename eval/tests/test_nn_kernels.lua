@@ -208,6 +208,23 @@ section("kernels.symbols: every declared function and every kernel the type list
             and define("NN_ATTN_BLOCK") == kernels.ATTN_BLOCK and define("NN_KV_BLOCK") == kernels.KV_BLOCK,
         ("%s %s %s %s"):format(define("NN_ABI"), define("NN_ATTN_SLOTS"), define("NN_ATTN_BLOCK"),
             define("NN_KV_BLOCK")))
+    -- on arm64 every argument in a register: more than eight integers and pointers go on the stack, which is likely
+    -- what broke nn_attention on macOS (nnkern.h); floats have eight registers of their own
+    local protos, wide = 0, {}
+    for fn, args in hdr:gsub("/%*.-%*/", ""):gmatch("(nn_[%w_]+)(%b());") do
+        local ints, floats = 0, 0
+        for a in args:sub(2, -2):gmatch("[^,]+") do
+            if a:find("^%s*float%s+[%w_]+%s*$") then floats = floats + 1
+            elseif not a:find("^%s*void%s*$") then ints = ints + 1 end
+        end
+        protos = protos + 1
+        if ints > 8 or floats > 8 then wide[#wide + 1] = ("%s (%d, %d floats)"):format(fn, ints, floats) end
+    end
+    check("no exported function needs a stack argument on arm64 (at most 8 integers and pointers, 8 floats)",
+        protos > 40 and #wide == 0, protos .. " prototypes; " .. table.concat(wide, ", "))
+    local function squeeze(s) return (s or ""):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "") end
+    local fields = squeeze(hdr:match("struct nn_attn {(.-)}"))
+    check("kernels.ATTN_FIELDS is nnkern.h's struct nn_attn", fields ~= "" and fields == squeeze(kernels.ATTN_FIELDS), fields)
     -- the kinds of KV cache: each of kernels.KV's (and no other) as #define NN_KV_<NAME> <id>
     local kv_ok, n_kv, n_ids = true, 0, 0
     for name, id in hdr:gmatch("#define NN_KV_(%u+%d[%w_]*) (%d+)") do
@@ -1934,6 +1951,27 @@ section("operations: the twin and the library agree bit for bit", function()
     end
     check(("attention, F32 V of −2^-149: %d runs, outputs ±0 from products that underflow (%d of them −0), the same "
         .. "signs both sides"):format(zruns, negz), zdiff == 0 and negz > 0, zdiff)
+    -- k.attention reuses one argument struct: a call without kq and kp after one with them writes to neither
+    local qk, pk, MARK = floats(256), floats(256), 12345
+    local function marked(from)
+        for i = from, 255 do if qk[i] ~= MARK or pk[i] ~= MARK then return false end end
+        return true
+    end
+    local function trace_kept(lib)
+        local function call(kq, kp)
+            lib.attention("f32", true, Q, 1, 1, 1, 16, Kz, Vz, 300, 7, 256, 1, Sa, kq, kp, Aa)
+        end
+        for i = 0, 255 do qk[i], pk[i] = MARK, MARK end
+        call(qk, pk)
+        local written = marked(7) and qk[0] ~= MARK and qk[6] ~= MARK and pk[0] ~= MARK and pk[6] ~= MARK
+        for i = 0, 6 do qk[i], pk[i] = MARK, MARK end
+        call(nil, nil)
+        return written and marked(0)
+    end
+    local kept_bad = trace_kept(K) and {} or { "the twin" }
+    for _, lib in ipairs(LIBS) do if not trace_kept(lib[2]) then kept_bad[#kept_bad + 1] = "native" .. lib[1] end end
+    check("attention: a call without kq and kp leaves the previous call's buffers alone (the twin, both builds)",
+        #kept_bad == 0, table.concat(kept_bad, ", "))
     -- store_v: rows of 1–40 positions, 1–200 channels, into a cache of 600 positions (3 blocks) from positions that
     -- cross the blocks' boundaries (240 … 279, 500 … 539 among them), halves and floats, every kind of bit pattern
     -- (NaN payloads, infinities, subnormals, both zeros); both builds
