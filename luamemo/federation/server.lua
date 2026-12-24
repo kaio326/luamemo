@@ -321,40 +321,9 @@ function M.run(opts)
         local r, w = socket.select(rs, ws, nearest and math.max(0, nearest - socket.gettime()) or nil)
         r, w = r or {}, w or {}
 
-        if accepting and r[srv] then
-            while not max or accepted < max do
-                local c = srv:accept()
-                if not c then break end
-                maintenance.cloexec(c)
-                accepted = accepted + 1
-                local ip, t0 = c:getpeername(), socket.gettime()
-                if not M.peer_allowed(ip) then
-                    c:close()                                 -- public peer: dropped unanswered
-                    log_line(ip, "DROP", "public-peer", 0, t0)
-                elseif ((per_peer[ip] or 0) >= M.MAX_PER_PEER and not evict(ip))
-                    or (n_conns >= M.MAX_CONNS and not evict(nil)) then
-                    c:close()                                 -- full of requests being answered
-                    log_line(ip, "BUSY", "-", 0, t0)
-                else
-                    local conn = { c = c, ip = ip, t0 = t0, last = t0, phase = "read" }
-                    local climits = setmetatable({ reserve = function(n)
-                        if buffered + n > M.MAX_BUFFERED then return false end
-                        buffered, conn.reserved = buffered + n, (conn.reserved or 0) + n
-                        return true
-                    end }, { __index = opts.limits or {} })
-                    local copts = setmetatable({ limits = climits }, { __index = opts })
-                    conn.co = coroutine.create(function()
-                        conn.status, conn.method, conn.path = M.serve_connection(c, copts, wait)
-                        conn.phase = "linger"
-                        lingering_close(c, wait)
-                    end)
-                    conns[conn], n_conns = true, n_conns + 1
-                    per_peer[ip] = (per_peer[ip] or 0) + 1
-                    step(conn)
-                end
-            end
-        end
-
+        -- The open connections first, then one new one: who makes room for a new one is decided by who was
+        -- silent longest, so what has already arrived must be read before that is asked — the request of the
+        -- connection accepted a round ago too (after a stall a whole queue may be waiting).
         local now = socket.gettime()
         local due = {}
         for conn in pairs(conns) do
@@ -362,8 +331,37 @@ function M.run(opts)
             if ready then due[#due + 1] = { conn, true }
             elseif conn.deadline <= now then due[#due + 1] = { conn, false } end
         end
-        for _, d in ipairs(due) do
-            if conns[d[1]] then step(d[1], d[2]) end
+        for _, d in ipairs(due) do step(d[1], d[2]) end
+
+        local c = accepting and r[srv] and srv:accept()       -- (nil: the client has already gone)
+        if c then
+            maintenance.cloexec(c)
+            accepted = accepted + 1
+            local ip, t0 = c:getpeername(), socket.gettime()
+            if not M.peer_allowed(ip) then
+                c:close()                                     -- public peer: dropped unanswered
+                log_line(ip, "DROP", "public-peer", 0, t0)
+            elseif ((per_peer[ip] or 0) >= M.MAX_PER_PEER and not evict(ip))
+                or (n_conns >= M.MAX_CONNS and not evict(nil)) then
+                c:close()                                     -- full of requests being answered
+                log_line(ip, "BUSY", "-", 0, t0)
+            else
+                local conn = { c = c, ip = ip, t0 = t0, last = t0, phase = "read" }
+                local climits = setmetatable({ reserve = function(n)
+                    if buffered + n > M.MAX_BUFFERED then return false end
+                    buffered, conn.reserved = buffered + n, (conn.reserved or 0) + n
+                    return true
+                end }, { __index = opts.limits or {} })
+                local copts = setmetatable({ limits = climits }, { __index = opts })
+                conn.co = coroutine.create(function()
+                    conn.status, conn.method, conn.path = M.serve_connection(c, copts, wait)
+                    conn.phase = "linger"
+                    lingering_close(c, wait)
+                end)
+                conns[conn], n_conns = true, n_conns + 1
+                per_peer[ip] = (per_peer[ip] or 0) + 1
+                step(conn)
+            end
         end
     end
     srv:close()

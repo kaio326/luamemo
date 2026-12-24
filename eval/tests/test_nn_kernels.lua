@@ -55,6 +55,7 @@ local function rnd32() return irand(65536) * 65536 + irand(65536) end   -- any 3
 local f32 = require("luamemo.native.floats").f32
 local U = ffi.new("union { float f; uint32_t u; }")
 local function from_bits(u) U.u = u; return U.f end
+local NEG_ZERO = from_bits(0x80000000)   -- (never the literal -0.0: arm64's LuaJIT may read it as the integer 0)
 
 -- A float buffer of n values (+ 8 spare) and a byte buffer of n bytes (+ 64 spare), each at an offset, zeroed. Each
 -- ends where memory with no access begins (NT.fenced): a kernel — the library or the twin — that reads or writes past
@@ -91,7 +92,7 @@ local function value(shape)
     elseif shape == "zero" then return 0
     elseif shape == "ties" then return math.floor((rnd() * 2 - 1) * 127) + 0.5
     elseif shape == "integers" then return math.floor((rnd() * 2 - 1) * 300)
-    else return rnd() < 0.5 and normal() or -0.0 end
+    else return rnd() < 0.5 and normal() or NEG_ZERO end
 end
 local function fill(p, n, shape) for i = 0, n - 1 do p[i] = value(shape) end end
 
@@ -127,12 +128,14 @@ section("the native library: built by nnkern/build.sh, loaded, nothing linked it
         local out = H.sh("nm -D --undefined-only " .. q(lib_path))
         local extra = {}
         -- (no sincosf: build.sh keeps cosf and sinf two calls, as the twin makes them; __stack_chk_fail where the
-        -- compiler protects the stack by default, as Ubuntu's does; the thread pool's: pthreads, the clock its
+        -- compiler protects the stack by default, as Ubuntu's does — on arm64 with __stack_chk_guard, the value it
+        -- checks, which x86-64 keeps in the thread's own block; the thread pool's: pthreads, the clock its
         -- workers spin by, signals blocked in them, dladdr / dlopen to pin the library, the fork handler — glibc's
         -- pthread_atfork is __register_atfork)
         local allowed = { memset = true, memcpy = true, memmove = true, __cxa_finalize = true, __gmon_start__ = true,
-                          __stack_chk_fail = true, expf = true, cosf = true, sinf = true, powf = true, tanhf = true,
-                          fmaf = true, clock_gettime = true, sigfillset = true, dladdr = true, dlopen = true,
+                          __stack_chk_fail = true, __stack_chk_guard = true,
+                          expf = true, cosf = true, sinf = true, powf = true, tanhf = true, fmaf = true,
+                          clock_gettime = true, sigfillset = true, dladdr = true, dlopen = true,
                           -- (getauxval: arm64's CPU check, isa.h; __getauxval: libgcc's own, for its atomics there)
                           __register_atfork = true, getauxval = true, __getauxval = true }
         for name in out:gmatch("U%s+([%w_]+)") do
@@ -549,7 +552,7 @@ section("fp16 and bf16 conversions: rounding, boundaries, specials", function()
     local cases = {
         { 1.0, 0x3c00 }, { -2.0, 0xc000 }, { 65504, 0x7bff }, { 65519.99, 0x7bff }, { 65520, 0x7c00 },
         { 2 ^ -14, 0x0400 }, { 2 ^ -24, 0x0001 }, { 2 ^ -25, 0x0000 }, { from_bits(0x33000001), 0x0001 },
-        { 3 * 2 ^ -25, 0x0002 }, { 1 + 2 ^ -11, 0x3c00 }, { 1 + 3 * 2 ^ -11, 0x3c02 }, { -0.0, 0x8000 },
+        { 3 * 2 ^ -25, 0x0002 }, { 1 + 2 ^ -11, 0x3c00 }, { 1 + 3 * 2 ^ -11, 0x3c02 }, { NEG_ZERO, 0x8000 },
         { math.huge, 0x7c00 }, { -math.huge, 0xfc00 }, { 0 / 0, 0x7e00 }, { 2 ^ -14 - 2 ^ -25, 0x0400 },
     }
     local bad = {}

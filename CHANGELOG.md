@@ -62,6 +62,12 @@ shared helpers, are development tooling.
   one you don't want with `memo delete` or `memory_delete`). A settings file that still sets either name gets a
   warning that says what replaced it.
 
+- **Fixed: a full `memo serve` could close the wrong connection.** When an address, or the whole server, holds as many
+  open connections as it may, a new one takes the place of the one silent longest. After a short stall the server
+  chose before it had read what was waiting: a device that had just sent more of its request could be closed instead
+  of a silent one, and when more requests were waiting than may be open, some were closed unanswered. It now reads
+  what has arrived before each new connection. Found by the macOS CI job.
+
 - **Fixed: feedback sensing reads only what a person typed.** Claude Code submits a subagent's hand-back and a
   background task's notification as a prompt, and the UserPromptSubmit hook passed them to `memo sense` as the
   user's words: a "No, …" or an "always …" in an agent's report counted as your correction or rule. In this
@@ -171,8 +177,8 @@ shared helpers, are development tooling.
   time against a float64 reference; `eval/nn/kern_check.sh` checks the C kernels against ggml itself (a dev check);
   and `test_nn_fixture` runs tiny models against llama.cpp's own answers, pinned in `eval/fixtures/nn/` — CI has
   no llama.cpp.
-- **Added (development): the engine is faster and lighter than llama.cpp with flash attention off, still bit for bit
-  the same (plan Phase 7).** Nothing in luamemo uses it yet. It computes on several threads (`kernels.threads`; any
+- **Added (development): on x86-64 the engine is faster and lighter than llama.cpp with flash attention off, still bit
+  for bit the same; on arm64 it is lighter but much slower (plan Phase 7).** Nothing in luamemo uses it yet. It computes on several threads (`kernels.threads`; any
   count gives the same bits) and a prompt in batches (`Model:prompt`) instead of token by token. It also reads Q5_K,
   Q3_K, Q2_K, IQ4_XS, IQ4_NL and Q4_0 weights, and can keep the K half of its cache in 8 bits (`kv = "q8_0"`). The
   cache takes memory only for the positions a run writes, so a larger context limit costs nothing; the limit no longer
@@ -183,9 +189,11 @@ shared helpers, are development tooling.
   prompt 1.3–1.8 times as fast, generation 1.07–1.17 times, 0.5–0.8 of the memory; MiniLM's embeddings 2.1 (short texts)
   and 1.2 times (long texts). Where it is not ahead: a prompt of a few tokens on one thread can be 3 % slower, long
   texts embed 0.8 times as fast as llama.cpp with flash attention on, and generation at six threads, its best count,
-  can use up to 1.4 times the CPU time of llama.cpp at four. New dev checks: `eval/nn/speed_bench.lua` (speed, CPU and
-  memory against llama.cpp, or before and after a change), `eval/nn/arch_check.sh` (the same bits on x86-64 and
-  emulated arm64) and `eval/nn/pool_check.sh` (the threads), with two CI jobs, `arch-check` and `speed-arm`.
+  can use up to 1.4 times the CPU time of llama.cpp at four. On arm64 (GitHub's four-core Linux runner, four of those
+  model files) it is 2.2 to 6.1 times slower than llama.cpp with flash attention off, a prompt of a few tokens up to
+  6.4 times, with 0.4–0.6 of the memory. New dev checks: `eval/nn/speed_bench.lua` (speed, CPU and memory against
+  llama.cpp, or before and after a change), `eval/nn/arch_check.sh` (the same bits on x86-64 and emulated arm64) and
+  `eval/nn/pool_check.sh` (the threads), with two CI jobs, `arch-check` and `speed-arm`.
 - **Added (development): a small classifier on frozen vectors, `luamemo.nn.head`.** Multinomial logistic regression
   trained in pure Lua (soft targets, a temperature fitted on held-out data, nothing allocated per training step); its
   saved weights carry the embedding space they were trained in and are refused in any other. Nothing in luamemo uses it

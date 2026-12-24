@@ -135,10 +135,10 @@ mkdir -p "$(dirname "$DATA")"
 [ -d "$OUT_DIR" ] || mkdir -m 700 "$OUT_DIR"
 # On Linux no symbol may be left undefined. The only library symbols it may use are libm's expf, cosf, sinf, powf,
 # tanhf (fmaf, when the CPU has no fused multiply-add), the memset / memcpy / memmove a compiler emits for loops it
-# recognises, the C runtime's stack check (__stack_chk_fail, where the compiler protects the stack by default, as
-# Ubuntu's does) and the thread pool's (plan 7.3: pthreads, clock_gettime, sigfillset, and dladdr / dlopen, with which
-# the library pins itself once its workers run — -ldl for a glibc before 2.34); eval/tests/test_nn_kernels.lua checks
-# the list.
+# recognises, the C runtime's stack check (__stack_chk_fail, on arm64 __stack_chk_guard too, where the compiler
+# protects the stack by default, as Ubuntu's does), arm64's getauxval (isa.h's CPU check; libgcc's __getauxval) and
+# the thread pool's (plan 7.3: pthreads, clock_gettime, sigfillset, and dladdr / dlopen, with which the library pins
+# itself once its workers run — -ldl for a glibc before 2.34); eval/tests/test_nn_kernels.lua checks the list.
 LINK=""
 [ "$(uname -s)" = "Linux" ] && LINK="-Wl,-z,defs"
 # shellcheck disable=SC2086  # CFLAGS and LINK are flags or nothing

@@ -618,14 +618,19 @@ check("HTTP GET /key", kj and kj.central_pk == channel.hex(CPK), st)
 check("HTTP: bearer tokens are gone (/info is not an endpoint)",
     (http.request("http://127.0.0.1:" .. port .. "/federation/info", { method = "GET", timeout_ms = 5000 })) == 404)
 local socket = require("socket")
-local function raw(payload)
+local function dial(to, payload)
     local c = socket.tcp(); c:settimeout(5)
-    assert(c:connect("127.0.0.1", port))
-    c:send(payload)
+    assert(c:connect("127.0.0.1", to))
+    if payload then c:send(payload) end
+    return c
+end
+-- The answer's status, nil when the server closed without one; the connection is closed.
+local function status_of(c)
     local line = c:receive("*l") or ""
     c:close()
     return tonumber(line:match("^HTTP/1%.1 (%d+)"))
 end
+local function raw(payload) return status_of(dial(port, payload)) end
 check("raw: malformed request line → 400", raw("GARBAGE\r\n\r\n") == 400)
 check("raw: POST without Content-Length → 411", raw("POST /federation/pair HTTP/1.1\r\nHost: x\r\n\r\n") == 411)
 check("raw: chunked body → 501",
@@ -647,47 +652,57 @@ local cf = assert(io.open(cscript, "w"))
 cf:write([[package.path = "./?.lua;./?/init.lua;" .. package.path
 local s = require("luamemo.federation.server")
 s.MAX_PER_PEER, s.MAX_BUFFERED, s.DEADLINE_S = 2, 100, 5
-s.run({ port = 0, max_requests = 5 })
+local allowed = s.peer_allowed
+s.peer_allowed = function(ip) io.stderr:write("ACCEPTED\n"); return allowed(ip) end   -- one line a connection
+s.run({ port = 0, max_requests = 10 })
 ]])
 cf:close()
-os.execute(("%s %s %q 2>%q &"):format(env, lua_bin, cscript, clog))
+local cpid = H.sh(("%s %s %q >/dev/null 2>%q & echo $!"):format(env, lua_bin, cscript, clog)):match("%d+")
 local cport = H.wait_port(clog)
 check("event-loop server starts", cport ~= nil)
 if not cport then return end
-local function conn(partial)
-    local c = socket.tcp(); c:settimeout(5); assert(c:connect("127.0.0.1", cport))
-    if partial then c:send(partial) end
-    return c
-end
-local function timed_get()
-    local t0 = socket.gettime()
-    local c = conn("GET /federation/key HTTP/1.1\r\nHost: x\r\n\r\n")
-    local line = c:receive("*l") or ""
-    c:close()
-    return tonumber(line:match("^HTTP/1%.1 (%d+)")), socket.gettime() - t0
-end
-local slow1 = conn("GET /federation/key HTTP/1.1\r\n")      -- sends half a request, then nothing
+local HALF = "GET /federation/key HTTP/1.1\r\n"               -- a request's first line
+local WHOLE = HALF .. "Host: x\r\n\r\n"
+local slow1 = dial(cport, HALF)                              -- sends half a request, then nothing
 socket.sleep(0.2)
-local s1, t1 = timed_get()
+local t0 = socket.gettime()
+local s1 = status_of(dial(cport, WHOLE))
+local t1 = socket.gettime() - t0
 -- (this bare server isn't set up as an org: any answer — 404 — shows it was served)
 check("a slow client doesn't hold the server: the next request is answered at once", s1 ~= nil and t1 < 1.5,
     ("%s in %.2fs"):format(tostring(s1), t1))
--- The waits leave the server's loop time to see each event in order even on a busy machine
--- (0.2 s failed once in a full-suite run: the trickle wasn't read before the third connect).
-local slow2 = conn("GET /federation/key HTTP/1.1\r\n")      -- newer, and silent from now on
-socket.sleep(0.6)
+-- Newer, and never sends: the server heard from it last when it accepted it, so once that is logged nothing of it
+-- is left to read, however long the server is held up.
+local slow2 = dial(cport)
+local function accepted() return H.count_of(H.slurp(clog) or "", "ACCEPTED\n") end
+for _ = 1, 100 do if accepted() >= 3 then break end socket.sleep(0.05) end
+check("the server has accepted both unfinished connections", accepted() == 3, accepted())
+-- The server is stopped while the older one sends more and a third client connects, so it finds both at once: it
+-- must read what arrived before it chooses who makes room (it chose first until 2026-12-24, and closed the client
+-- that had just sent something whenever the server had been held up: macOS CI).
+os.execute("kill -STOP " .. cpid)
 slow1:send("X-Trickle: 1\r\n")                               -- the older one keeps sending
-socket.sleep(0.6)
-local s2, t2 = timed_get()                                   -- 2 open + this one > 2 per address
+local third = dial(cport, WHOLE)                             -- 2 open + this one > 2 per address
+os.execute("kill -CONT " .. cpid)
+local s2 = status_of(third)
 slow2:settimeout(2)
 local l2, e2 = slow2:receive("*l")
 slow1:settimeout(0.3)
 local _, e1 = slow1:receive("*l")
 check("address full: the connection silent longest makes room (not the oldest), the request is served",
-    s2 ~= nil and t2 < 1.5 and l2 == nil and e2 == "closed" and e1 == "timeout",
-    ("%s in %.2fs; silent: %s %s; trickling: %s"):format(tostring(s2), t2, tostring(l2), tostring(e2), tostring(e1)))
+    s2 ~= nil and l2 == nil and e2 == "closed" and e1 == "timeout",
+    ("%s; silent: %s %s; trickling: %s"):format(tostring(s2), tostring(l2), tostring(e2), tostring(e1)))
 slow1:close()
-local bc = conn("POST /federation/call HTTP/1.1\r\nContent-Type: application/octet-stream\r\nContent-Length: 200\r\n\r\n")
+-- More whole requests than an address may have open, all waiting when the server continues: each is read before the
+-- next connection is accepted, so none is closed unanswered to make room (accepted together, 3 of 5 were).
+os.execute("kill -STOP " .. cpid)
+local burst, answers = {}, {}
+for i = 1, 5 do burst[i] = dial(cport, WHOLE) end
+os.execute("kill -CONT " .. cpid)
+for i = 1, 5 do answers[i] = tostring(status_of(burst[i])) end
+check("5 whole requests waiting at once, 2 allowed open: every one is answered",
+    table.concat(answers, " ") == ("404 "):rep(5):sub(1, -2), table.concat(answers, " "))
+local bc = dial(cport, "POST /federation/call HTTP/1.1\r\nContent-Type: application/octet-stream\r\nContent-Length: 200\r\n\r\n")
 local bl = bc:receive("*l") or ""
 bc:close()
 check("request bodies share a memory budget: over it → 503 before reading the body", bl:find("503", 1, true) ~= nil, bl)
