@@ -1,19 +1,27 @@
--- eval/tests/test_nn_llama.lua — luamemo.nn.llama, the own engine's Llama graph (plan Phase 6.7), on GGUF files
+-- eval/tests/test_nn_llama.lua — luamemo.nn.llama, the own engine's Llama graph (plan Phases 6.7, 7.4), on GGUF files
 -- written here (H.gguf): small models of random weights whose every number is known.
 --
 -- What is checked, and against what:
---   * the pure-Lua kernels and the C library give the same logits, bit for bit, step after step (KV f32 and f16; every
---     weight type the engine computes, the repacked Q4_K included)
---   * the logits agree with a reference written here in float64 (no kernel, no float rounding but the weights'), the
---     graph worked out from its definition: RMS norm, adjacent-pair RoPE, grouped-query attention, SwiGLU, residuals,
---     biases, a tied head. The reference can tell: a reference with another RoPE pairing, the default frequency base,
---     the default attention scale or the default epsilon is far from the engine (so the engine takes them from the file)
+--   * the pure-Lua kernels and the C library give the same logits, bit for bit, step after step and for a prompt's
+--     rows at once (KV f32, f16 and q8_0; every weight type the engine computes, the repacked ones included; 1–8
+--     threads)
+--   * a prompt (llama.cpp's batch path): every row and the last row alone against the reference and against the same
+--     tokens as steps; a one-token prompt is a step bit for bit; chunks of llama.UBATCH are the same bits as the chunks
+--     as separate calls; generation goes on from the prompt's cache; refusals change nothing
+--   * the logits agree with a reference written here in float64 (no kernel; rounded only where llama.cpp rounds: the
+--     weights, each matmul's input to its type's kernels.VEC, and for the cache K, V, q and the probabilities to F16, or
+--     q and K to Q8_0 when K is held so), the graph worked out from its definition: RMS norm, adjacent-pair RoPE,
+--     grouped-query attention, SwiGLU, residuals, biases, a tied head.
+--     The reference can tell: a reference with another RoPE pairing, the default frequency base, the default
+--     attention scale or the default epsilon is far from the engine (so the engine takes them from the file)
 --   * every constant comes from the file's metadata, or llama.cpp's default when the file has none
 --   * llama.cpp's rule for the repacked Q4_K kernel: a matmul weight with a multiple of 8 rows; never token_embd
---   * the context: exactly ctx steps run, one more is a clean error; reset starts again at position 0
+--   * the context: exactly ctx steps run, one more is a clean error; reset starts again at position 0; its size never
+--     changes a bit of the results
 --   * what the engine does not compute is refused by name: another architecture, rope scaling, rope_freqs, experts,
 --     a rope dimension that is not the head size, a weight type it has no kernel for, a wrong shape, a norm that holds
 --     a NaN; bad options and tokens outside the vocabulary are errors.
+--   * LuaJIT records no trace through llama.lua (it turns the compiler off for its own functions, plan 7.9 (f))
 -- Bit-exactness with llama.cpp itself is a dev check on real models (plan.md 6.7: CI has no llama.cpp).
 --
 --   luajit eval/tests/run.lua --only nn_llama
@@ -45,7 +53,7 @@ local f32 = require("luamemo.native.floats").f32
 local cosine, bits_of, same_bits = NT.cosine, NT.bits_of, NT.same_bits
 
 -- A weight of d_out rows of d_in values in type `wt` → its bytes, and its values as the engine reads them (a Lua list
--- of doubles, row after row). F32 / F16 / BF16 / Q8_0 are written from random values; Q5_0 / Q4_K / Q6_K are random
+-- of doubles, row after row). F32 / F16 / BF16 / Q8_0 are written from random values; Q5_0 / the K-quants are random
 -- bytes with small scales (any bytes are a valid block), their values read back through the twin's dequantisation.
 local function make_weight(wt, d_in, d_out, sigma)
     local n = d_in * d_out
@@ -62,7 +70,10 @@ local function make_weight(wt, d_in, d_out, sigma)
         local nb = kernels.row_bytes(wt, d_in) * d_out
         local p = ffi.new("uint8_t[?]", nb)
         for i = 0, nb - 1 do p[i] = irand(256) end
-        local s = (wt == "q5_0" and 0.004 or wt == "q4_k" and 0.0006 or 0.0001) * sigma   -- (q6_k: 0.0001)
+        -- (a block scale per type, so every type's weights have about sigma's size: its largest code times its scales)
+        local s = assert(({ q5_0 = 0.004, q2_k = 0.01, q3_k = 0.004, q4_k = 0.0006, q5_k = 0.0003,
+                            q6_k = 0.0001, iq4_xs = 0.0001, iq4_nl = 0.0005, q4_0 = 0.008 })[wt],
+            "make_weight: no block scale for " .. wt) * sigma
         NT.each_scale(wt, n, function(o)
             local h = pure.f32_to_f16(math.abs(normal()) * s + 1e-6)
             p[o] = h % 256; p[o + 1] = math.floor(h / 256)
@@ -119,10 +130,63 @@ local function write_model(name, o)
 end
 
 -- ── the float64 reference ─────────────────────────────────────────────────────────────────────────────────────────
--- The graph from its definition, in doubles. how.pairing: "adjacent" (GGUF's permuted q / k: RoPE NORM) or "halves"
--- (NEOX); how.base / how.scale / how.eps: the constants to use (default: the file's, or llama.cpp's defaults).
+-- A matmul's input as llama.cpp hands it to the weight type's dot (kernels.VEC: F16 / BF16 rounded, Q8_0 / Q8_K
+-- quantised by the twin, which gives ggml's bytes): the reference's x as floats, rounded so, read back. F32 weights
+-- take x as it is.
+local function rounded(x, wt)
+    local vt = kernels.VEC[wt]
+    if not vt then return x end
+    local n = #x
+    local f = ffi.new("float[?]", n)
+    for i = 1, n do f[i - 1] = x[i] end
+    local qb = ffi.new("uint8_t[?]", kernels.row_bytes(vt, n))
+    K.quant(vt, f, 1, n, qb)
+    local out = {}
+    if vt == "q8_k" then   -- (no dequantisation of Q8_K in the kernels: input only) a float d, then 256 int8
+        local qi = ffi.cast("int8_t *", qb)
+        for b = 0, n / 256 - 1 do
+            local d = ffi.cast("float *", qb + 292 * b)[0]
+            for i = 0, 255 do out[256 * b + i + 1] = d * qi[292 * b + 4 + i] end
+        end
+    else
+        local y = ffi.new("float[?]", n)
+        K.dequant(vt, qb, n, y)
+        for i = 0, n - 1 do out[i + 1] = y[i] end
+    end
+    return out
+end
+
+-- The graph from its definition, in doubles, each matmul's input rounded as llama.cpp rounds it (rounded, above), and
+-- with how.kv "f16" the cache as llama.cpp keeps it with flash attention off: K and V stored as F16, and the two
+-- attention matmuls' inputs (q against K, the probabilities against V) converted to F16 as for any F16 weight. What
+-- is left between it and the engine is float32 and the order of additions. how.kv "q8_0": as f16, but each head's q and
+-- k are first multiplied by the Hadamard matrix (from its definition) when the head size is a multiple of 64, then K is
+-- stored, and q converted, as Q8_0. how.pairing: "adjacent" (GGUF's permuted
+-- q / k: RoPE NORM) or "halves" (NEOX); how.base / how.scale / how.eps: the constants to use (default: the file's,
+-- or llama.cpp's defaults).
+local function f16r(v) return pure.f16_to_f32(pure.f32_to_f16(f32(v))) end
+local function as_is(v) return v end
+-- v's heads of hd values, each times H / √hd, H[i][j] = (−1)^(bits set in i AND j) (hd a power of 2)
+local function hadamard(v, hd)
+    local out = {}
+    for h = 0, #v / hd - 1 do
+        for i = 0, hd - 1 do
+            local s = 0
+            for j = 0, hd - 1 do
+                local b, odd = bit.band(i, j), false
+                while b ~= 0 do odd = not odd; b = bit.band(b, b - 1) end
+                s = s + (odd and -1 or 1) * v[h * hd + j + 1]
+            end
+            out[h * hd + i + 1] = s / math.sqrt(hd)
+        end
+    end
+    return out
+end
 local function reference(ref, how)
     how = how or {}
+    local q8 = how.kv == "q8_0"
+    local r16 = (how.kv == "f16" or q8) and f16r or as_is   -- (V's values and the probabilities)
+    local rk = how.kv == "f16" and f16r or as_is             -- (K's and q's; q8: whole rows, below)
     local o, hd = ref.o, ref.hd
     local eps = how.eps or f32(o.eps)
     local fbase = how.base or (o.base and f32(o.base) or 10000)
@@ -132,6 +196,7 @@ local function reference(ref, how)
     local W, V = ref.W, ref.V
     local function mat(name, x, bias)
         local w = W[name]
+        x = rounded(x, w.type)
         local out = {}
         for r = 0, w.d_out - 1 do
             local s, off = 0, r * w.d_in
@@ -175,6 +240,11 @@ local function reference(ref, how)
             local Kc = mat(p .. "attn_k.weight", h, p .. "attn_k.bias")
             local Vc = mat(p .. "attn_v.weight", h, p .. "attn_v.bias")
             rope(Q, o.n_head, pos); rope(Kc, o.n_head_kv, pos)
+            if q8 then
+                if hd % 64 == 0 and not how.unrotated then Q, Kc = hadamard(Q, hd), hadamard(Kc, hd) end
+                Q, Kc = rounded(Q, "q8_0"), rounded(Kc, "q8_0")
+            end
+            for i = 1, nkv do Kc[i], Vc[i] = rk(Kc[i]), r16(Vc[i]) end
             st.K[l][pos], st.V[l][pos] = Kc, Vc
             local A = {}
             for hh = 0, o.n_head - 1 do
@@ -182,7 +252,8 @@ local function reference(ref, how)
                 local s, mx = {}, -math.huge
                 for t = 0, pos do
                     local d = 0
-                    for j = 1, hd do d = d + Q[hh * hd + j] * st.K[l][t][kvh * hd + j] end
+                    for j = 1, hd do d = d + rk(Q[hh * hd + j]) * st.K[l][t][kvh * hd + j] end
+                    if how.scores and l == 0 then how.scores[#how.scores + 1] = d end
                     s[t] = d * scale
                     if s[t] > mx then mx = s[t] end
                 end
@@ -190,7 +261,7 @@ local function reference(ref, how)
                 for t = 0, pos do s[t] = math.exp(s[t] - mx); sum = sum + s[t] end
                 for j = 1, hd do
                     local a = 0
-                    for t = 0, pos do a = a + s[t] / sum * st.V[l][t][kvh * hd + j] end
+                    for t = 0, pos do a = a + r16(s[t] / sum) * st.V[l][t][kvh * hd + j] end
                     A[hh * hd + j] = a
                 end
             end
@@ -239,9 +310,11 @@ local A_path, A_ref = write_model("a_f32", A_OPTS)
 -- defaults), multi-query attention (4 heads on 1), the default context (8192 in the file: at most 4096)
 local B_OPTS = { d = 256, n_layer = 2, n_ff = 256, n_head = 4, n_head_kv = 1, vocab = 24, ctx_train = 8192,
                  eps = 1e-5, tok = "q4_k",
-                 types = { [0] = { q = "q4_k", k = "q8_0", v = "q5_0", o = "f16", g = "bf16", u = "q6_k", dn = "q4_k" },
-                           [1] = { q = "q6_k", k = "q4_k", v = "f16", o = "q8_0", g = "q4_k", u = "q5_0", dn = "q6_k" } } }
+                 types = { [0] = { q = "q4_k", k = "q4_0", v = "q5_0", o = "f16", g = "bf16", u = "iq4_xs", dn = "q4_k" },
+                           [1] = { q = "q6_k", k = "q4_k", v = "iq4_nl", o = "q8_0", g = "q2_k", u = "q5_k", dn = "q3_k" } } }
 local B_path, B_ref = write_model("b_types", B_OPTS)
+-- the kinds of cache each model runs with: A's heads of 8 values fit no Q8_0 block, B's of 64 do (rotated)
+local KINDS = { A = { "f32", "f16" }, B = { "f32", "f16", "q8_0" } }
 local A_TOKENS = { 3, 0, 18, 3, 7, 11 }
 local B_TOKENS = { 5, 23, 0, 5, 12 }
 
@@ -272,16 +345,27 @@ section("constants: each from the file's metadata, or llama.cpp's default when t
     check("no head_count_kv: as many as the heads", mkv.constants.n_head_kv == 2)
 end)
 
-section("the repacked Q4_K: a matmul weight with a multiple of 8 rows, never token_embd", function()
+section("the repacked Q2_K / Q4_K / IQ4_NL / Q4_0: a matmul weight with a multiple of 8 rows, never token_embd's"
+        .. " rows", function()
     local m = assert(open_model(B_path, { kernels = K }))
     local L0, L1 = m.L[0], m.L[1]
     check("attn_q Q4_K of 256 rows → q4_kx8", L0.q.type == "q4_kx8")
     check("ffn_down Q4_K of 256 rows → q4_kx8", L0.dn.type == "q4_kx8")
     check("attn_k Q4_K of 64 rows → q4_kx8", L1.k.type == "q4_kx8")
-    check("the other types as they are", L0.k.type == "q8_0" and L0.v.type == "q5_0" and L0.o.type == "f16"
-        and L0.g.type == "bf16" and L0.u.type == "q6_k" and L1.q.type == "q6_k")
-    check("token_embd Q4_K (24 rows): not repacked, and the tied head is token_embd",
-        m.tok.type == "q4_k" and m.out == m.tok)
+    check("ffn_gate Q2_K of 256 rows → q2_kx8", L1.g.type == "q2_kx8")
+    check("attn_v IQ4_NL of 64 rows → iq4_nlx8", L1.v.type == "iq4_nlx8")
+    check("attn_k Q4_0 of 64 rows → q4_0x8", L0.k.type == "q4_0x8")
+    check("the other types as they are", L0.v.type == "q5_0" and L0.o.type == "f16"
+        and L0.g.type == "bf16" and L0.u.type == "iq4_xs" and L1.q.type == "q6_k" and L1.u.type == "q5_k"
+        and L1.o.type == "q8_0" and L1.dn.type == "q3_k")
+    -- (llama.cpp duplicates token_embd as the tied head, a matmul weight: repacked; the rows get_rows reads are not)
+    check("token_embd Q4_K (24 rows): its rows not repacked; the tied head the same bytes, repacked (q4_kx8)",
+        m.tok.type == "q4_k" and m.out.type == "q4_kx8" and m.out.ptr == m.tok.ptr)
+    local t20 = {}
+    for k, v in pairs(B_OPTS) do t20[k] = v end
+    t20.vocab = 20
+    local mt20 = assert(open_model((write_model("b_tied20", t20)), { kernels = K }))
+    check("a tied head Q4_K of 20 rows → q4_k", mt20.out.type == "q4_k" and mt20.tok.type == "q4_k")
     local o24 = {}
     for k, v in pairs(B_OPTS) do o24[k] = v end
     o24.out = "q4_k"
@@ -307,12 +391,11 @@ local function ref_run(ref, tokens, how)
 end
 
 section("the logits agree with the float64 reference, and the reference can tell", function()
-    local refA = ref_run(A_ref, A_TOKENS)
     for _, kv in ipairs({ "f32", "f16" }) do
         local m = assert(open_model(A_path, { kernels = K, kv = kv }))
         local _, vals = run(m, A_TOKENS)
-        local w = worst_cosine(vals, refA, 19)
-        local need = kv == "f32" and 0.9999999 or 0.99999
+        local w = worst_cosine(vals, ref_run(A_ref, A_TOKENS, { kv = kv }), 19)
+        local need = kv == "f32" and 0.9999999 or 0.999999
         check(("A, KV %s: every step's cosine ≥ %s (worst %.9f)"):format(kv, need, w), w >= need)
     end
     local m = assert(open_model(A_path, { kernels = K, kv = "f32" }))
@@ -326,20 +409,40 @@ section("the logits agree with the float64 reference, and the reference can tell
         local w = worst_cosine(vals, ref_run(A_ref, A_TOKENS, wrong[2]), 19)
         check(("the engine is far from a reference with %s (worst %.6f)"):format(wrong[1], w), w < 0.9999)
     end
-    local refB = ref_run(B_ref, B_TOKENS)
-    for _, kv in ipairs({ "f32", "f16" }) do
+    for _, kv in ipairs(KINDS.B) do
         local mb = assert(open_model(B_path, { kernels = K, kv = kv }))
         local _, bv = run(mb, B_TOKENS)
-        local w = worst_cosine(bv, refB, 24)
-        check(("B (every type, activations quantised as llama.cpp does), KV %s: every step's cosine ≥ 0.9999 "
-            .. "(worst %.9f)"):format(kv, w), w >= 0.9999)
+        local w = worst_cosine(bv, ref_run(B_ref, B_TOKENS, { kv = kv }), 24)
+        check(("B (every type, the reference's activations rounded as llama.cpp's), KV %s: every step's cosine "
+            .. "≥ 0.99999 (worst %.9f)"):format(kv, w), w >= 0.99999)
+    end
+    -- the rotation (llama.cpp's default for a quantised K): the scores of a step rounded after it, not before. Rotated
+    -- or not, q·k is nearly the same, so the logits tell little: the scores themselves are compared, each distance
+    -- to its reference
+    do
+        local mb = assert(open_model(B_path, { kernels = K, kv = "q8_0" }))
+        local got = {}
+        mb.trace = function(stage, layer, ptr, _, n, head)
+            if stage == "kq" and layer == 0 then for i = 0, n - 1 do got[#got + 1] = { head, i, ptr[i] } end end
+        end
+        run(mb, B_TOKENS)
+        local function distance(how)
+            local want, d = {}, 0
+            how.kv, how.scores = "q8_0", want
+            ref_run(B_ref, B_TOKENS, how)
+            for i, g in ipairs(got) do d = math.max(d, math.abs(g[3] - want[i])) end
+            return #want == #got and d or math.huge
+        end
+        local with, without = distance({}), distance({ unrotated = true })
+        check(("B, KV q8_0: layer 0's scores are the rotated reference's (at most %.2g apart), not the unrotated "
+            .. "one's (%.2g)"):format(with, without), with * 20 < without, #got)
     end
 end)
 
 section("the twin and the C library: the same logits, bit for bit", function()
     if not N then io.write("[SKIP] no native library: " .. (NAT.have_cc and NAT.out or "no C compiler") .. "\n") return end
     for _, case in ipairs({ { "A", A_path, A_TOKENS }, { "B", B_path, B_TOKENS } }) do
-        for _, kv in ipairs({ "f32", "f16" }) do
+        for _, kv in ipairs(KINDS[case[1]]) do
             local mp = assert(open_model(case[2], { kernels = K, kv = kv }))
             local mn = assert(open_model(case[2], { kernels = N, kv = kv }))
             local bp, bn = run(mp, case[3]), run(mn, case[3])
@@ -349,9 +452,21 @@ section("the twin and the C library: the same logits, bit for bit", function()
                 if not same then ok, why = false, ("step %d: %s"):format(s, w); break end
             end
             check(("%s, KV %s: %d steps, every logit's bits equal"):format(case[1], kv, #case[3]), ok, why)
+            -- (the thread pool, plan 7.3: the heads, the matmuls and swiglu shared among 3 and 8 threads)
+            for _, t in ipairs({ 3, 8 }) do
+                N.threads(t)
+                local bt = run(assert(open_model(case[2], { kernels = N, kv = kv })), case[3])
+                N.threads(1)
+                local tok, twhy = true, nil
+                for s = 1, #bp do
+                    local same, w = same_bits(bp[s], bt[s])
+                    if not same then tok, twhy = false, ("step %d: %s"):format(s, w); break end
+                end
+                check(("%s, KV %s, %d threads: the same bits"):format(case[1], kv, t), tok, twhy)
+            end
         end
     end
-    -- a context of 300 positions: past 256 the padded length grows to 300 (min(ctx, 512)), the softmax's last lanes
+    -- a context of 300 positions: past 256 the padded length grows to 512, over cells past the context's last position
     local mp = assert(open_model(A_path, { kernels = K, kv = "f16", ctx = 300 }))
     local mn = assert(open_model(A_path, { kernels = N, kv = "f16", ctx = 300 }))
     local ok, why = true, nil
@@ -360,7 +475,206 @@ section("the twin and the C library: the same logits, bit for bit", function()
         local same, w = same_bits(bits_of(mp:step(t), 19), bits_of(mn:step(t), 19))
         if not same then ok, why = false, ("step %d: %s"):format(s, w); break end
     end
-    check("A, 300 steps with ctx 300 (the padded length 256, then 300): equal at every step", ok, why)
+    check("A, 300 steps with ctx 300 (the padded length 256, then 512): equal at every step", ok, why)
+    -- and with 4 threads (a head's K·q grows past the matmul's split threshold: inside a head it stays on that thread)
+    mp:reset()
+    N.threads(4)
+    local m4 = assert(open_model(A_path, { kernels = N, kv = "f16", ctx = 300 }))
+    ok, why = true, nil
+    for s = 1, 300 do
+        local t = (s * 7) % 19
+        local same, w = same_bits(bits_of(mp:step(t), 19), bits_of(m4:step(t), 19))
+        if not same then ok, why = false, ("step %d: %s"):format(s, w); break end
+    end
+    N.threads(1)
+    check("A, the same 300 steps with 4 threads: equal at every step", ok, why)
+end)
+
+-- a prompt's logits → { bits per row }, { floats per row } (rows: #ids for "all", 1 for "last")
+local function run_prompt(m, ids, want)
+    local lg = m:prompt(ids, { logits = want })
+    local rows, V = want == "all" and #ids or 1, m.vocab_size
+    local bits, vals = {}, {}
+    for r = 1, rows do
+        bits[r] = bits_of(lg + (r - 1) * V, V)
+        local v = ffi.new("float[?]", V)
+        ffi.copy(v, lg + (r - 1) * V, 4 * V)
+        vals[r] = v
+    end
+    return bits, vals
+end
+local function all_same(a, b)
+    if #a ~= #b then return false, ("%d rows against %d"):format(#a, #b) end
+    for r = 1, #a do
+        local same, w = same_bits(a[r], b[r])
+        if not same then return false, ("row %d: %s"):format(r, w) end
+    end
+    return true
+end
+local A_PROMPT = { 3, 0, 18, 3, 7, 11, 2, 9, 9, 14, 1, 5 }
+local B_PROMPT = { 5, 23, 0, 5, 12, 7, 19, 3, 3, 11, 22 }
+
+section("a prompt: llama.cpp's batch path (rows at once), against the reference, steps and the C library", function()
+    -- every row's logits ("all") against the float64 reference: the batch's own kernels, the causal mask in the batch.
+    -- (B over 11 tokens and the steps after them, with each type tried in other slots: at worst 0.99998, the steps
+    -- after the prompt with an F16 cache — hence 0.9999, five times that distance from 1)
+    for _, case in ipairs({ { "A", A_path, A_ref, A_PROMPT, 19, { f32 = 0.9999999, f16 = 0.999999 } },
+                            { "B", B_path, B_ref, B_PROMPT, 24, { f32 = 0.9999, f16 = 0.9999, q8_0 = 0.9999 } } }) do
+        for _, kv in ipairs(KINDS[case[1]]) do
+            local ref = ref_run(case[3], case[4], { kv = kv })
+            local m = assert(open_model(case[2], { kernels = K, kv = kv }))
+            local _, vals = run_prompt(m, case[4], "all")
+            local w = worst_cosine(vals, ref, case[5])
+            check(("%s, KV %s: a prompt of %d, every row's cosine ≥ %s (worst %.9f)"):format(case[1], kv, #case[4],
+                case[6][kv], w), w >= case[6][kv])
+            -- the same tokens one at a time: another order of the same sums, so close but not the same bits
+            local _, sv = run(assert(open_model(case[2], { kernels = K, kv = kv })), case[4])
+            local ws = 1
+            for r = 1, #vals do
+                local list = {}
+                for i = 0, case[5] - 1 do list[i + 1] = sv[r][i] end
+                ws = math.min(ws, cosine(vals[r], list, case[5]))
+            end
+            check(("%s, KV %s: every row against the same tokens as steps, cosine ≥ 0.99999 (worst %.9f)"):format(
+                case[1], kv, ws), ws >= 0.99999)
+            check(("%s, KV %s: the position after the prompt is its length"):format(case[1], kv), m.pos == #case[4])
+            -- "last": llama.cpp's out_ids (the last layer's FFN, the norm and the head on the last row alone)
+            local ml = assert(open_model(case[2], { kernels = K, kv = kv }))
+            local _, lv = run_prompt(ml, case[4], "last")
+            local wl = cosine(lv[1], ref[#ref], case[5])
+            check(("%s, KV %s: the last row alone, cosine ≥ %s (%.9f)"):format(case[1], kv, case[6][kv], wl),
+                wl >= case[6][kv])
+            -- generation goes on from the prompt's cache
+            local st = reference(case[3], { kv = kv })
+            for _, t in ipairs(case[4]) do st.step(t) end
+            local wg = 1
+            for _, t in ipairs({ 4, 1, 4 }) do
+                local lg = ml:step(t)
+                local v = ffi.new("float[?]", case[5])
+                ffi.copy(v, lg, 4 * case[5])
+                wg = math.min(wg, cosine(v, st.step(t), case[5]))
+            end
+            check(("%s, KV %s: 3 steps after the prompt, cosine ≥ %s (worst %.9f)"):format(case[1], kv, case[6][kv], wg),
+                wg >= case[6][kv])
+        end
+    end
+    -- a one-token prompt is a step, bit for bit; so is a prompt after a prompt, row for row (each call one graph)
+    for _, kv in ipairs({ "f32", "f16" }) do
+        local ms, mp = assert(open_model(A_path, { kernels = K, kv = kv })), assert(open_model(A_path, { kernels = K, kv = kv }))
+        local ok = true
+        for _, t in ipairs(A_TOKENS) do
+            if not same_bits(bits_of(ms:step(t), 19), bits_of(mp:prompt({ t }), 19)) then ok = false end
+        end
+        check(("KV %s: a prompt of one token is a step, %d times, bit for bit"):format(kv, #A_TOKENS), ok)
+    end
+    -- chunks of llama.UBATCH: a long prompt is computed as its chunks would be one call each, and no graph has more
+    -- rows than UBATCH (the trace sees every stage's rows). B's chunks of 5, 5, 1 change the arithmetic (11 rows
+    -- would reach the tiled Q4_K batch, 5 the row dots, 1 the step), so one graph of 11 is caught by the bits too.
+    local saved = llama.UBATCH
+    llama.UBATCH = 5
+    for _, case in ipairs({ { "A", A_path, A_PROMPT, "5, 5, 2" }, { "B", B_path, B_PROMPT, "5, 5, 1" } }) do
+        local ids = case[3]
+        for _, kv in ipairs(KINDS[case[1]]) do
+            for _, want in ipairs({ "all", "last" }) do
+                local m1 = assert(open_model(case[2], { kernels = K, kv = kv }))
+                local m2 = assert(open_model(case[2], { kernels = K, kv = kv }))
+                local most = 0
+                m1.trace = function(_, _, _, rows) most = math.max(most, rows) end
+                local whole = run_prompt(m1, ids, want)
+                local parts = {}
+                for i = 1, #ids, 5 do
+                    local chunk = {}
+                    for j = i, math.min(i + 4, #ids) do chunk[#chunk + 1] = ids[j] end
+                    local b = run_prompt(m2, chunk, (want == "all" or i + 5 > #ids) and want or "last")
+                    if want == "all" then for _, r in ipairs(b) do parts[#parts + 1] = r end else parts = b end
+                end
+                local ok, why = all_same(whole, parts)
+                check(("%s, KV %s, UBATCH 5, a prompt of %d (\"%s\"): the same bits as its chunks of %s as calls"):format(
+                    case[1], kv, #ids, want, case[4]), ok and m1.pos == #ids, why)
+                check(("%s, KV %s, UBATCH 5 (\"%s\"): no graph has more than 5 rows (most %d)"):format(case[1], kv, want,
+                    most), most == 5)
+            end
+        end
+    end
+    llama.UBATCH = saved
+    check("llama.cpp's n_ubatch: 512", llama.UBATCH == 512)
+    -- the twin and the C library, bit for bit: every row, the last row, 1, 3 and 8 threads (B: 11 rows reach the
+    -- tiled Q4_K / Q6_K batch, 2–7 rows the row dots, F16 / BF16 the tinyBLAS batch)
+    if not N then io.write("[SKIP] no native library for the prompt's twin check\n") return end
+    for _, case in ipairs({ { "A", A_path, A_PROMPT }, { "B", B_path, B_PROMPT }, { "B, 6 rows", B_path, { 1, 2, 3, 4, 5, 6 } } }) do
+        for _, kv in ipairs(KINDS[case[1]:sub(1, 1)]) do
+            for _, want in ipairs({ "all", "last" }) do
+                local bp = run_prompt(assert(open_model(case[2], { kernels = K, kv = kv })), case[3], want)
+                for _, t in ipairs({ 1, 3, 8 }) do
+                    N.threads(t)
+                    local bn = run_prompt(assert(open_model(case[2], { kernels = N, kv = kv })), case[3], want)
+                    N.threads(1)
+                    local ok, why = all_same(bp, bn)
+                    check(("%s, KV %s, \"%s\", %d thread%s: twin = C"):format(case[1], kv, want, t, t > 1 and "s" or ""),
+                        ok, why)
+                end
+            end
+        end
+    end
+    -- a prompt across the padded length: 300 tokens in a context of 300 (n_kv 256, then 512), chunks of 128
+    llama.UBATCH = 128
+    local long = {}
+    for s = 1, 300 do long[s] = (s * 7) % 19 end
+    local bp = run_prompt(assert(open_model(A_path, { kernels = K, kv = "f16", ctx = 300 })), long, "all")
+    N.threads(4)
+    local bn = run_prompt(assert(open_model(A_path, { kernels = N, kv = "f16", ctx = 300 })), long, "all")
+    N.threads(1)
+    llama.UBATCH = saved
+    local ok, why = all_same(bp, bn)
+    check("A, a prompt of 300 in a context of 300, chunks of 128, 4 threads: twin = C on every row", ok, why)
+end)
+
+-- plan 7.12: ctx is a limit, never part of the arithmetic (llama.cpp rounds its own up to 256 positions). A context of
+-- 300 or 303 computed over its own length would end the softmax in libm's expf, and an odd one take a prompt's K·q off
+-- the F16 tiles: other bits.
+section("the context is only a limit: the same bits whatever it is", function()
+    local ids = {}
+    for s = 1, 300 do ids[s] = (s * 7) % 19 end
+    for _, kk in ipairs({ { "pure", K }, { "native", N } }) do
+        if kk[2] then
+            for _, kv in ipairs({ "f16", "f32" }) do
+                local function run(ctx)
+                    local m = assert(open_model(A_path, { kernels = kk[2], kv = kv, ctx = ctx }))
+                    m:prompt({ unpack(ids, 1, 280) })
+                    local rows = {}
+                    for s = 281, 300 do rows[#rows + 1] = bits_of(m:step(ids[s]), 19) end
+                    m:reset()
+                    rows[#rows + 1] = bits_of(m:prompt(ids), 19)
+                    return rows
+                end
+                local want = run(4096)
+                for _, ctx in ipairs({ 300, 301, 303, 512 }) do
+                    local ok, why = all_same(want, run(ctx))
+                    check(("%s kernels, KV %s: a context of %d gives a context of 4096's bits (prompt and steps)")
+                        :format(kk[1], kv, ctx), ok, why)
+                end
+            end
+        end
+    end
+end)
+
+section("a prompt's refusals: errors that change nothing", function()
+    local m = assert(open_model(A_path, { kernels = K, ctx = 6 }))
+    local function err(...) local ok, e = pcall(m.prompt, m, ...); return not ok and tostring(e) or "" end
+    check("no list, an empty list", err(nil) ~= "" and err({}) ~= "" and err("3") ~= "")
+    check("logits other than \"last\" or \"all\"", err({ 1 }, { logits = "first" }):find("last", 1, true) ~= nil)
+    check("a token outside the vocabulary anywhere in the list, named", err({ 1, 2, 19 }):find("0..18", 1, true) ~= nil)
+    check("more tokens than the context holds", err({ 1, 2, 3, 4, 5, 6, 7 }):find("context is full", 1, true) ~= nil)
+    check("… and none of these moved the position", m.pos == 0)
+    m:prompt({ 1, 2, 3, 4 })
+    local e = err({ 5, 6, 7 })
+    check("the refusal says what is used, what was asked and the limit", e:find("(6 positions): 4 used, 3 more asked", 1,
+        true) ~= nil, e)
+    -- the refused prompt left nothing behind: going on gives what a model never refused gives
+    local after, fresh = bits_of(m:prompt({ 5, 6 }), 19), assert(open_model(A_path, { kernels = K, ctx = 6 }))
+    check("a prompt that fills the context exactly", m.pos == 6)
+    fresh:prompt({ 1, 2, 3, 4 })
+    check("after a refusal the run goes on as if it had not been asked", same_bits(after, bits_of(fresh:prompt({ 5, 6 }), 19)))
 end)
 
 section("the context: exactly ctx steps, then a clean error; reset starts again", function()
@@ -382,6 +696,117 @@ section("the context: exactly ctx steps, then a clean error; reset starts again"
         same_bits(bits_of(m.logits, 19), bits_of(m2.logits, 19)))
 end)
 
+-- The KV cache's memory (plan 7.4 (4)): each layer's K and V are anonymous mappings (tensor.mapped), so a page costs
+-- memory once a position written lands on it, and V's layout is blocks of kernels.KV_BLOCK positions, so a short run
+-- touches one block's pages — not a page per channel, as V transposed over the whole context would. Asked of the
+-- kernel itself (mincore: the pages resident), each layer's K and V counted exactly against the layout's pages for the
+-- positions written: a layout change, a cache allocated otherwise (zeroed, from the heap) or a read past the positions
+-- written (a read maps a page too) shows here.
+pcall(ffi.cdef, "int mincore(void *addr, size_t length, unsigned char *vec); int getpagesize(void);")
+section("the KV cache: memory for the positions written only (K by position, V in blocks of 256 positions)", function()
+    local PG = ffi.C.getpagesize()
+    local function resident(p, n)
+        local np = math.ceil(n / PG)
+        local vec = ffi.new("unsigned char[?]", np)
+        if ffi.C.mincore(p, n, vec) ~= 0 then return nil end
+        local c = 0
+        for i = 0, np - 1 do if bit.band(vec[i], 1) == 1 then c = c + 1 end end
+        return c
+    end
+    -- the pages the layout's bytes of positions 0 … npos − 1 lie on: K [ctx][W], V [block][W][KV_BLOCK]
+    local function pages_k(npos, W, kv) return math.ceil(npos * kernels.row_bytes(kernels.KV[kv].k, W) / PG) end
+    local function pages_v(npos, W, es)
+        local B, seen, n = kernels.KV_BLOCK, {}, 0
+        for b = 0, math.floor((npos - 1) / B) do
+            local inb = math.min(npos - b * B, B)
+            for c = 0, W - 1 do
+                local first = ((b * W + c) * B) * es
+                for pg = math.floor(first / PG), math.floor((first + inb * es - 1) / PG) do
+                    if not seen[pg] then seen[pg], n = true, n + 1 end
+                end
+            end
+        end
+        return n
+    end
+    local CTX = math.max(2048, PG)   -- (a row of CTX values is a page or more: 16 KB pages on macOS arm64)
+    for _, kk in ipairs({ { "pure", K }, { "native", N } }) do
+        if kk[2] then
+            for _, kv in ipairs({ "f32", "f16", "q8_0" }) do
+                -- (q8_0 on B, whose heads it fits; its K 34 bytes a 32 values, its V halves)
+                local path, opts = A_path, A_OPTS
+                if kv == "q8_0" then path, opts = B_path, B_OPTS end
+                local W = opts.n_head_kv * (opts.d / opts.n_head)
+                local es = kernels.row_bytes(kernels.KV[kv].v, 1)
+                local m = assert(open_model(path, { kernels = kk[2], kv = kv, ctx = CTX }))
+                local ktotal, vtotal = kernels.kv_bytes(kv, CTX, opts.n_head_kv, opts.d / opts.n_head)
+                -- a prompt of 10, then one of 290: V's second block begun, K's rows of 300 positions
+                local v10
+                for _, n in ipairs({ 10, 290 }) do
+                    local ids = {}
+                    for i = 1, n do ids[i] = (i * 7 + n) % opts.vocab end
+                    m:prompt(ids, { logits = "last" })
+                    local ok, why = true, nil
+                    for li = 0, opts.n_layer - 1 do
+                        local rk, rv = resident(m.kc[li], ktotal), resident(m.vc[li], vtotal)
+                        if n == 10 and li == 0 then v10 = rv end
+                        local wk, wv = pages_k(m.pos, W, kv), pages_v(m.pos, W, es)
+                        if ok and (rk ~= wk or rv ~= wv) then
+                            ok, why = false, ("layer %d: K %s pages resident, %d by the layout; V %s, %d"):format(li,
+                                tostring(rk), wk, tostring(rv), wv)
+                        end
+                    end
+                    check(("%s kernels, KV %s, %d positions of %d: K's and V's resident pages are the layout's for "
+                        .. "the positions written"):format(kk[1], kv, m.pos, CTX), ok, why)
+                end
+                -- the saving the layout is for: after 10 positions V holds one block's pages (W · 256 values), where V
+                -- transposed over the whole context (a row of CTX values per channel, a page or more) holds one a channel
+                local block = math.ceil(W * kernels.KV_BLOCK * es / PG)
+                check(("%s kernels, KV %s: after 10 positions V holds one block's %d pages, fewer than one a channel "
+                    .. "(%d)"):format(kk[1], kv, block, W), v10 == block and block < W and CTX * es >= PG, tostring(v10))
+            end
+        end
+    end
+end)
+
+-- A buffer that is replaced waits for the GC, which does not see native memory: grown to each prompt's own size, prompts
+-- each a token longer than the last left a whole set behind every time (review P7-L3: 259 MB where one prompt took 26).
+-- So what is asked for over all of them is bounded by what the longest asks for alone (doubling: under four times).
+section("a prompt's buffers: growing prompts do not leave a set behind each", function()
+    local tensor = require("luamemo.nn.tensor")
+    local LONGEST = 40
+    -- the bytes tensor.floats and tensor.bytes are asked for while a model runs prompts of from … LONGEST tokens
+    local function asked(from, want)
+        local m = assert(open_model(A_path, { kernels = K, ctx = LONGEST }))
+        local floats, bytes, sum = tensor.floats, tensor.bytes, 0
+        tensor.floats = function(n, ...) sum = sum + 4 * n; return floats(n, ...) end
+        tensor.bytes = function(n, ...) sum = sum + n; return bytes(n, ...) end
+        local ok, err = pcall(function()
+            for n = from, LONGEST do
+                local ids = {}
+                for i = 1, n do ids[i] = (i * 7) % A_OPTS.vocab end
+                m:reset()
+                m:prompt(ids, { logits = want })
+            end
+        end)
+        tensor.floats, tensor.bytes = floats, bytes
+        assert(ok, err)
+        return sum, m
+    end
+    local function bounded(what, all, alone)
+        check(("%s: prompts of 1 … %d tokens ask for less than four times what the last one does alone"):format(what,
+            LONGEST), alone > 0 and all < 4 * alone, ("%d bytes against %d"):format(all, alone))
+    end
+    local rows, rows_alone = asked(1, "last"), asked(LONGEST, "last")
+    local all, m = asked(1, "all")
+    bounded("the row buffers", rows, rows_alone)
+    -- (what "all" asks for beyond "last" is its one buffer: alone, or the row buffers' size would hide it)
+    bounded("the buffer of every row's logits", all - rows, asked(LONGEST, "all") - rows_alone)
+    check("the buffer of every row's logits never grows past the context", m.all_cap == LONGEST, tostring(m.all_cap))
+    m:_rows(llama.UBATCH - 1)
+    m:_rows(llama.UBATCH)
+    check("the row buffers never grow past one UBATCH", m.cap == llama.UBATCH, tostring(m.cap))
+end)
+
 section("tokens and options: errors, not guesses", function()
     local m = assert(open_model(A_path, { kernels = K }))
     for _, t in ipairs({ -1, 19, 1.5, "3", 0 / 0 }) do
@@ -394,8 +819,12 @@ section("tokens and options: errors, not guesses", function()
         local mm, why = open_model(A_path, { kernels = K, ctx = o.ctx })
         check(("ctx %s is refused"):format(tostring(o.ctx)), mm == nil and why:find("ctx", 1, true), why)
     end
-    local mm, why = open_model(A_path, { kernels = K, kv = "q8_0" })
-    check("kv q8_0 is refused (f16 or f32)", mm == nil and why:find("f16 or f32", 1, true), why)
+    local mm, why = open_model(A_path, { kernels = K, kv = "q4_0" })
+    check("kv q4_0 is refused, naming the kinds there are", mm == nil and why:find("no KV cache of kind q4_0", 1, true)
+        and why:find("f16, f32, q8_0", 1, true), why)
+    mm, why = open_model(A_path, { kernels = K, kv = "q8_0" })
+    check("kv q8_0 for A's heads of 8 values is refused, naming the block", mm == nil
+        and why:find("q8_0 KV cache does not fit", 1, true) and why:find("multiple of 32", 1, true), why)
 end)
 
 section("what the engine does not compute is refused by name", function()
@@ -425,8 +854,8 @@ section("what the engine does not compute is refused by name", function()
             with({ kv_set = { ["llama.feed_forward_length"] = { "llama.feed_forward_length", "f32", 31.5 } } }),
             "feed_forward_length is not a whole number" },
         { "a negative attention scale", with({ scale = -1 }), "attention.scale" },
-        { "a weight type with no kernel (Q4_0)", with({ tensors_extra = {}, drop = { "blk.0.ffn_up.weight" },
-            extra_q40 = true }), "is Q4_0" },
+        { "a weight type with no kernel (Q4_1)", with({ tensors_extra = {}, drop = { "blk.0.ffn_up.weight" },
+            extra_q41 = true }), "is Q4_1" },
         { "a missing weight", with({ drop = { "blk.0.attn_k.weight" } }), "blk.0.attn_k.weight" },
         { "a weight of another shape", with({ swap_shape = true }), "metadata says" },
         { "a norm holding a NaN", with({ nan_norm = true }), "not a finite number" },
@@ -443,8 +872,8 @@ section("what the engine does not compute is refused by name", function()
             "token_embd.weight is 128, not a matrix" },
     }) do
         local o = case[2]
-        if o.extra_q40 then
-            o.tensors_extra = { { name = "blk.0.ffn_up.weight", dims = { 32, 32 }, type = 2, data = ("\0"):rep(18 * 32) } }
+        if o.extra_q41 then
+            o.tensors_extra = { { name = "blk.0.ffn_up.weight", dims = { 32, 32 }, type = 3, data = ("\0"):rep(20 * 32) } }
         elseif o.swap_shape then
             o.drop = { "blk.0.ffn_gate.weight" }
             o.tensors_extra = { { name = "blk.0.ffn_gate.weight", dims = { 32, 31 }, type = 0, data = ("\0"):rep(4 * 32 * 31) } }
@@ -464,15 +893,68 @@ end)
 section("the trace hook: llama.cpp's stages in order", function()
     local m = assert(open_model(A_path, { kernels = K, kv = "f32" }))
     local seen = {}
-    m.trace = function(stage, layer, _, n, head)
-        if layer == nil or (layer == 0 and (head == nil or head == 0)) then seen[#seen + 1] = stage .. ":" .. n end
+    local rows_seen = {}
+    m.trace = function(stage, layer, _, rows, width, head)
+        rows_seen[rows] = true
+        if layer == nil or (layer == 0 and (head == nil or head == 0)) then seen[#seen + 1] = stage .. ":" .. width end
     end
     m:step(1)
+    check("a step's stages are one row each", rows_seen[1] and next(rows_seen, 1) == nil and next(rows_seen) == 1)
     local want = { "embd:32", "attn_norm:32", "Qcur:32", "Kcur:16", "Vcur:16", "Qcur_rope:32", "Kcur_rope:16", "kq:1",
                    "kq_soft_max:1", "kqv_out:32", "attn_out:32", "ffn_inp:32", "ffn_norm:32", "ffn_gate:48", "ffn_up:48",
                    "ffn_swiglu:48", "ffn_out:32", "l_out:32", "result_norm:32", "result_output:19" }
     check("each stage once (layer 0, head 0), with its length", table.concat(seen, " ") == table.concat(want, " "),
         table.concat(seen, " "))
+    -- kq is the scores before the softmax: the softmax of a copy of them is kq_soft_max, bit for bit (every head, every
+    -- layer, 5 positions; with 3 threads when the library is there)
+    for _, k in ipairs({ K, N }) do
+        k.threads(3)
+        local mk = assert(open_model(A_path, { kernels = k, kv = "f16" }))
+        local pending, differ, compared = {}, 0, 0
+        mk.trace = function(stage, layer, ptr, _, n, head)
+            local key = tostring(layer) .. ":" .. tostring(head)
+            if stage == "kq" then
+                local copy = ffi.new("float[?]", n)
+                ffi.copy(copy, ptr, 4 * n)
+                local npad = math.ceil(n / llama.KV_PAD) * llama.KV_PAD
+                k.softmax(copy, n, npad, mk.constants.kq_scale)
+                pending[key] = { copy, n }
+            elseif stage == "kq_soft_max" then
+                local expect = pending[key]
+                compared = compared + 1
+                if not same_bits(bits_of(expect[1], expect[2]), bits_of(ptr, n)) then differ = differ + 1 end
+            end
+        end
+        for t = 1, 5 do mk:step(t) end
+        k.threads(1)
+        check(("%s: softmax(kq) is kq_soft_max for %d heads × layers × positions"):format(k.name, compared),
+            compared == 5 * 2 * 4 and differ == 0, differ)
+    end
+    -- a prompt of 3 after 2 steps: kq once per row and head, row t seeing positions 0 … 2 + t (the softmax padded as
+    -- the chunk's 5 positions are); the last layer goes on with the last row only, as llama.cpp's out_ids
+    local mp = assert(open_model(A_path, { kernels = K, kv = "f16" }))
+    mp:step(1); mp:step(2)
+    local rows, widths, differ, pending = {}, {}, 0, {}
+    mp.trace = function(stage, layer, ptr, r, n, head, row)
+        rows[stage .. ":" .. tostring(layer)] = r
+        if stage == "kq" then
+            if layer == 0 and head == 0 then widths[#widths + 1] = n .. "@" .. row end
+            local copy = ffi.new("float[?]", n)
+            ffi.copy(copy, ptr, 4 * n)
+            K.softmax(copy, n, 256, mp.constants.kq_scale)
+            pending[layer .. ":" .. head .. ":" .. row] = copy
+        elseif stage == "kq_soft_max" then
+            local expect = pending[layer .. ":" .. head .. ":" .. row]
+            if not same_bits(bits_of(expect, n), bits_of(ptr, n)) then differ = differ + 1 end
+        end
+    end
+    mp:prompt({ 3, 4, 5 })
+    check("a prompt's kq: one per row, row t seeing 3 + t positions", table.concat(widths, " ") == "3@0 4@1 5@2",
+        table.concat(widths, " "))
+    check("… softmax(kq) is kq_soft_max on every row", differ == 0, differ)
+    check("rows: 3 through layer 0, layer 1's attention; the last row alone from layer 1's ffn_inp on (out_ids)",
+        rows["embd:nil"] == 3 and rows["l_out:0"] == 3 and rows["attn_out:1"] == 3 and rows["ffn_inp:1"] == 1
+        and rows["l_out:1"] == 1 and rows["result_output:nil"] == 1)
 end)
 
 section("luamemo.nn.tensor directly: vectors of each type, the refusals, buffers", function()
@@ -536,8 +1018,54 @@ section("luamemo.nn.tensor directly: vectors of each type, the refusals, buffers
         and L.err == "llama: v.f32 is 4, not a matrix" and L.rows("m.f32") == nil, L.err)
     for _, n in ipairs({ 0, 1.5, -1 }) do
         check(("tensor.floats(%s) is an error"):format(n), not pcall(tensor.floats, n))
+        local ok, err = pcall(tensor.mapped, n)
+        check(("tensor.mapped(%s) is an error, named"):format(n), not ok
+            and tostring(err):find("a mapping of " .. n .. " bytes", 1, true), err)
     end
+    -- 2^62 bytes: more than any address space, so mmap itself refuses (whatever the machine overcommits)
+    local ok, err = pcall(tensor.mapped, 2 ^ 62)
+    check("tensor.mapped beyond the address space: out of memory, never a pointer", not ok
+        and tostring(err):find("out of memory for", 1, true), err)
     g:close()
+end)
+
+-- plan 7.9 (f): llama.lua turns LuaJIT's compiler off for its own functions (a trace through the graph was recorded
+-- until it was too long, retried, given up: 30–45 ms in a process's first prompt). A trace may still start elsewhere
+-- and reach a llama.lua function: the recorder then sees its header (pc 0), finds the compiler off for it and stops
+-- there. Any instruction of a body recorded means a trace went into the graph.
+section("LuaJIT compiles none of llama.lua (its graph runs interpreted; the kernels' wrappers compiled)", function()
+    if not jit.status() then
+        io.write("[INFO] the JIT compiler is off in this LuaJIT: nothing to check\n")
+        return
+    end
+    local funcinfo = require("jit.util").funcinfo
+    local in_llama, recorded = 0, 0
+    local where = {}
+    local function on_record(_, func, pc)
+        recorded = recorded + 1
+        local fi = funcinfo(func, pc)
+        if pc ~= 0 and (fi.source or ""):find("luamemo/nn/llama.lua", 1, true) then
+            in_llama = in_llama + 1
+            where[#where + 1] = fi.loc
+        end
+    end
+    local m = assert(open_model(A_path, { kernels = K }))
+    -- from a clean compiler: what earlier sections compiled (or left the compiler in) would otherwise decide whether
+    -- anything is recorded here at all
+    jit.flush()
+    jit.attach(on_record, "record")
+    local ok, err = pcall(function()
+        for _ = 1, 12 do
+            m:reset()
+            m:prompt(A_TOKENS, { logits = "last" })
+            for s = 1, 40 do m:step(s % 19) end
+        end
+    end)
+    jit.attach(on_record)
+    check("12 prompts and 480 steps ran", ok, err)
+    check("traces were recorded meanwhile (the check is not vacuous)", recorded > 0, recorded)
+    check("not one instruction of a llama.lua function's body recorded", in_llama == 0,
+        ("%d, first at %s"):format(in_llama, tostring(where[1])))
 end)
 
 os.execute("rm -rf " .. q(base))

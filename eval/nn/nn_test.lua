@@ -16,16 +16,56 @@
 --                            out (a dropped tensor still gets its reference values). B.weight(name, wt, d_in, d_out,
 --                            sigma) (make_weight(wt, d_in, d_out, sigma) → bytes, values); B.vector(name, n, around,
 --                            spread) (F32 values around + normal() · spread, spread 0.1 when nil); B.ref = { W = { name
---                            → { d_in, d_out, v } }, V = { name → values } }; B.write(path) writes the GGUF, with
+--                            → { d_in, d_out, v, type } }, V = { name → values } }; B.write(path) writes the GGUF, with
 --                            o.tensors_extra added. Needs the test harness.
 --   NT.cosine(a, b, n)       a: a float *, b: a 1-based list
 --   NT.bits_of(p, n)         n floats at p as their bits (a 1-based list of integers)
 --   NT.same_bits(a, b)       → true | false, which value differs (or that the lengths do)
+--   NT.fenced()              → F, buffers that end where unmapped memory begins: F.alloc(nbytes, ctype, off) a zeroed
+--                            buffer of nbytes (64-byte aligned) at the end of pages of its own, FENCE_BYTES of pages
+--                            mapped with no access after it, as ctype + off; F.mark() → the count made so far;
+--                            F.release(mark) unmaps every one made since. A read or write past a buffer's end (a
+--                            kernel, C or Lua, handed a buffer smaller than its counts say) faults at that access —
+--                            one past an ffi.new array lands in LuaJIT's heap, silently, until a later collection
+--                            crashes somewhere else (plan 7.7: V's 256-position blocks written into a 12-float buffer)
 
 local ffi = require("luamemo.native.loader").ffi
 local kernels = require("luamemo.nn.kernels")
 
 local NT = {}
+
+-- (the same prototypes as luamemo.nn.tensor's and mapfile's: LuaJIT accepts an identical declaration twice)
+pcall(ffi.cdef, "void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);")
+pcall(ffi.cdef, "int munmap(void *addr, size_t length);")
+pcall(ffi.cdef, "int mprotect(void *addr, size_t len, int prot);")
+pcall(ffi.cdef, "int getpagesize(void);")
+local FENCE_BYTES = 256 * 1024
+function NT.fenced()
+    local PROT_NONE, PROT_RW, MAP_PRIVATE = 0, 3, 2
+    local MAP_ANON = ffi.os == "OSX" and 0x1000 or 0x20
+    local MAP_FAILED = ffi.cast("void *", -1)
+    local page = ffi.C.getpagesize()
+    local fence = math.ceil(FENCE_BYTES / page) * page
+    local live, F = {}, {}
+    function F.alloc(nbytes, ctype, off)
+        local data = math.ceil(math.max(nbytes, 1) / page) * page
+        local base = ffi.C.mmap(nil, data + fence, PROT_RW, MAP_PRIVATE + MAP_ANON, -1, 0)
+        assert(base ~= MAP_FAILED, "NT.fenced: mmap failed")
+        local p = ffi.cast("uint8_t *", base)
+        live[#live + 1] = { base, data + fence }
+        assert(ffi.C.mprotect(p + data, fence, PROT_NONE) == 0, "NT.fenced: mprotect failed")
+        -- (aligned down to 64 bytes: at most 63 bytes between the buffer's end and the fence)
+        return ffi.cast(ctype, p + (data - nbytes) - (data - nbytes) % 64) + (off or 0)
+    end
+    function F.mark() return #live end
+    function F.release(mark)
+        for i = #live, mark + 1, -1 do
+            assert(ffi.C.munmap(live[i][1], live[i][2]) == 0, "NT.fenced: munmap failed")
+            live[i] = nil
+        end
+    end
+    return F
+end
 
 function NT.native(base)
     local H = require("eval.tests._harness")
@@ -58,7 +98,9 @@ do
 end
 
 -- where each block's fp16 scales are (byte offsets in the block)
-local SCALES = { q8_0 = { 0 }, q5_0 = { 0 }, q4_k = { 0, 2 }, q4_kx8 = { 0, 2 }, q6_k = { 208 } }
+local SCALES = { q8_0 = { 0 }, q5_0 = { 0 }, q4_k = { 0, 2 }, q4_kx8 = { 0, 2 }, q5_k = { 0, 2 }, q6_k = { 208 },
+                 q3_k = { 108 }, q2_k = { 80, 82 }, q2_kx8 = { 80, 82 }, iq4_xs = { 0 }, iq4_nl = { 0 },
+                 iq4_nlx8 = { 0 }, q4_0 = { 0 }, q4_0x8 = { 0 } }
 function NT.each_scale(wt, n, f)
     local at = SCALES[wt]
     if not at then return end
@@ -101,7 +143,7 @@ function NT.model(kv, o, make_weight, normal)
         if not drop[name] then
             tensors[#tensors + 1] = { name = name, dims = { d_in, d_out }, type = NT.TYPE_ID[wt], data = bytes }
         end
-        B.ref.W[name] = { d_in = d_in, d_out = d_out, v = vals }
+        B.ref.W[name] = { d_in = d_in, d_out = d_out, v = vals, type = wt }
     end
     function B.vector(name, n, around, spread)
         local x = ffi.new("float[?]", n)

@@ -22,11 +22,11 @@
 --                 attn_output_norm and layer_output_norm), eps from the file
 --   matmul        the rows converted to the weight type's input type (kernels.VEC), kernels.linear + the bias, in
 --                 the arithmetic llama.cpp uses for that many rows (kernels.batch_type: a batch of F32 / F16 / BF16
---                 goes through llamafile's tinyBLAS) and for that weight (kernels.matmul_type: a Q4_K weight with a
---                 multiple of 8 rows is repacked, whose batch is a gemm four rows at a time)
---   attention     per head, every query against every key (no mask: one text, both directions): scores K·q as a
---                 matmul, scale 1/sqrtf(head size), kernels.softmax, then V·p as a matmul; llama.cpp pads the keys
---                 and values to a multiple of 256 with zeros (masked), which decides the softmax's and V·p's lanes
+--                 goes through llamafile's tinyBLAS) and for that weight (kernels.matmul_type: a type
+--                 llama.cpp repacks, with a multiple of 8 rows)
+--   attention     kernels.attention, every head in one call: every query against every key (no causal mask: one
+--                 text, both directions): K·q, scale 1/sqrtf(head size), the softmax, V·p; llama.cpp pads the keys
+--                 and values to a multiple of 256 (masked), which decides the softmax's and V·p's lanes
 --   FFN           up + bias, kernels.gelu (ggml's table), down + bias
 --   residuals     attention output + the layer's input → attn_output_norm; FFN output + that → layer_output_norm
 --   pooling       MEAN (the file's pooling_type 1): a matmul of the rows' columns with n values of 1/n
@@ -119,9 +119,12 @@ function M.load(g, opts)
     m.X, m.H, m.Q, m.K, m.V = tensor.floats(n * d), tensor.floats(n * d), tensor.floats(n * d), tensor.floats(n * d),
         tensor.floats(n * d)
     m.A, m.U = tensor.floats(n * d), tensor.floats(n * ff)
-    local npad = ceil(n / M.KV_PAD) * M.KV_PAD
-    m.Qh, m.Ah = tensor.floats(n * c.hd), tensor.floats(n * c.hd)
-    m.Kh, m.Vt, m.S = tensor.floats(npad * c.hd), tensor.floats(npad * c.hd), tensor.floats(n * npad)
+    -- attention (kernels.attention): the rows' K as they are (position by position, every head: the cache layout),
+    -- V in its blocks (kernels.store_v), for npad positions at most; the scratch, a slot for each thread
+    m.ctx = ceil(n / M.KV_PAD) * M.KV_PAD
+    local _, vbytes = kernels.kv_bytes("f32", m.ctx, c.n_head, c.hd)
+    m.Vc = tensor.mapped(vbytes)
+    m.S = tensor.floats(kernels.attn_scratch(m.ctx, c.hd))
     m.row = tensor.floats(d)
     m.cols, m.mean = tensor.floats(n * d), tensor.floats(n)
     m.out = tensor.floats(d)
@@ -143,38 +146,20 @@ local function linear(m, w, x, rows, out, bias)
 end
 
 -- Layer li's attention over the n rows of self.X → self.H (attn_out). On the way it writes self.Q, self.K, self.V
--- (every row's q, k, v), and per head self.Qh, the first n rows of self.Kh and columns of self.Vt (the rest are the
--- zero padding embed wrote), self.S (the scores) and self.Ah, gathered into self.A.
+-- (every row's q, k, v), self.Vc (V in its blocks) and self.A (every head's output). The attention is llama.cpp's
+-- build_attn_mha without a cache, the same arithmetic as a language model's (kernels.attention) with a mask that hides
+-- only the padding: every row sees the n positions (causal false). K·q row by row in F32 (q is a permuted view, which
+-- tinyBLAS declines), the softmax in a row of npad, V·p a batch (tinyBLAS) — one call, every head over the threads.
 function Model:_attention(l, li, n, npad)
     local c, k, tr = self.c, self.k, self.trace
     local d, hd, nh = c.n_embd, c.hd, c.n_head
     local X, Q, K, V, A, Hb = self.X, self.Q, self.K, self.V, self.A, self.H
-    local Qh, Kh, Vt, S, Ah = self.Qh, self.Kh, self.Vt, self.S, self.Ah
     linear(self, l.q, X, n, Q, l.qb)
     linear(self, l.k, X, n, K, l.kb)
     linear(self, l.v, X, n, V, l.vb)
     if tr then tr("Qcur", li, Q, n, d); tr("Kcur", li, K, n, d); tr("Vcur", li, V, n, d) end
-    -- (llama.cpp's K·q reads q through a permuted view, which tinyBLAS declines (it needs a contiguous input): row by
-    -- row; its V·p reads the softmax's contiguous output: a batch)
-    local kqv_t = kernels.batch_type("f32", n, hd)
-    for h = 0, nh - 1 do
-        -- this head's queries and keys as rows of hd, its values transposed (hd rows of npad)
-        for s = 0, n - 1 do
-            local o = s * d + h * hd
-            for j = 0, hd - 1 do Qh[s * hd + j] = Q[o + j]; Kh[s * hd + j] = K[o + j]; Vt[j * npad + s] = V[o + j] end
-        end
-        -- scores (n rows of npad), each row's softmax over its n keys (the rest masked: 0), then V·p
-        k.linear("f32", Qh, n, hd, Kh, npad, nil, S)
-        for t = 0, n - 1 do
-            local srow = S + t * npad
-            k.softmax(srow, n, npad, c.kq_scale)
-            for s = n, npad - 1 do srow[s] = 0 end
-        end
-        k.linear(kqv_t, S, n, npad, Vt, hd, nil, Ah)
-        for t = 0, n - 1 do
-            for j = 0, hd - 1 do A[t * d + h * hd + j] = Ah[t * hd + j] end
-        end
-    end
+    k.store_v("f32", V, n, d, self.Vc, 0, self.ctx)
+    k.attention("f32", false, Q, n, nh, 1, hd, K, self.Vc, self.ctx, n, npad, c.kq_scale, self.S, nil, nil, A)
     if tr then tr("kqv_out", li, A, n, d) end
     linear(self, l.o, A, n, Hb, l.ob)
     if tr then tr("attn_out", li, Hb, n, d) end
@@ -221,12 +206,6 @@ function Model:embed(ids)
     for t = 0, n - 1 do k.layer_norm(X + t * d, d, c.eps, self.norm_w, self.norm_b, X + t * d) end
     if tr then tr("inp_norm", nil, X, n, d) end
 
-    -- the keys and values past n are zeros, as llama.cpp pads them: rows n.. of Kh, columns n.. of Vt (hd rows of
-    -- npad), which no head writes — once for the whole text
-    local Kh, Vt, hd = self.Kh, self.Vt, c.hd
-    for s = n, npad - 1 do
-        for j = 0, hd - 1 do Kh[s * hd + j] = 0; Vt[j * npad + s] = 0 end
-    end
     for li = 0, c.n_layer - 1 do
         local l = self.L[li]
         self:_attention(l, li, n, npad)   -- X → Hb (attn_out)

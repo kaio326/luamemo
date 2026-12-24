@@ -105,6 +105,62 @@ rounds nothing is created or changed: an existing path must be writable; a new o
 needs a writable directory; a link that cannot be followed (a loop, a missing directory on the way) is refused (exit 2).
 The write is not atomic. The tests are `eval/tests/test_nn_bench.lua`.
 
+`--same PATTERN` names what every round of a variant must reproduce (one capture, matched on each line of stdout:
+a digest of what it computed). A round where it differs, or a run that prints none, fails the run; each variant's
+value is in the result for the caller to compare.
+
+### The engine's bits: `nn/kern_check.sh`, `nn/arch_check.sh`, `nn/pool_check.sh`
+
+The checks for a change to `nnkern/nnkern.c`, beside the test suite
+(`luajit eval/tests/run.lua --only nn_kernels,nn_llama,nn_bert,nn_fixture`). Each builds into a temporary directory
+with `nnkern/build.sh`'s own flags and exits 1 on any difference.
+
+| Script | What it proves | What it needs |
+|---|---|---|
+| `kern_check.sh` | ggml's bits: all 2^32 floats through the half conversions, quantised blocks, dots, matmuls, attention, softmax, SwiGLU, the Hadamard transform, layer norm and GELU. Not RMS norm, RoPE or the residual add: `test_nn_fixture` compares those with llama.cpp, as part of whole models | a built llama.cpp with its x86-64 AVX-512 CPU library (`LLAMA_DIR`, default `~/llama.cpp`); not in CI |
+| `arch_check.sh` | the same bits from the AVX-512, AVX2 and portable builds and from arm64 with and without its dot product | x86-64 Linux, an aarch64 cross compiler and `qemu-user` (CI job `arch-check`) |
+| `pool_check.sh` | the same bits at any thread count, and a thread pool that survives forks, two callers and exit | a C compiler (the suite runs it) |
+
+Run `kern_check.sh` also with `--portable`, `--avx2` and `--asan`, and `pool_check.sh` with `--tsan` and `--asan`; each
+script's header lists its options.
+
+### The engine's speed against llama.cpp: `nn/speed_bench.lua`
+
+The G-SPEED table (plan 7.9) and the no-regression gate of every engine change. Each run is a fresh process that
+loads a GGUF file, computes once untimed, then times its work: `nn/speed_run.lua` for luamemo's own engine and
+`llama_ref gen-speed | embed-speed` for llama.cpp (`nn/llama_ref.c`, built by `nn/llama_ref.sh` against a llama.cpp
+checkout — `eval/release/source_build.sh --llama-only DIR` builds the pinned tag). Both take the same token ids
+(tokenized once by the file's own tokenizer in luamemo) and print the same lines: wall and CPU time of the timed part
+(every thread), peak RSS, and an FNV-1a digest of what was computed. `nn_bench.lua` runs each group (file, kind,
+thread count): at least 5 rounds, the order rotated, `--same` on the digest.
+
+Kinds: **step** (a 15-token prompt, then 64 greedy tokens: generation tok/s, CPU ms a token, and the short prompt's
+tok/s on its own row), **prompt** (904 tokens in one prompt), **embed** (a BERT file over 100 short and 25 long texts:
+ms a text). `--kv f16|f32|q8_0` sets the KV cache of the step and prompt runs, for every engine. The inputs are
+`eval/fixtures/speed/` (text from luamemo's own docs). With `--llama-ref` the variants are
+ours, llama.cpp with flash attention off (the arithmetic the engine reproduces) and on; every table gives the medians
+with min–max, ours against llama.cpp paired by round ("> 1 better", and the rounds ours was ahead), and the gate form
+(each engine at its own best thread count). `--expect-same` fails the run (exit 4) where ours did not compute what
+llama.cpp "off" computed — the bit-for-bit agreement holds against llama.cpp's x86-64 AVX-512 build only.
+
+```bash
+bash eval/nn/llama_ref.sh /tmp/ref                     # LLAMA_DIR, default ~/llama.cpp (built)
+luajit eval/nn/speed_models.lua fetch ~/speed-models   # the pinned files: HTTPS, kept only when the SHA-256 matches
+luajit eval/nn/speed_bench.lua $(luajit eval/nn/speed_models.lua flags ~/speed-models) \
+  --llama-ref /tmp/ref/llama_ref --threads 1,2,4,6 --expect-same --wait-load 300 --out speed.json > speed.md
+
+# before / after: two checkouts (each runs its own speed_run.lua), each with its own library or "pure"
+luajit eval/nn/speed_bench.lua --llama q8=… --bert minilm=… --a ~/before --a-lib ~/before.so --b . --threads 1,2,4,6
+```
+
+Before/after is the gate every engine change passes (plan 7.9): the digests of A and B must be equal, and a metric of
+B (speed, CPU, RSS — each by which way is better) is flagged when its median paired ratio to A's is below 0.98 with at
+most 2 rounds of 5 ahead; a flagged group is measured once more, and a flag that holds is a regression (exit 4). Runs
+are pinned to one CPU per core where taskset and Linux's topology allow (`--pin`, `--cpus T=LIST`); a group starts
+only below `--max-load` (1.5; `--wait-load S` waits, `--force` runs and says "contended"). Exit codes: 0, 1 a run
+failed, 2 usage, 3 not quiet, 4 a check failed. CI's `speed-arm` job runs it on ubuntu-24.04-arm and macos-15 (on main
+and by hand). The tests are `eval/tests/test_speed_bench.lua` (the fixture models: no llama.cpp needed).
+
 The small helpers every runner shares — the seeded random generator and shuffle, the JSON Lines reader (a corrupt
 line is an error naming it), the median, text made safe for a terminal, every runner's setup from its arguments
 (`runner_setup`: `--embedder`, `EMBED_PROMPTS`, `--summarizer-model`, `--weights`; a refused value exits 2) and the

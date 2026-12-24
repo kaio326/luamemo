@@ -20,10 +20,13 @@ function H.new(label)
         if cond then T.pass(name) else T.fail(name .. (detail and (" — " .. tostring(detail)) or "")) end
     end
     -- `after` (optional) runs when the block ends, crashed or not: put back what the block stubbed.
+    -- After each section its lines are flushed: the log is a file, fully buffered, so a process that dies (a signal)
+    -- would lose up to a buffer of lines and seem to have died sections earlier than it did.
     function T.section(name, fn, after)
         local ok, err = pcall(fn)
         if not ok then T.fail(name .. " crashed: " .. tostring(err)) end
         if after then pcall(after) end
+        io.flush()
     end
     function T.finish()
         io.write(("\n=== %s results: %d passed, %d failed ===\n"):format(label, T.passed, T.failed))

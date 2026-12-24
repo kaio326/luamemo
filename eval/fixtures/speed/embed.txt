@@ -1,0 +1,209 @@
+The day-to-day reference: where the data is, how memory keeps itself tidy, the `memo`
+commands, settings and the codebase map. The MCP tools an agent calls are in
+A database holds the project's memories and their vectors, knowledge-graph facts,
+observations, feedback, learned weights and the vault's encrypted secrets. SQLite's
+write-ahead log lets the MCP server, `memo` and the hooks use it at the same time.
+Background maintenance also backs each database up on its own, at most once a day
+(`MEMO_BACKUP_INTERVAL_HOURS`, 24; 0 turns it off) and before it changes anything: the
+same copy as `memo backup`, opened again and checked (`PRAGMA integrity_check`) — a copy
+that fails is removed and the run reports it — keeping the newest `MEMO_BACKUP_KEEP` (7)
+of that database (`<name>-auto-<id>-<date-time>.db`; `<id>` tells two databases with one
+file name apart). When a backup holds less than half the memories an earlier one (taken
+since the last kept one) holds, the newest of those that still holds at least half is kept
+besides — whatever the rotation, or a count that grows back, says — until you delete it: a
+database emptied by mistake and noticed a week later still has its last good backup. Once
+a backup is kept, only backups taken after it are measured: emptied again after it grew
+back, the regrown database's newest backup is kept too, and deleting a kept one never makes
+an older, fuller one kept in its place. The session brief, `memo doctor` and `memo
+maintain` run by hand name each one until then (a background run's log line names them
+when it takes a backup); delete it once the smaller database is what you want.
+Maintenance never removes a backup you made with `memo backup`. With
+`MEMO_MAINTENANCE_BACKGROUND=false` no automatic backup is taken (there is no background
+run): run `memo maintain` or `memo backup` yourself. A copy whose process died is left
+under the backup's name plus `.partial-<random>`, never under a backup's name; the next
+automatic backup removes its own, and one of `memo backup`'s can simply be deleted. A backup keeps what the database held
+then — memories deleted since, and the vault's secrets (encrypted), stay in the automatic
+ones until they rotate out, about a week (a kept one: until you delete it).
+1. If the database looks damaged, copy it first — the file and its `-wal` and `-shm`
+   beside it — while they are there: when the last program using a database closes it,
+   SQLite folds the `-wal` into the file and deletes it.
+2. Stop what uses the database: the agents' sessions (their MCP servers) and any
+3. Move the database file and its `-wal` and `-shm` aside (keep them), and copy the
+   backup in under the database's name. All three go: an old `-wal` next to a restored
+4. Start a session (or `memo doctor`) and check it.
+To look into a backup without restoring it, copy it first and point `MEMO_DB` at the
+copy: an open database can change (maintenance runs on it), and the backup must not.
+A backup is the database alone: keep `~/.config/luamemo/vault.key` too, or the secrets
+in it can't be read. Importing the same export twice adds nothing. Moving to another
+embedder: `memo config set …` then `memo reembed --all` ([EMBEDDERS.md](EMBEDDERS.md)).
+Every memory has an `importance` (0–10, default 1) and an optional daily `decay_rate`,
+and sits in a **tier**: 0 ephemeral, 1 working, 2 consolidated, 3 core. The tier follows
+the importance unless it is set (`< 0.3` → 0 · `< 5` → 1 · `< 9` → 2 · `≥ 9` → 3), and
+search hides tier 0 unless asked (`tier_min: 0`).
+Self-maintenance is on by default and runs beside the agent, never inside its calls: a
+write that makes it due starts `memo maintain` as a silent background process (so does
+the session brief, once a day, when a review is due or the usage log is to be pruned),
+and a search never waits on a language model. Each run first takes the daily checked
+backup when one is due (above, "Where your data lives"; not when maintenance runs inside
+the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
+- **The digest** promotes memories proven useful, folds related ones into observations
+- **Summarizing:** old, low-weight memories are summarized once a day by the language
+  model you configured (`MEMO_GEN_MODEL`; without one they are joined as they were). Its
+  prompts are written in the chat format its template names (Gemma 4, Gemma 1–3, ChatML
+  or Granite), with what the template adds unasked: its default system turn, and the
+  empty thinking block a thinking model's template opens a plain answer with (Qwen3.5);
+  for a model whose template names another format, set `MEMO_GEN_MARKUP` — `memo
+- **Folding never deletes at once.** A memory folded into a summary or an observation is
+  archived — hidden, kept for 30 days — and then reviewed against what replaced it. It is
+  deleted only if it was never shown useful or the summary holds its facts; otherwise the
+  missing facts are added to the summary and it waits again (restored, never deleted,
+  after two such corrections). A summary that drops a negation the original holds ("never
+  hits 1.0" became "caps at 1.0") is corrected the same way, useful or not; and a
+  decision, or a memory of importance 3 or more, is never deleted on a language model's
+  summary alone — it stays archived (hidden from search) and is held again at each
+  review, until its summary is marked wrong or is gone; no command releases a hold yet. If what it was folded into has since disappeared it is
+  given back too — restored to its tier, or, for a tier-0 memory, kept (back as it was,
+  hidden like any tier-0 memory); raw conversation the digest folded into an observation
+  is the one exception: deleted unless it was ever useful. Every deletion is recorded in
+  the database's `.maintenance.log` (next to the file) first, and is not made if the
+`memo maintain` runs it by hand (below); learning from use adds to it
+`memo help` lists every flag. The commands:
+`memo` works on the database the project's `.luamemorc` names (the project is
+`calibrate --root` / `mcp --project` when given, else `MEMO_PROJECT`, else the nearest
+directory from here upward with a `.luamemorc`, so any subfolder works). Output is JSON
+unless a command says otherwise; exit status 0 is success, 1 means the command failed, 2
+a usage error (a bad option or a missing argument).
+Every setting is a `MEMO_<NAME>` line in the project's `.luamemorc`, in `~/.luamemorc`
+(every project), or an environment variable — the project's file wins. `memo config`
+- Settings files are **data**: nothing in them runs.
+- A project's `.luamemorc` is used only when **memo wrote it** (`memo calibrate`, `memo
+  config set`) **or you trusted it**: one committed to git, downloaded with the project
+  or edited by hand is ignored until you review it and run `memo config trust` (again
+- A project's file never names code to run: `MEMO_LUA`, `MEMO_LIB_SQLITE3`,
+  `MEMO_LIB_SODIUM` and `MEMO_GGUF_SHIM` (and its older name `MEMO_GEMMA_SHIM`) are read
+  only from the environment and `~/.luamemorc`.
+- Names that begin with `MEMO__` are memo's own (the program it starts for background
+  work, the environment it was started with): no settings file sets them, not even
+  `~/.luamemorc` — memo ignores such a line and says so.
+- A credential never goes into a setting: store it with `memo secret-store NAME` and
+  refer to it — `MEMO_EMBEDDER_HEADERS='{"Authorization": "Bearer {secret:NAME}"}'`.
+- Over MCP, settings are read-only (`memory_status` with `details`) — people change them
+[SETTINGS.md](SETTINGS.md) lists every setting with its default and meaning — generated
+from the code (`memo config list --markdown`), so it can't fall behind.
+`memo index` maps a whole repository into searchable rows so an agent can find **where**
+code lives and **what** a file defines without grepping or reading files. The map lives
+in its own `codeindex:<project>` scope, apart from your memories, and costs nothing until
+**Rows:** `file` (one per file, kept out of vector search to bound embedding cost),
+`symbol` (functions, classes, methods — `path`, `line`, type, exported), `dependency`
+(import / require edges, also in the knowledge graph for `explore`) and `diff` (commit
+**Languages:** pure-Lua parsers for Lua, Python and JavaScript/TypeScript; for any other
+language universal-ctags is used when it is on `PATH` (files are indexed either way).
+**Never indexed:** files git ignores (tracked files are kept; `--no-gitignore` turns
+this off) and, whatever the flags, credential files — `.env` / `.env.*` (templates like
+`.env.example` are kept), `.envrc`, `.luamemorc`, `.memorc`, `.pgpass`, `.netrc`,
+`.npmrc`, `.pypirc`, `.htpasswd`, `.git-credentials`, `*.pem` / `*.key` / `*.p12` /
+`*.pfx` / `*.jks` / `*.keystore`, SSH private keys, and anything under `.ssh/`, `.aws/`
+or `.gnupg/`. The map is served to agents and file rows keep each file's first line, so
+a credential must never land there; a map that holds such a file is purged by the next
+**For agents:** `index_status` (is there a map?), `index_search` (find code — compact
+`path:line — name (type) — doc` lines, not file contents), `index_outline` (everything a
+file defines, before editing it), `index_explore` (blast radius before refactoring). The
+map locates; the file on disk stays the truth to read before editing.
+> **TL;DR:** the default `hash` embedder is a fallback, not a peer of a real
+> embedding model. Switching to a real one is the single biggest accuracy lever
+> luamemo has — see [RETRIEVAL_TUNING.md](RETRIEVAL_TUNING.md) for why.
+**Don't want to read?** Run `memo calibrate` in your project. It looks at the
+machine (GPU, RAM, Docker, a running Ollama or TEI, the in-process GGUF
+embedder, the static embedder's model), picks the best embedder that **answers a real embedding here**, and
+writes its settings into the project's `.luamemorc`. When it can't find a
+working one, it says what to start. It writes a setting only when the project
+doesn't have it yet: to change an embedder already recorded, use `memo config
+set` (see [Switching embedders](#switching-embedders)) — re-running calibrate
+leaves it as it is. Afterwards `memo ping` checks the embedder,
+and `memo doctor` reports how well it fits your memories (how many were cut to
+Everything below is set with `memo config set NAME VALUE` (the project's
+`.luamemorc`; `--user` for every project) — [SETTINGS.md](SETTINGS.md) has every
+`hash` is feature hashing: fast, deterministic, nothing to install, no network —
+and **semantically blind**. It sees `"deploy the app"` and `"ship to production"`
+as nearly unrelated; a real embedder puts them side by side. That shows up in
+- **weak embedder** → the top K is unreliable → the agent either answers from
+  the wrong memory or compensates by asking for K = 15 (wasted tokens);
+- **real embedder** → the top K is trustworthy → a smaller K is safe
+Every other lever multiplies the embedder's quality.
+On LongMemEval `_s` (n = 200), switching `nomic-embed-text` → `bge-m3` lifted
+**R@5 from 81.5 % to 93.5 %** and **R@1 from 62 % to 80 %** with no other change
+([eval/results/longmemeval.md](eval/results/longmemeval.md)).
+A Model2Vec model: a table of one vector per token, learned from a sentence model (potion-base-8M was distilled from
+BAAI/bge-base-en-v1.5 by Minish Lab, MIT). A text's vector is the mean of its tokens' vectors — the first 512 tokens —
+so it knows what words mean but not what a sentence says: word order, negation and context are lost. It is what
+Model2Vec computes, to a cosine of 1.0000000, read through luamemo's own tokenizer and weights reader; nothing native
+is loaded, so it runs wherever luamemo does.
+The static embedder has **no default model**: `memo calibrate` picks one for the machine, and records it in the
+project's `.luamemorc`; with `MEMO_EMBEDDER=static` and no `MEMO_STATIC_MODEL` it refuses to start and says to run
+`memo calibrate`. Two copies luamemo made of potion-base-8M are listed for it, both with the vocabulary in a compact
+form (`tokenizer.wordpiece`) and both made by `eval/release/static_copy.lua` — byte for byte the same files each
+- **potion-base-8M-f16**, the table in half precision: half the download (14.6 MB, not 29.5) and about half the
+  memory (17.5 MB with every vector read, not 32); its vectors are within 3·10⁻⁸ of the full-precision model's in cosine (8,472 real memories, 20,000
+  LongMemEval turns, 2,000 tokenizer test strings), the golden set's searches return the same top 20.
+- **potion-base-8M-q8**, each row as 8-bit whole numbers times one scale: a quarter of the download (7.5 MB) and the
+  least memory (10 MB with every vector read, against 17.5 MB for f16); its vectors are within 8·10⁻⁵ of the
+  full-precision model's in cosine (the same texts), and the golden set's scores are the same to the last digit
+  (every query's best answer is the same; 27 of 50 top-20 lists are identical, the rest differ lower down).
+calibrate picks **q8 when the machine reports less than 1 GiB of memory available**, f16 otherwise — and f16 when it
+can't tell (macOS reports no available memory to read); a listed static model already installed and answering is kept
+rather than downloading another, and a model the project names is kept. `memo model install` with no name goes by
+the free memory only (q8 under 1 GiB, f16 otherwise): unlike calibrate, it does not look at what is installed or
+set. The same-memory threshold is 0.95 for both, measured as for the full-precision model.
+Both start sooner than the full-precision model: reading `tokenizer.wordpiece` instead of parsing `tokenizer.json`
+takes a fresh process from loading the model to its first vector in about 11 ms instead of 17 with lua-cjson, and
+11–13 ms instead of 60 without it. The full-precision **potion-base-8M** stays listed (a project that names it keeps it) and is never
+picked. The three are separate embedding spaces, so moving from one to another is a `memo reembed --all`, like any
+`memo calibrate` does this when no GGUF model or embedding service is set up (it asks before downloading).
+A model of your own is a folder's path — anything with a `/` in it (`./my-model`, not `my-model`, which is taken for
+a listed name) — holding what luamemo can read: `model.safetensors` with one F32 or F16 `embeddings` table, or an I8
+one with its `scales` (one F32 per row: a value is the byte times its row's scale) — one row per token id; a model
+with a per-token `weights` table, or BF16 rows, is refused — a `tokenizer.json` with BERT's
+uncased WordPiece (BertNormalizer with lowercase, BertPreTokenizer; another tokenizer is refused) — or its compact
+`tokenizer.wordpiece`, read first when the folder has one — and optionally `config.json` (`normalize`). Its
+Measured against hash with its own blend (0.5 / 0.5 since plan Phase 5.6; 95 % paired intervals; English text):
+(The quality rows were measured on potion-base-8M; the f16 and q8 copies give the same golden-set scores. The cost
+row is the full-precision model's, measured for plan Phase 5.4; the copies start quicker, as above; an embed of 270
+words takes the f16 copy about 8 % longer — each value is widened from half precision through a table — and the q8
+copy about as long as the full-precision model.)
+Its "same memory" threshold is 0.95, measured as hash's was. A text longer than 512 tokens is embedded from its start
+(the row is marked truncated); embedding it in 512-token pieces and averaging them did not help on the golden set
+(MRR −0.010 weighted by length, −0.064 unweighted), nor did reading every token (−0.023).
+**Good at:** finding a memory that says the same thing in other words ("the deploy waits for the migration" for "do
+we migrate before restarting?"); a word it doesn't know whole is split into pieces it does; cheap enough to embed
+every write and every search with nothing installed but 14.6 MB (7.5 MB). **Bad at:** anything a sentence says through its
+order — "A replaced B" and "B replaced A" get the same vector, and "not" barely moves it; languages other than English (the vocabulary is English
+BERT's: Portuguese and the like split into many pieces, CJK into single characters); and long memories, cut at 512
+tokens. A model that reads the sentence (the GGUF embedder, an embedding service) does better on all of these; static
+is the step between hash and those, for a machine that can't run them. Against luamemo's own gate for a default
+embedder (G-EMB) it passes every line but one: against hash's improved 0.5 / 0.5 blend, LoCoMo R@10 is no longer
+*clearly* better (+1.9 points, 0.0 to +3.8); against the old blend it passed (+2.0, +0.1 to +3.9).
+**Security:** model weights are data, never code. A model luamemo lists is downloaded only from luamemo's own GitHub
+releases and kept only when every file matches the SHA-256 this install ships; any model folder — listed or your own —
+is read by a weights parser that checks the header's size, every tensor's type, shape and offsets against the file
+before it touches a byte of data, and refuses anything else (a hostile-file test suite runs with every test run,
+including 300 random corruptions of a valid header); the tokenizer file is parsed as JSON and refused unless it is
+BERT's WordPiece with BERT's uncased normalizer, and every added token is checked (a `tokenizer.wordpiece` has every
+field and every token checked the same way: counts, ids, duplicates, line endings). A row's values are checked
+before they are used, and an F16 table's values are never read as floats from the file at all: each half is widened
+through a table luamemo builds itself. Nothing in a model folder is ever run.
+A GGUF embedding model runs inside luamemo's own process through LuaJIT's FFI and
+a small C shim over llama.cpp — no HTTP service, no vendor API, weights you keep.
+The default model is **EmbeddingGemma 2** (768 dimensions, 8K-token context; it needs
+the llama.cpp of luamemo 0.5.2 or newer) with its task prompts (`MEMO_EMBED_PROMPTS=auto`).
+**EmbeddingGemma-300M**, the default before, is still found and works as it did (2K
+context, no prompts); any llama.cpp-compatible GGUF embedding model works. Measured on
+the same suites (R@1 / miss rate; [eval/README.md](eval/README.md#results)):
+Without its prompts EmbeddingGemma 2 is worse than the 300M model (LoCoMo R@1 48.6 %).
+It costs about 2.5× the CPU time to embed a long text.
+`memo calibrate` picks it only once it actually works on the machine (the
+runtime installed, model present, a test embedding succeeds). Until then it
+configures a working embedder and prints this setup as an optional upgrade.
+The runtime — `gguf_shim.so` and the llama.cpp libraries — comes prebuilt with
+each release for Linux x86_64 (a CPU with AVX2) and macOS arm64: `memo calibrate`
+offers it, or run `memo gguf install`. It is downloaded from the release's GitHub
+assets, checked against the SHA-256 the installed rock ships, unpacked into

@@ -34,7 +34,9 @@
 --   5. With add_special: BOS first if add_bos_token, EOS last if add_eos_token.
 --
 -- The token → id table is built at load (with the check for repeated tokens, in the same pass); the merge table at
--- the first encode (a model used only to decode never builds it); pieces seen are cached, up to CACHE_WORDS, then the cache starts over, so a long-running server stays bounded.
+-- the first encode (a model used only to decode never builds it), keyed by the file's merge strings as they are (see
+-- Tok:_tables); pieces seen are cached, up to CACHE_WORDS, then the cache starts over, so a long-running server stays
+-- bounded.
 -- A file is data: wrong types, lengths, ids out of range, duplicate tokens give nil and a reason.
 
 local bit = require("bit")
@@ -301,8 +303,7 @@ function Tok:_merge(syms, ns, out, no)
     local heap = {}
     local function pair(l, r)
         if l < 1 or r < 1 then return end
-        local row = ranks[syms[l]]
-        local rank = row and row[syms[r]]
+        local rank = ranks[syms[l] .. " " .. syms[r]]   -- (Tok:_tables says why this is llama.cpp's pair)
         if rank then heap_push(heap, { rank, l, r, syms[l], syms[r] }) end
     end
     for i = 2, ns do pair(i - 1, i) end
@@ -335,17 +336,19 @@ function Tok:_merge(syms, ns, out, no)
     return no
 end
 
+-- The merge table: each merge string → its rank (its index from 0), the first listing of a string keeping its rank.
+-- llama.cpp splits a merge at the first space after its first byte into the pair (left, right) — none: the pair
+-- ("", "") — and looks a pair up by its two parts. Here the pair of symbols a, b is looked up as the string a .. " " ..
+-- b, which is the same thing: a symbol is a run of GPT-2's byte symbols (BYTE_ENC), none of which holds a 0x20 byte,
+-- so a is not empty and has no space, the first space after its first byte is the one put after it, and the merge that
+-- splits into (a, b) is exactly a .. " " .. b. Merges no such pair can be — a part with a space, a merge with no space,
+-- ("", "") — are never looked up, as in llama.cpp. Keyed this way the table is one insert per merge, with no strings
+-- made and no table per left part: built in a few ms, not ~20 (plan 7.8).
 function Tok:_tables()
     if self._ranks then return end
     local ranks = {}
     for i, m in ipairs(self._merges) do
-        -- llama.cpp splits at the first space after the first byte; a merge with none is the pair ("", "")
-        local sp = #m > 0 and find(m, " ", 2, true)
-        local a, b = "", ""
-        if sp then a, b = sub(m, 1, sp - 1), sub(m, sp + 1) end
-        local row = ranks[a]
-        if not row then row = {}; ranks[a] = row end
-        if row[b] == nil then row[b] = i - 1 end     -- the first listing of a pair keeps its rank
+        if ranks[m] == nil then ranks[m] = i - 1 end
     end
     self._ranks = ranks
     self._cache, self._ncache = {}, 0

@@ -129,12 +129,19 @@ section("merges: by rank, leftmost on a tie, stale pairs skipped", function()
     check("a merge listed twice keeps its first rank", ids(tok, "aba") == "0 3", ids(tok, "aba"))
     tok = tok_of({ tokens = { "a", "b", "ab" }, merges = { "ab", "a b" } })
     check("a merge with no space is skipped, not misread", ids(tok, "ab") == "2", ids(tok, "ab"))
-    -- llama.cpp splits a merge at the first space after its first byte, so " a b" is the pair (" a", "b")
-    -- (a byte-level text never has such a symbol: the rank table is what can be checked)
-    tok = tok_of({ tokens = { "a", "b" }, merges = { " a b", "nospace" } })
-    tok:encode("a")
-    check("a merge is split at the first space after its first byte", tok._ranks[" a"] and tok._ranks[" a"]["b"] == 0
-          and tok._ranks[""] and tok._ranks[""][""] == 1)end)
+    -- llama.cpp splits a merge at the first space after its first byte; bpe.lua looks the pair (a, b) up as the string
+    -- a .. " " .. b, which is the same merge only because no symbol holds a space (Tok:_tables): that is checked here
+    local spaced = {}
+    for b = 0, 255 do
+        if bpe._byte_symbols(string.char(b)):find(" ", 1, true) then spaced[#spaced + 1] = b end
+    end
+    check("no byte's symbol holds a space (what makes a pair's lookup llama.cpp's split)", #spaced == 0,
+          table.concat(spaced, " "))
+    -- "a  b" is llama.cpp's pair ("a", " b"), " a b" is (" a", "b"): parts with a space, which no text's symbols are
+    tok = tok_of({ tokens = { "a", "b", "ab" }, merges = { "a  b", " a b", "nospace", "a b" } })
+    check("merges whose parts hold a space never merge; the pair after them does", ids(tok, "ab") == "2"
+          and ids(tok, "a b") == "0 1", ids(tok, "a b"))
+end)
 
 section("a part that is no token: its bytes' tokens, if any", function()
     local tok = tok_of({ tokens = { "a", "b", "c" }, merges = { "a b" } })

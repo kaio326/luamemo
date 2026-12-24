@@ -137,6 +137,33 @@ section("series: one command, several named rows", function()
     os.remove(counter)
 end)
 
+section("same: what every round must reproduce", function()
+    local pat = "^digest (%x+)$"
+    local res = run({ { name = "a", cmd = "echo 'digest 00ff'; echo 5" }, { name = "b", cmd = "echo 'digest 1234'; echo 6" } },
+        { same = pat })
+    check("each variant's reproduced value is in the result", res and res.same and res.same.a == "00ff" and res.same.b == "1234",
+        res and res.same and res.same.a)
+    check("the metric is still read beside it", res and res.rows[1].stats.median == 5, res and res.rows[1].stats.median)
+    check("the table names what each variant reproduced", res and B.format(res):find("reproduced by b in every round: 1234", 1, true))
+    check("matched on a line of its own, not across lines", (run({ { name = "a", cmd = "echo 'x digest 00ff'; echo 3" } },
+        { same = pat })) == nil)
+    -- a value that changes between rounds fails the run, naming both values
+    local counter = tmp(); write(counter, "0")
+    local drift = ("n=$(cat %s); n=$((n+1)); echo $n > %s; [ $n -lt 3 ] && echo 'digest aa' || echo 'digest bb'; echo 1")
+        :format(q(counter), q(counter))
+    local r2, code, msg = run({ { name = "d", cmd = drift } }, { same = pat })
+    check("an output that changes between rounds fails the run", r2 == nil and code == 1
+        and msg:find("changed between rounds", 1, true) and msg:find("aa, then bb", 1, true) and msg:find("round 3", 1, true), msg)
+    os.remove(counter)
+    local r3, code3, msg3 = run({ { name = "n", cmd = "echo 1" } }, { same = pat })
+    check("a run that prints no such line fails", r3 == nil and code3 == 1 and msg3:find("matched --same", 1, true), msg3)
+    check("without --same the result has none", (run({ { name = "n", cmd = "echo 1" } })).same == nil)
+    local o, err = B.parse_args({ "--variant", "a=echo 1", "--same", "digest" })
+    check("--same without a capture is refused", o == nil and err:find("one capture", 1, true), err)
+    o = B.parse_args({ "--variant", "a=echo 1", "--same", pat })
+    check("--same is read", o and o.same == pat)
+end)
+
 section("the paired ratio: which baseline row a row is compared with", function()
     local pat = "^(.-)%s+([%d%.]+)%s+GMAC/s"
     -- both variants print the same two labels: each row is compared with the baseline's row of the same label

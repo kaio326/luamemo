@@ -1,12 +1,17 @@
-/* nnkern.c — the own engine's arithmetic (plan Phases 6.6, 6.7): one portable C file, no intrinsics, no per-CPU code,
- * no allocation. Lua decides (luamemo/nn/), this computes; every function has a pure-Lua twin in
+/* nnkern.c — the own engine's arithmetic (plan Phases 6.6, 6.7, 7.2, 7.3): one portable C file (GCC 9+ or clang: their
+ * vector extensions, which every CPU compiles to its own SIMD; x86 intrinsics only under #if for what the CPU has —
+ * F16C's half conversions, ggml's own AVX2 / VNNI integer code — each giving the same numbers as the generic code beside
+ * it), no allocation. Lua decides (luamemo/nn/), this computes; every function has a pure-Lua twin in
  * luamemo/nn/kernels_pure.lua with the same arguments, and luamemo/nn/kernels.lua picks one. Bounds are the caller's
  * duty: kernels.lua checks types, counts and block multiples; the buffers' sizes are luamemo/nn/tensor.lua's and the
  * graph's. The only library calls are libm's expf, cosf, sinf, powf and tanhf (llama.cpp calls the same, for the same
  * values; GCC there joins cosf and sinf into sincosf, which glibc answers identically: every float below 2^20
  * compared — build.sh keeps them two calls, as the twin makes them, because macOS's joined __sincosf_stret need not
- * round as cosf and sinf do) and whatever memset / memcpy / memmove / fmaf the compiler emits for a loop or a fused multiply-add the
- * CPU lacks — the tests check that list. The exported functions are declared in nnkern.h.
+ * round as cosf and sinf do), whatever memset / memcpy / memmove / fmaf the compiler emits for a loop or a fused multiply-add the
+ * CPU lacks, and the thread pool's (plan 7.3: pthreads, clock_gettime, sigfillset, dladdr / dlopen) — the tests check
+ * that list. The exported functions are declared in nnkern.h. With nn_threads(n) the matmuls, swiglu, attention and,
+ * when large enough, the operations on independent rows (rows_par) share their work among n threads; every output is
+ * computed by one thread with the same code, so any n gives the same bits ("the thread pool", below).
  *
  * What it computes is what llama.cpp computes on the same file (owner's decision D17, 2026-12-11), bit for bit where
  * llama.cpp runs ggml's x86-64 build for an AVX-512 CPU (GCC -O3 -march=native, its default build there; plan 6.7
@@ -16,10 +21,19 @@
  *     weights F16         input F16          nn_quant_f16   + nn_linear_f16
  *     weights BF16        input BF16         nn_quant_bf16  + nn_linear_bf16
  *     weights Q8_0, Q5_0  input Q8_0         nn_quant_q8_0  + nn_linear_q8_0, nn_linear_q5_0
- *     weights Q4_K, Q6_K  input Q8_K         nn_quant_q8_k  + nn_linear_q4_k (nn_linear_q4_kx8), nn_linear_q6_k
+ *     weights IQ4_NL      input Q8_0         nn_quant_q8_0  + nn_linear_iq4_nl (nn_linear_iq4_nlx8)
+ *     weights Q4_0        input Q8_0         nn_quant_q8_0  + nn_linear_q4_0 (nn_linear_q4_0x8)
+ *     weights Q2_K … Q6_K  input Q8_K  nn_quant_q8_k + nn_linear_q2_k (nn_linear_q2_kx8), nn_linear_q3_k,
+ *                                      nn_linear_q4_k (nn_linear_q4_kx8), nn_linear_q5_k, nn_linear_q6_k
+ *     weights IQ4_XS       input Q8_K  nn_quant_q8_k + nn_linear_iq4_xs
  * — and a batch the way llama.cpp computes that many rows: F32 / F16 / BF16 through llamafile's tinyBLAS
- * (nn_linear_*x16), a repacked Q4_K four rows at a time (inside nn_linear_q4_kx8), eight rows or more of Q4_K / Q6_K
- * through ggml's tiled matmul (nn_linear_q4_kt, nn_linear_q6_kt); luamemo/nn/kernels.lua's batch_type picks.
+ * (nn_linear_*x16; a batch of F16 / BF16 takes its input F16- / BF16-rounded values as floats, nn_quant_f16f /
+ * nn_quant_bf16f — the same numbers, widened once a row instead of once a weight tile), a repacked Q2_K / Q4_K four
+ * rows at a time (inside nn_linear_q2_kx8 / nn_linear_q4_kx8; a repacked IQ4_NL's or Q4_0's gemm gives each output
+ * what its gemv does, nn_linear_iq4_nlx8 / _q4_0x8), Q8_0 / Q5_0 / Q4_0 / IQ4_NL (not repacked) through tinyBLAS
+ * (Q8_0's, Q5_0's and Q4_0's the same bits as one row, IQ4_NL's not: its one row is its vec_dot; inside
+ * nn_linear_q8_0 / _q5_0 / _q4_0 / _iq4_nl), eight rows or more of Q2_K … Q6_K and IQ4_XS through ggml's tiled matmul
+ * (nn_linear_q2_kt … nn_linear_q6_kt, nn_linear_iq4_xst); luamemo/nn/kernels.lua's batch_type picks.
  * The conversions give ggml's bytes exactly (checked against ggml's own from_float, eval/nn/kern_check.c): F16 and
  * BF16 round to nearest even; Q8_0 is x86's quantize_row_q8_0 (scale amax/127 stored as fp16, multiplier 127/amax,
  * round to nearest even); Q8_K is quantize_row_q8_K_ref (multiplier -127/max of the signed largest, nearest int,
@@ -36,44 +50,333 @@
  * Layouts (ggml's, little-endian, as in the file):
  *     Q8_0  34 bytes / 32:  fp16 d; int8 q[32]                                 x = d * q
  *     Q5_0  22 bytes / 32:  fp16 d; uint8 qh[4]; uint8 qs[16]                  x = d * (q5 - 16)
+ *     IQ4_NL 18 bytes / 32: fp16 d; uint8 qs[16]                               x = d * kvalues[q4] (value i < 16
+ *                           qs[i]'s low nibble, value 16 + i its high nibble; kvalues as IQ4_XS's, below)
+ *     Q4_0  18 bytes / 32:  fp16 d; uint8 qs[16]                               x = d * (q4 - 8) (the nibbles as
+ *                           IQ4_NL's)
+ *     Q2_K  84 bytes / 256: uint8 scales[16]; uint8 qs[64]; fp16 d, dmin
+ *                           x = d*sc*q2 - dmin*m (16 groups of 16; scale the low nibble, min the high; value e is
+ *                           qs[32·(e/128) + e%32]'s bits 2·((e%128)/32))
+ *     Q3_K 110 bytes / 256: uint8 hmask[32]; uint8 qs[64]; uint8 scales[12]; fp16 d
+ *                           x = d*(sc - 32)*(q2 - (hbit ? 0 : 4)) (16 groups of 16, 6-bit scales packed as Q4_K's
+ *                           12 bytes are; value e's 2 bits are qs[32·(e/128) + e%32]'s bits 2·((e%128)/32), its
+ *                           high bit hmask[e%32]'s bit e/32)
  *     Q4_K 144 bytes / 256: fp16 d, dmin; uint8 scales[12]; uint8 qs[128]      x = d*sc*q4 - dmin*m (8 groups of 32)
+ *     Q5_K 176 bytes / 256: fp16 d, dmin; uint8 scales[12]; uint8 qh[32]; uint8 qs[128]
+ *                           x = d*sc*q5 - dmin*m (as Q4_K; value 64k + i's 5th bit is qh[i % 32]'s bit 2k + i / 32)
  *     Q6_K 210 bytes / 256: uint8 ql[128], qh[64]; int8 scales[16]; fp16 d     x = d*sc*(q6 - 32) (16 groups of 16)
+ *     IQ4_XS 136 bytes / 256: fp16 d; uint16 scales_h; uint8 scales_l[4]; uint8 qs[128]
+ *                           x = d*(ls - 32)*kvalues[q4] (8 groups of 32; ls of group g: scales_l[g/2]'s nibble g%2,
+ *                           high 2 bits scales_h's bits 2g; value i < 16 of a group qs[16g + i]'s low nibble, value
+ *                           16 + i its high nibble; kvalues ggml's 16 non-linear levels −127 … 113)
  *     Q8_K 292 bytes / 256: float d; int8 q[256]; int16 bsums[16]              (input only)
  *
  * Build: nnkern/build.sh. It MUST be compiled with -ffp-contract=off: the fused multiply-adds ggml's code has are
  * written out (FMA), and any other one the compiler made would round once where ggml rounds twice.
  */
+#define _GNU_SOURCE   /* dladdr */
 #include <stdint.h>
 #include <stddef.h>
 #include <math.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <time.h>
 
 #include "nnkern.h"   /* the exported functions and NN_ABI: every definition below is checked against it */
+#include "isa.h"      /* nn_isa_detect, NN_BASELINE */
 
 #define QK8_0 32
 #define QK_K 256
 #define Q8_0_BYTES 34
 #define Q5_0_BYTES 22
+#define Q2_K_BYTES 84
+#define Q3_K_BYTES 110
 #define Q4_K_BYTES 144
+#define Q5_K_BYTES 176
 #define Q6_K_BYTES 210
+#define IQ4_XS_BYTES 136
+#define IQ4_NL_BYTES 18
+#define Q4_0_BYTES 18
 #define Q8_K_BYTES 292
 
-/* The library's ABI version: luamemo refuses a library whose number differs (a stale build is named, not crashed on). */
-int nn_abi(void) { return NN_ABI; }
+/* The library's ABI version: luamemo refuses a library whose number differs (a stale build is named, not crashed on).
+ * Then what it was compiled for against what this CPU offers (nnkern.h's NN_ISA_*): a library built on another machine
+ * is refused, not run into SIGILL. These three are called before that answer is known: compiled for the baseline. */
+NN_BASELINE int nn_abi(void) { return NN_ABI; }
+NN_BASELINE unsigned nn_isa_built(void) {
+    unsigned b = 0;
+#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || defined(__POPCNT__)
+    b |= NN_ISA_V2;
+#endif
+#if defined(__AVX__) || defined(__AVX2__) || defined(__BMI__) || defined(__BMI2__) || defined(__F16C__) \
+    || defined(__FMA__) || defined(__LZCNT__) || defined(__MOVBE__)
+    b |= NN_ISA_V3;
+#endif
+#if defined(__AVX512F__) || defined(__AVX512BW__) || defined(__AVX512CD__) || defined(__AVX512DQ__) \
+    || defined(__AVX512VL__)
+    b |= NN_ISA_V4;
+#endif
+#ifdef __AVX512VNNI__
+    b |= NN_ISA_VNNI512;
+#endif
+#ifdef __AVXVNNI__
+    b |= NN_ISA_AVXVNNI;
+#endif
+#ifdef __ARM_FEATURE_DOTPROD
+    b |= NN_ISA_DOTPROD;
+#endif
+    return b;
+}
+NN_BASELINE unsigned nn_isa_cpu(void) { return nn_isa_detect(); }
+
+/* ── the thread pool (plan 7.3) ─────────────────────────────────────────────────────────────────────────────────
+ * A matmul's outputs are independent: out[r][j] is one dot of input row r and weight row j, computed by one thread
+ * with the same code whatever the split, so the answer is the same bits for any number of threads. pool_run hands
+ * a job's chunks (ranges of weight rows) to whoever claims them first: the calling thread and nn_threads(n) − 1
+ * workers, started on the first job that needs them.
+ * Waiting: a worker spins (pause) for NN_SPIN_NS after its last job, then sleeps on a condition variable — handing a
+ * job to a spinning thread costs ~0.3 µs here (WSL2, i5-11400F), waking a sleeping one 35–110 µs, and a step of the
+ * Llama graph is ~200 matmuls a few µs apart; idle, the pool takes no CPU. The caller never sleeps: it claims chunks
+ * itself, then spins until the last one is finished.
+ * Claims: one 64-bit word, generation << 32 | chunks << 16 | next chunk; a claim is a compare-and-swap that holds only
+ * for the job of that generation, and the job's function and context are read after it (a claimed chunk means the job
+ * is not finished, so the caller has not moved on to the next one). One caller at a time: a call while the pool is
+ * busy (another OS thread) runs on its own thread, serially. A forked child starts with no workers (pthread_atfork);
+ * the workers are stopped and joined when the library is unloaded or the process exits (destructor). */
+#define NN_MAX_THREADS 64
+_Static_assert(NN_ATTN_SLOTS >= NN_MAX_THREADS, "nn_attention's scratch needs a slot for every pool thread");
+#ifndef NN_SPIN_NS
+#define NN_SPIN_NS 2000000
+#endif
+/* a job's chunk: fn(ctx, chunk, self), self the thread running it — 0 the caller (also a call run serially), worker
+ * i i + 1 — so that a job can give each thread its own slot of a scratch buffer (nn_attention's NN_ATTN_SLOTS) */
+typedef void (*pool_fn)(const void *ctx, int chunk, int self);
+static struct {
+    pthread_mutex_t m;
+    pthread_cond_t cv;
+    pthread_t tid[NN_MAX_THREADS];
+    int want, started, atfork;         /* threads asked for (the caller included); workers running; atfork registered */
+    uint32_t gen_next;                 /* the caller's generation counter */
+    pool_fn fn;
+    const void *ctx;
+    atomic_flag busy;
+    /* (each on a cache line of its own: the idle workers read gen in a loop, and a claim or a finished chunk written
+     * on that line would take it from every one of them) */
+    _Alignas(64) _Atomic uint32_t gen;
+    _Atomic int sleepers, quit;
+    _Alignas(64) _Atomic uint64_t claim;
+    _Alignas(64) _Atomic int finished;
+    char pad[60];
+} pool = { .m = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .want = 1, .busy = ATOMIC_FLAG_INIT };
+
+struct pool_arg { uint32_t seen; int self; };   /* a worker's start: the generation it has seen, its self */
+static struct pool_arg pool_args[NN_MAX_THREADS];
+
+static inline void relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield");
+#endif
+}
+static int64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* run the chunks of generation g that nobody has claimed yet, as thread self */
+static void pool_chunks(uint32_t g, int self) {
+    uint64_t w = atomic_load_explicit(&pool.claim, memory_order_acquire);
+    for (;;) {
+        if ((uint32_t)(w >> 32) != g || (w & 0xffff) >= ((w >> 16) & 0xffff)) return;
+        if (atomic_compare_exchange_weak_explicit(&pool.claim, &w, w + 1, memory_order_acq_rel, memory_order_acquire)) {
+            pool.fn(pool.ctx, (int)(w & 0xffff), self);
+            atomic_fetch_add_explicit(&pool.finished, 1, memory_order_release);
+            w = atomic_load_explicit(&pool.claim, memory_order_acquire);
+        }
+    }
+}
+
+static void *pool_worker(void *arg) {
+    uint32_t seen = ((const struct pool_arg *)arg)->seen;
+    const int self = ((const struct pool_arg *)arg)->self;
+    for (;;) {
+        uint32_t g;
+        int64_t deadline = now_ns() + NN_SPIN_NS;
+        int k = 0;
+        while ((g = atomic_load_explicit(&pool.gen, memory_order_acquire)) == seen) {
+            if (atomic_load_explicit(&pool.quit, memory_order_acquire)) return NULL;
+            relax();
+            if (++k % 64 == 0 && now_ns() > deadline) {
+                /* (sleepers before the second look at gen, the caller's gen before its look at sleepers — both
+                 * sequentially consistent: either it sees a sleeper and broadcasts, or this sees its generation) */
+                pthread_mutex_lock(&pool.m);
+                atomic_fetch_add(&pool.sleepers, 1);
+                while (atomic_load(&pool.gen) == seen && !atomic_load(&pool.quit)) pthread_cond_wait(&pool.cv, &pool.m);
+                atomic_fetch_sub(&pool.sleepers, 1);
+                pthread_mutex_unlock(&pool.m);
+                deadline = now_ns() + NN_SPIN_NS;
+            }
+        }
+        if (atomic_load_explicit(&pool.quit, memory_order_acquire)) return NULL;
+        seen = g;
+        pool_chunks(g, self);
+    }
+}
+
+/* stop and join the workers (holding busy, or with nothing running: at unload). For the baseline: the destructor runs
+ * it in a library that was loaded and then refused for its instruction sets. */
+NN_BASELINE static void pool_stop(void) {
+    if (pool.started == 0) return;
+    atomic_store(&pool.quit, 1);
+    pthread_mutex_lock(&pool.m);
+    pthread_cond_broadcast(&pool.cv);
+    pthread_mutex_unlock(&pool.m);
+    for (int i = 0; i < pool.started; i++) pthread_join(pool.tid[i], NULL);
+    pool.started = 0;
+    atomic_store(&pool.quit, 0);
+}
+__attribute__((destructor)) NN_BASELINE static void pool_unload(void) { pool_stop(); }
+
+/* a forked child has the caller's thread only: no workers, nothing held */
+static void pool_atfork_child(void) {
+    pool.started = 0;
+    pthread_mutex_init(&pool.m, NULL);
+    pthread_cond_init(&pool.cv, NULL);
+    atomic_store(&pool.sleepers, 0);
+    atomic_store(&pool.quit, 0);
+    atomic_flag_clear(&pool.busy);
+}
+
+/* start the missing workers (holding busy); a thread the system refuses leaves the pool smaller, never broken. The
+ * workers block every signal: a signal for the process is the caller's thread's. Before the first, the library pins
+ * itself (RTLD_NODELETE): running threads and the atfork handler point into it, and macOS keeps an unloaded
+ * library's atfork handlers; the destructor still stops the workers at exit. (-DNN_STATIC: compiled into a program,
+ * eval/nn/kern_check.c's and pool_check.c's, which is never unloaded.) */
+static void pool_start(void) {
+    if (!pool.atfork) {
+#ifndef NN_STATIC
+        Dl_info me;
+        if (!dladdr((void *)pool_start, &me) || !me.dli_fname || !dlopen(me.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE))
+            return;
+#endif
+        pool.atfork = pthread_atfork(NULL, NULL, pool_atfork_child) == 0;
+        if (!pool.atfork) return;
+    }
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 1 << 20);
+    const uint32_t seen = atomic_load(&pool.gen);
+    while (pool.started < pool.want - 1) {
+        pool_args[pool.started].seen = seen;
+        pool_args[pool.started].self = pool.started + 1;
+        if (pthread_create(&pool.tid[pool.started], &at, pool_worker, &pool_args[pool.started]) != 0) break;
+        pool.started++;
+    }
+    pthread_attr_destroy(&at);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+
+/* fn(ctx, c, self) for every chunk c of nchunks (at most 65535), on the pool's threads; returns when all are done */
+static void pool_run(pool_fn fn, const void *ctx, int nchunks) {
+    if (nchunks > 1 && pool.want > 1 && !atomic_flag_test_and_set_explicit(&pool.busy, memory_order_acquire)) {
+        if (pool.started < pool.want - 1) pool_start();
+        if (pool.started > 0) {
+            pool.fn = fn;
+            pool.ctx = ctx;
+            atomic_store_explicit(&pool.finished, 0, memory_order_relaxed);
+            const uint32_t g = ++pool.gen_next;
+            atomic_store_explicit(&pool.claim, (uint64_t)g << 32 | (uint64_t)nchunks << 16, memory_order_release);
+            atomic_store(&pool.gen, g);
+            if (atomic_load(&pool.sleepers) > 0) {
+                pthread_mutex_lock(&pool.m);
+                pthread_cond_broadcast(&pool.cv);
+                pthread_mutex_unlock(&pool.m);
+            }
+            pool_chunks(g, 0);
+            while (atomic_load_explicit(&pool.finished, memory_order_acquire) < nchunks) relax();
+            atomic_flag_clear_explicit(&pool.busy, memory_order_release);
+            return;
+        }
+        atomic_flag_clear_explicit(&pool.busy, memory_order_release);
+    }
+    for (int c = 0; c < nchunks; c++) fn(ctx, c, 0);
+}
+
+/* n ≥ 1: compute with n threads (the caller and n − 1 workers, started when a job needs them; with more than that
+ * running, all are stopped, and the next job starts the new number); n ≤ 0: ask. Returns the count in force. (Waits
+ * for a job running on another thread to finish.) */
+int nn_threads(int n) {
+    if (n <= 0) return pool.want;
+    if (n > NN_MAX_THREADS) n = NN_MAX_THREADS;
+    while (atomic_flag_test_and_set_explicit(&pool.busy, memory_order_acquire)) relax();
+    if (pool.started > n - 1) pool_stop();
+    pool.want = n;
+    atomic_flag_clear_explicit(&pool.busy, memory_order_release);
+    return n;
+}
+
+/* for the tests: the workers running and how many of them sleep */
+void nn_threads_state(int *running, int *sleeping) {
+    *running = pool.started;
+    *sleeping = atomic_load(&pool.sleepers);
+}
+
+/* Independent rows on the pool (plan 7.4): an operation that computes each row on its own (a norm, a conversion, the
+ * residual add) runs its rows in runs, one a thread, when there are two or more and rows · width reaches
+ * ROWS_MIN_WORK values; else all of them on the caller — so a step's one row stays on one thread, where ggml keeps it.
+ * fn(ctx, r0, r1) computes rows r0 … r1 − 1 as it computes them all: the same bits at any thread count.
+ * rows_par_min: with another threshold than ROWS_MIN_WORK (nn_swiglu's, whose value costs an exp). */
+#ifndef ROWS_MIN_WORK
+#define ROWS_MIN_WORK 16384
+#endif
+typedef void (*rows_fn)(const void *ctx, int r0, int r1);
+struct rows_job { rows_fn fn; const void *ctx; int rows, nchunks; };
+static void rows_chunk(const void *ctx, int c, int self) {
+    (void)self;
+    const struct rows_job *j = (const struct rows_job *)ctx;
+    j->fn(j->ctx, (int)((int64_t)j->rows * c / j->nchunks), (int)((int64_t)j->rows * (c + 1) / j->nchunks));
+}
+static void rows_par_min(rows_fn fn, const void *ctx, int rows, int width, int min_work) {
+    const int nchunks = pool.want < rows ? pool.want : rows;
+    if (rows <= 0) return;
+    if (nchunks <= 1 || (double)rows * width < min_work) { fn(ctx, 0, rows); return; }
+    const struct rows_job j = { fn, ctx, rows, nchunks };
+    pool_run(rows_chunk, &j, nchunks);
+}
+static void rows_par(rows_fn fn, const void *ctx, int rows, int width) {
+    rows_par_min(fn, ctx, rows, width, ROWS_MIN_WORK);
+}
 
 /* ── bits ─────────────────────────────────────────────────────────────────────────────────────────────────────── */
 static inline uint32_t f2u(float f) { uint32_t u; __builtin_memcpy(&u, &f, 4); return u; }
 static inline float u2f(uint32_t u) { float f; __builtin_memcpy(&f, &u, 4); return f; }
-static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+/* a little-endian uint16 (a load the compiler vectorizes; on a big-endian host, its bytes swapped) */
+static inline uint16_t rd16(const uint8_t *p) {
+    uint16_t v;
+    __builtin_memcpy(&v, p, 2);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap16(v);
+#endif
+    return v;
+}
 static inline void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-static inline int is_finite(float f) { return (f2u(f) & 0x7f800000u) != 0x7f800000u; }
 
 /* Every float this library writes is a number or the NaN 0x7fc00000. LuaJIT reads a NaN with other payload bits (one
  * a hostile file can hold, and arithmetic carries along) as a value of a wrong type — nil, a string, a table — so
  * none may reach Lua. */
 static inline float canon(float v) { return v != v ? u2f(0x7fc00000u) : v; }
 
-/* fp32 → fp16, round to nearest even (what F16C's vcvtps2ph gives); a NaN becomes the quiet NaN 0x7e00 with its sign. */
-uint16_t nn_f32_to_f16(float f) {
+/* fp32 → fp16, round to nearest even (what F16C's vcvtps2ph gives); a NaN becomes the quiet NaN 0x7e00 with its sign.
+ * (The exported conversions are thin wrappers over static ones: built -fPIC, an exported function may be replaced at
+ * load time, so the compiler won't inline it into the kernels that call it.) */
+static inline uint16_t f32_to_f16(float f) {
     uint32_t x = f2u(f);
     uint16_t sign = (uint16_t)((x >> 16) & 0x8000u);
     x &= 0x7fffffffu;
@@ -91,19 +394,42 @@ uint16_t nn_f32_to_f16(float f) {
     if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) r++;
     return sign | (uint16_t)r;
 }
+uint16_t nn_f32_to_f16(float f) { return f32_to_f16(f); }
 
-/* fp16 → fp32, exact (a NaN keeps its payload). */
-float nn_f16_to_f32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
-    if (e == 0) {
-        if (m == 0) return u2f(sign);
-        e = 1;
-        while (!(m & 0x400u)) { m <<= 1; e--; }
-        m &= 0x3ffu;
-        return u2f(sign | ((e + 112u) << 23) | (m << 13));
-    }
-    if (e == 31) return u2f(sign | 0x7f800000u | (m << 13));
-    return u2f(sign | ((e + 112u) << 23) | (m << 13));
+/* fp16 → fp32, exact (a NaN keeps its payload). Without branches, so a loop of them vectorizes (plan 7.2): the
+ * exponent and mantissa shifted into place and rebiased (by 112, or to all ones for an infinity or NaN); a subnormal
+ * half (exponent 0) is 2^-14 · (1 + m/1024) − 2^-14 = m · 2^-24, a subtraction of floats that is exact; then the sign. */
+static inline float f16_to_f32(uint16_t h) {
+    const uint32_t em = (uint32_t)h & 0x7fffu, e = em & 0x7c00u;
+    const uint32_t o = (em << 13) + (e == 0x7c00u ? 224u << 23 : 112u << 23);
+    const float sub = u2f(o + (1u << 23)) - u2f(113u << 23);
+    return u2f(f2u(e == 0 ? sub : u2f(o)) | ((uint32_t)(h & 0x8000u) << 16));
+}
+float nn_f16_to_f32(uint16_t h) { return f16_to_f32(h); }
+
+/* A block's fp16 scale → fp32 (plan 7.2b): F16C's vcvtph2ps where the CPU has it — one instruction for the dozen of
+ * f16_to_f32, which the compiler turns into branches when it does not vectorize it. The same number; a NaN comes out
+ * quiet, and only arithmetic (a NaN either way) and canon see it. */
+#if defined(__F16C__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+/* arm64 (plan 7.7): NEON is the baseline there, and with it the half ↔ float conversions (fcvt / fcvtl / fcvtn); each
+ * NN_NEON path gives the numbers the generic code beside it gives (eval/nn/arch_check.sh: the arm64 build's bits
+ * against x86's, under qemu). Little-endian only: the vector loads read the file's byte order as the lanes'. */
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define NN_NEON 1
+#include <arm_neon.h>
+#endif
+static inline float f16s(const uint8_t *p) {
+#if defined(__F16C__)
+    return _cvtsh_ss(rd16(p));
+#elif defined(NN_NEON)
+    __fp16 h;   /* (fcvt: exact; a signalling NaN comes out quiet, as from vcvtph2ps) */
+    __builtin_memcpy(&h, p, 2);
+    return (float)h;
+#else
+    return f16_to_f32(rd16(p));
+#endif
 }
 
 /* fp32 → bf16, round to nearest even; a NaN is made quiet (ggml's GGML_FP32_TO_BF16). */
@@ -121,61 +447,156 @@ static inline int nearest_int(float v) {
     return (int)(f2u(t) & 0x007fffffu) - 0x00400000;
 }
 
-/* ── input conversions: rows of n floats (the row's stride is n) → rows in the vec_dot type ─────────────────────── */
-void nn_quant_f16(const float *x, int rows, int n, uint16_t *out) {
-    for (size_t i = 0, t = (size_t)rows * n; i < t; i++) out[i] = nn_f32_to_f16(x[i]);
+/* ── input conversions: rows of n floats (the row's stride is n) → rows in the vec_dot type ───────────────────────
+ * quant_TYPE(x, rows, n, out) converts on the calling thread; the exported nn_quant_TYPE spreads the rows over the
+ * pool (rows_par: each row, each block, on its own). */
+/* (F16C, plan 7.2b: vcvtps2ph 8 at a time — round to nearest even, as f32_to_f16 — and its NaNs, which keep part of
+ * the payload, made f32_to_f16's: the quiet NaN 0x7e00 with the sign) */
+static void quant_f16(const float *x, int rows, int n, void *outv) {
+    uint16_t *out = (uint16_t *)outv;
+    size_t i = 0;
+    const size_t t = (size_t)rows * n;
+#if defined(__F16C__)
+    for (; i + 8 <= t; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256i nan32 = _mm256_castps_si256(_mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+        const __m128i nan = _mm_packs_epi32(_mm256_castsi256_si128(nan32), _mm256_extractf128_si256(nan32, 1));
+        const __m128i q = _mm_or_si128(_mm_and_si128(h, _mm_set1_epi16((short)0x8000)), _mm_set1_epi16(0x7e00));
+        _mm_storeu_si128((__m128i *)(void *)(out + i), _mm_blendv_epi8(h, q, nan));
+    }
+#elif defined(NN_NEON)
+    /* (fcvtn, 4 at a time: round to nearest even under the default FPCR; a NaN made f32_to_f16's, as above) */
+    for (; i + 4 <= t; i += 4) {
+        const float32x4_t v = vld1q_f32(x + i);
+        const uint16x4_t h = vreinterpret_u16_f16(vcvt_f16_f32(v));
+        const uint16x4_t nan = vmovn_u32(vmvnq_u32(vceqq_f32(v, v)));
+        const uint16x4_t q = vorr_u16(vand_u16(h, vdup_n_u16(0x8000)), vdup_n_u16(0x7e00));
+        vst1_u16(out + i, vbsl_u16(nan, q, h));
+    }
+#endif
+    for (; i < t; i++) out[i] = f32_to_f16(x[i]);
 }
 
-void nn_quant_bf16(const float *x, int rows, int n, uint16_t *out) {
+static void quant_bf16(const float *x, int rows, int n, void *outv) {
+    uint16_t *out = (uint16_t *)outv;
     for (size_t i = 0, t = (size_t)rows * n; i < t; i++) out[i] = nn_f32_to_bf16(x[i]);
 }
 
+/* F16 / BF16 values held as floats, the input of a batch of F16 / BF16 weights (nn_linear_f16x16, bf16x16): each
+ * value f16_to_f32(f32_to_f16(x)) / bf16_to_f32(nn_f32_to_bf16(x)) — exact widenings of the halves ggml's batch reads —
+ * and a NaN canon's. (F16C: vcvtps2ph and back, 8 at a time. BF16 without branches, which the compiler vectorizes:
+ * GGML_FP32_TO_BF16's rounding, u + 0x7fff + bit 16, its low half cleared; a NaN, |u| above the infinity, 0x7fc00000.) */
+static void quant_f16f(const float *x, int rows, int n, void *outv) {
+    float *out = (float *)outv;
+    size_t i = 0;
+    const size_t t = (size_t)rows * n;
+#if defined(__F16C__)
+    for (; i + 8 <= t; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256 w = _mm256_cvtph_ps(_mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        _mm256_storeu_ps(out + i, _mm256_blendv_ps(w, _mm256_set1_ps(u2f(0x7fc00000u)), _mm256_cmp_ps(v, v, _CMP_UNORD_Q)));
+    }
+#elif defined(NN_NEON)
+    for (; i + 4 <= t; i += 4) {
+        const float32x4_t v = vld1q_f32(x + i), w = vcvt_f32_f16(vcvt_f16_f32(v));
+        vst1q_f32(out + i, vbslq_f32(vceqq_f32(v, v), w, vdupq_n_f32(u2f(0x7fc00000u))));
+    }
+#endif
+    for (; i < t; i++) out[i] = canon(f16_to_f32(f32_to_f16(x[i])));
+}
+static void quant_bf16f(const float *x, int rows, int n, void *outv) {
+    float *out = (float *)outv;
+    for (size_t i = 0, t = (size_t)rows * n; i < t; i++) {
+        const uint32_t u = f2u(x[i]), r = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+        out[i] = u2f((u & 0x7fffffffu) > 0x7f800000u ? 0x7fc00000u : r);
+    }
+}
+
 /* n a multiple of 32; out holds rows * n/32 blocks of 34 bytes. */
-void nn_quant_q8_0(const float *x, int rows, int n, uint8_t *out) {
+/* (AVX2, plan 7.3: the block's largest magnitude by vmaxps — a maximum of finite values, which no order changes —
+ * and the 32 products rounded by nearest_int's own addition, packed to bytes in order; the same bytes) */
+static void quant_q8_0(const float *x, int rows, int n, void *outv) {
+    uint8_t *out = (uint8_t *)outv;
     size_t nb = (size_t)rows * (n / QK8_0);
     for (size_t b = 0; b < nb; b++, x += QK8_0, out += Q8_0_BYTES) {
-        float amax = 0.0f;
-        int ok = 1;
-        for (int j = 0; j < QK8_0; j++) {
-            float a = __builtin_fabsf(x[j]);
-            ok &= is_finite(a);
-            if (a > amax) amax = a;
-        }
         int8_t *q = (int8_t *)(out + 2);
+#if defined(__AVX2__)
+        const __m256 sign = _mm256_set1_ps(-0.0f), inf = _mm256_set1_ps(INFINITY);
+        __m256 v[4], m = _mm256_setzero_ps(), bad = _mm256_setzero_ps();
+        for (int k = 0; k < 4; k++) {
+            v[k] = _mm256_loadu_ps(x + 8 * k);
+            const __m256 a = _mm256_andnot_ps(sign, v[k]);
+            bad = _mm256_or_ps(bad, _mm256_cmp_ps(a, inf, _CMP_NLT_UQ));   /* an infinity or a NaN */
+            m = _mm256_max_ps(m, a);
+        }
+        const int ok = _mm256_movemask_ps(bad) == 0;
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
+        const float amax = _mm_cvtss_f32(m4);
+#else
+        uint32_t um = 0;   /* (the largest |x| by its bits, as in quant_q8_k) */
+        for (int j = 0; j < QK8_0; j++) {
+            const uint32_t a = f2u(x[j]) & 0x7fffffffu;
+            um = a > um ? a : um;
+        }
+        const int ok = um < 0x7f800000u;
+        const float amax = u2f(um);
+#endif
         if (!ok) {
             wr16(out, 0x7e00u);
             for (int j = 0; j < QK8_0; j++) q[j] = 0;
             continue;
         }
         const float d = amax / 127.f;
-        wr16(out, nn_f32_to_f16(d));
+        wr16(out, f32_to_f16(d));
         const float id = amax != 0.0f ? 127.f / amax : 0.0f;
+#if defined(__AVX2__)
+        /* nearest_int: (bits of v + 12582912) & 0x7fffff − 0x400000 */
+        __m256i i32[4];
+        for (int k = 0; k < 4; k++) {
+            const __m256 t = _mm256_add_ps(_mm256_mul_ps(v[k], _mm256_set1_ps(id)), _mm256_set1_ps(12582912.f));
+            i32[k] = _mm256_sub_epi32(_mm256_and_si256(_mm256_castps_si256(t), _mm256_set1_epi32(0x007fffff)),
+                                      _mm256_set1_epi32(0x00400000));
+        }
+        /* (−127 … 127: the packs saturate nothing; they interleave 128-bit halves, which the permute undoes) */
+        const __m256i p = _mm256_packs_epi16(_mm256_packs_epi32(i32[0], i32[1]), _mm256_packs_epi32(i32[2], i32[3]));
+        _mm256_storeu_si256((__m256i *)(void *)q, _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)));
+#else
         for (int j = 0; j < QK8_0; j++) {
             float v = x[j] * id;
             q[j] = (int8_t)nearest_int(v);
         }
+#endif
     }
 }
 
 /* n a multiple of 256; out holds rows * n/256 blocks of 292 bytes. */
-void nn_quant_q8_k(const float *x, int rows, int n, uint8_t *out) {
+static void quant_q8_k(const float *x, int rows, int n, void *outv) {
+    uint8_t *out = (uint8_t *)outv;
     size_t nb = (size_t)rows * (n / QK_K);
     for (size_t b = 0; b < nb; b++, x += QK_K, out += Q8_K_BYTES) {
-        float max = 0.0f, amax = 0.0f;
-        int ok = 1;
+        /* (ggml's amax and max — the first value of that size: its loop takes a larger one only — found as the
+         * largest |x| by its bits, an unsigned maximum the compiler vectorises, and then the first value of that
+         * size; a NaN's bits are above every finite value's and ∞'s) */
+        uint32_t um = 0;
         for (int j = 0; j < QK_K; j++) {
-            float a = __builtin_fabsf(x[j]);
-            ok &= is_finite(a);
-            if (a > amax) { amax = a; max = x[j]; }
+            const uint32_t a = f2u(x[j]) & 0x7fffffffu;
+            um = a > um ? a : um;
         }
+        const int ok = um < 0x7f800000u;
         int8_t *q = (int8_t *)(out + 4);
         uint8_t *bs = out + 4 + QK_K;
         float d;
-        if (!ok || amax == 0.0f) {
+        if (!ok || um == 0) {
             d = ok ? 0.0f : u2f(0x7fc00000u);
             for (int j = 0; j < QK_K; j++) q[j] = 0;
             for (int j = 0; j < QK_K / 16; j++) wr16(bs + 2 * j, 0);
         } else {
+            int f = 0;
+            while ((f2u(x[f]) & 0x7fffffffu) != um) f++;
+            const float max = x[f];
             const float iscale = -127.f / max;
             for (int j = 0; j < QK_K; j++) {
                 int v = nearest_int(iscale * x[j]);
@@ -192,13 +613,82 @@ void nn_quant_q8_k(const float *x, int rows, int n, uint8_t *out) {
     }
 }
 
-/* ── linear: out[r][j] = dot(input row r, weight row j) (+ bias[j]); the input in the weight type's vec_dot type ─ */
+/* the exported conversions: rows over the pool, ROW_BYTES the bytes of an output row (n values) */
+struct conv { void (*fn)(const float *, int, int, void *); const float *x; int n; size_t rb; uint8_t *out; };
+static void conv_rows(const void *ctx, int r0, int r1) {
+    const struct conv *a = (const struct conv *)ctx;
+    a->fn(a->x + (size_t)r0 * a->n, r1 - r0, a->n, a->out + (size_t)r0 * a->rb);
+}
+#define CONV(NAME, OUT_T, ROW_BYTES)                                                                                \
+    void nn_quant_##NAME(const float *x, int rows, int n, OUT_T *out) {                                             \
+        const struct conv a = { quant_##NAME, x, n, (ROW_BYTES), (uint8_t *)out };                                  \
+        rows_par(conv_rows, &a, rows, n);                                                                           \
+    }
+CONV(f16, uint16_t, 2 * (size_t)n)
+CONV(bf16, uint16_t, 2 * (size_t)n)
+CONV(f16f, float, 4 * (size_t)n)
+CONV(bf16f, float, 4 * (size_t)n)
+CONV(q8_0, uint8_t, (size_t)(n / QK8_0) * Q8_0_BYTES)
+CONV(q8_k, uint8_t, (size_t)(n / QK_K) * Q8_K_BYTES)
+
+/* ── linear: out[r][j] = dot(input row r, weight row j) (+ bias[j]); the input in the weight type's vec_dot type ─
+ * Each type's lin_* computes the weight rows j0 … j1 − 1 for every input row; its nn_linear_* hands ranges of them
+ * to the pool (linear_par). */
+struct lin {
+    const void *xq;
+    int rows, d_in;
+    const void *W;
+    int d_out;
+    const float *bias;
+    float *out;
+};
+typedef void (*lin_fn)(const struct lin *a, int j0, int j1);
+#define LIN_UNPACK                                                                                                  \
+    const void *xq = a->xq;                                                                                         \
+    const int rows = a->rows, d_in = a->d_in, d_out = a->d_out;                                                     \
+    const void *W = a->W;                                                                                           \
+    const float *bias = a->bias;                                                                                    \
+    float *out = a->out;                                                                                            \
+    (void)rows
+
+/* A job is split when it holds at least LIN_MIN_WORK multiply-adds, in up to LIN_CHUNKS chunks a thread of whole
+ * groups of gran weight rows (the last group ends at d_out: gran 16 for the outer-product tiles, OP_LANES rows a tile; for
+ * q4_kx8, whose d_out kernels.lua keeps a multiple of 8, every chunk is then whole groups of 8 for its gemv) */
+#ifndef LIN_MIN_WORK
+#define LIN_MIN_WORK 32768
+#endif
+#ifndef LIN_CHUNKS
+#define LIN_CHUNKS 4
+#endif
+struct lin_job { const struct lin *a; lin_fn fn; int groups, gran, nchunks; };
+static void lin_chunk(const void *ctx, int c, int self) {
+    (void)self;
+    const struct lin_job *jb = (const struct lin_job *)ctx;
+    const int g0 = (int)((int64_t)jb->groups * c / jb->nchunks), g1 = (int)((int64_t)jb->groups * (c + 1) / jb->nchunks);
+    const int j1 = g1 * jb->gran;
+    jb->fn(jb->a, g0 * jb->gran, j1 < jb->a->d_out ? j1 : jb->a->d_out);
+}
+static void linear_par(lin_fn fn, int gran, const void *xq, int rows, int d_in, const void *W, int d_out,
+                       const float *bias, float *out) {
+    const struct lin a = { xq, rows, d_in, W, d_out, bias, out };
+    const int groups = (d_out + gran - 1) / gran;
+    int nchunks = pool.want * LIN_CHUNKS;
+    if (nchunks > groups) nchunks = groups;
+    if (nchunks > 0xffff) nchunks = 0xffff;
+    if (pool.want <= 1 || nchunks <= 1 || (double)rows * d_in * d_out < LIN_MIN_WORK) { fn(&a, 0, d_out); return; }
+    const struct lin_job jb = { &a, fn, groups, gran, nchunks };
+    pool_run(lin_chunk, &jb, nchunks);
+}
+#define LINEAR(FN, GRAN) linear_par(FN, GRAN, xq, rows, d_in, W, d_out, bias, out);
+
+/* (Each pool chunk's weight rows fit in L2 — linear_par makes LIN_CHUNKS chunks a thread — so the input rows go
+ * row after row: a blocked loop, measured on Q8_0 at 512 rows, was no faster, plan 7.4.) */
 #define ROW_LOOP(XBYTES, WBYTES, DOT) ROWS_LOOP(0, rows, XBYTES, WBYTES, DOT)
 #define ROWS_LOOP(R0, R1, XBYTES, WBYTES, DOT)                                                                      \
     for (int r = (R0); r < (R1); r++) {                                                                             \
         const uint8_t *xr = (const uint8_t *)xq + (size_t)r * (XBYTES);                                             \
         float *y = out + (size_t)r * d_out;                                                                         \
-        for (int j = 0; j < d_out; j++) {                                                                           \
+        for (int j = j0; j < j1; j++) {                                                                             \
             const uint8_t *wr = (const uint8_t *)W + (size_t)j * (WBYTES);                                          \
             float s = DOT(xr, wr, d_in);                                                                            \
             y[j] = canon(bias ? s + bias[j] : s);                                                                   \
@@ -220,122 +710,388 @@ static inline float reduce16(const float *v) {
     return (q[0] + q[2]) + (q[1] + q[3]);
 }
 
-/* quants.c's hsum_float_8 */
-static inline float hsum8(const float *a) { return ((a[4] + a[0]) + (a[6] + a[2])) + ((a[5] + a[1]) + (a[7] + a[3])); }
-
-static inline float h2f(const uint8_t *p, int i) { return nn_f16_to_f32(rd16(p + 2 * i)); }
+static inline float h2f(const uint8_t *p, int i) { return f16_to_f32(rd16(p + 2 * i)); }
 static inline float b2f(const uint8_t *p, int i) { return bf16_to_f32(rd16(p + 2 * i)); }
 
-/* 64 lanes of FMA → one float, as GGML_F32x16_REDUCE adds its four vectors: (0 + 2) + (1 + 3), then reduce16 */
-static inline float reduce64(const float *s) {
-    float t[16];
-    for (int l = 0; l < 16; l++) t[l] = (s[l] + s[l + 32]) + (s[l + 16] + s[l + 48]);
-    return reduce16(t);
+/* ── vectors ──────────────────────────────────────────────────────────────────────────────────────────────────────
+ * GCC / clang vector extensions (plan 7.2): the compiler picks each CPU's instructions (SSE2 for --portable, AVX2 /
+ * AVX-512 for the instruction sets build.sh picks, NEON on arm64); values move in and out by memcpy, so nothing needs
+ * alignment. Only vector_size, element access, bit casts between vectors of one size and __builtin_convertvector are
+ * used (GCC 9+, clang). x86 intrinsics only under #if for what the CPU has (F16C, AVX2, VNNI), each giving the numbers
+ * the generic code beside it gives (eval/nn/kern_check.sh checks native, --avx2 and --portable builds against ggml).
+ * The comparison rule: a vector comparison's lane mask (all ones where it holds) goes into a variable of its vector
+ * type, never straight into a cast. clang on POWER (AltiVec) types that result as vector bool and has announced it
+ * will follow IBM XL there (-faltivec-src-compat=xl: a comparison gives one int, "every lane holds"); the typed
+ * variable then fails to compile, where a cast would quietly make a vector of the int. Until then its deprecation
+ * warning is silenced, so the -Werror build goes through (riscv64, ppc64le, s390x: compiled in CI, not supported). */
+#if !defined(__clang__) && (!defined(__GNUC__) || __GNUC__ < 9)
+#error "nnkern needs GCC 9 or later, or clang (vector extensions)"
+#endif
+#if defined(__clang__) && defined(__ALTIVEC__)
+#if __has_warning("-Wdeprecated-altivec-src-compat")
+#pragma clang diagnostic ignored "-Wdeprecated-altivec-src-compat"
+#endif
+#endif
+typedef int8_t v32i8 __attribute__((vector_size(32)));
+typedef int16_t v32i16 __attribute__((vector_size(64)));
+typedef int32_t v16i32 __attribute__((vector_size(64)));
+typedef uint32_t v16u32 __attribute__((vector_size(64)));
+typedef int64_t v8i64 __attribute__((vector_size(64)));
+typedef uint64_t v8u64 __attribute__((vector_size(64)));
+typedef uint8_t v32u8 __attribute__((vector_size(32)));
+typedef uint64_t v4u64 __attribute__((vector_size(32)));
+typedef int32_t v8i32 __attribute__((vector_size(32)));
+typedef int32_t v4i32 __attribute__((vector_size(16)));
+typedef uint32_t v8u32 __attribute__((vector_size(32)));
+typedef uint16_t v8u16 __attribute__((vector_size(16)));
+typedef float v8f __attribute__((vector_size(32)));
+static inline v32u8 ld32(const uint8_t *p) { v32u8 v; __builtin_memcpy(&v, p, 32); return v; }
+/* 8 halves → 8 floats (exact): F16C's vcvtph2ps where the CPU has it, else f16_to_f32 lane by lane */
+static inline v8f ld8h(const uint8_t *p) {
+#if defined(__F16C__)
+    return (v8f)_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(const void *)p));
+#elif defined(NN_NEON)
+    const float32x4_t lo = vcvt_f32_f16(vreinterpret_f16_u8(vld1_u8(p))),
+                      hi = vcvt_f32_f16(vreinterpret_f16_u8(vld1_u8(p + 8)));
+    v8f f;
+    __builtin_memcpy(&f, &lo, 16);
+    __builtin_memcpy((uint8_t *)&f + 16, &hi, 16);
+    return f;
+#else
+    v8f f;
+    for (int i = 0; i < 8; i++) f[i] = h2f(p, i);
+    return f;
+#endif
+}
+/* 8 bf16 → 8 floats (exact: each value's bits moved up 16) */
+static inline v8f ld8b(const uint8_t *p) {
+    v8u16 h;
+    __builtin_memcpy(&h, p, 16);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    h = (h >> 8) | (h << 8);
+#endif
+    return (v8f)(__builtin_convertvector(h, v8u32) << 16);
+}
+/* 16 lanes (plan 7.3): one register of AVX-512 where the CPU has it — the width ggml's float dots use — else the
+ * compiler's two of 8 (four of 4); the same lanes either way, so the same floats, and on AVX-512 half the
+ * instructions a row (measured on BF16: 1.05× ggml's time with two vectors of 8 and the lanes reduced through
+ * memory, 0.95× with these). */
+typedef float v16f __attribute__((vector_size(64)));
+typedef float v4f __attribute__((vector_size(16)));
+typedef uint16_t v16u16 __attribute__((vector_size(32)));
+static inline v16f ld16f(const float *p) { v16f v; __builtin_memcpy(&v, p, 64); return v; }
+static inline v8f lo8(v16f v) { v8f h; __builtin_memcpy(&h, &v, 32); return h; }
+static inline v8f hi8(v16f v) { v8f h; __builtin_memcpy(&h, (const char *)&v + 32, 32); return h; }
+/* 16 halves → 16 floats (exact) */
+static inline v16f ld16h(const uint8_t *p) {
+#if defined(__AVX512F__)
+    return (v16f)_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)p));
+#else
+    const v8f lo = ld8h(p), hi = ld8h(p + 16);
+    v16f v;
+    __builtin_memcpy(&v, &lo, 32);
+    __builtin_memcpy((char *)&v + 32, &hi, 32);
+    return v;
+#endif
+}
+/* the first n (0 … 15) floats / halves at p as a vector, the other lanes 0, nothing past them read (tinyBLAS's
+ * load_partial) */
+static inline v16f ld16f_part(const uint8_t *p, int n) {
+#if defined(__AVX512F__)
+    return (v16f)_mm512_maskz_loadu_ps((__mmask16)((1u << n) - 1u), (const void *)p);
+#else
+    float b[16] = { 0 };
+    __builtin_memcpy(b, p, 4 * (size_t)n);
+    return ld16f(b);
+#endif
+}
+static inline v16f ld16h_part(const uint8_t *p, int n) {
+#if defined(__AVX512F__)
+    return (v16f)_mm512_cvtph_ps(_mm256_maskz_loadu_epi16((__mmask16)((1u << n) - 1u), (const void *)p));
+#else
+    uint8_t b[32] = { 0 };
+    __builtin_memcpy(b, p, 2 * (size_t)n);
+    return ld16h(b);
+#endif
+}
+/* 16 bf16 → 16 floats (exact) */
+static inline v16f ld16b(const uint8_t *p) {
+    v16u16 h;
+    __builtin_memcpy(&h, p, 32);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    h = (h >> 8) | (h << 8);
+#endif
+    return (v16f)(__builtin_convertvector(h, v16u32) << 16);
+}
+static inline v16f ld16b_part(const uint8_t *p, int n) {
+    uint8_t b[32] = { 0 };
+    __builtin_memcpy(b, p, 2 * (size_t)n);
+    return ld16b(b);
+}
+/* c + a·b lane by lane, one rounding each (vector fused multiply-adds, or libm's fmaf where the CPU has none) */
+static inline v16f fma16(v16f a, v16f b, v16f c) {
+#if defined(__AVX512F__)
+    return (v16f)_mm512_fmadd_ps((__m512)a, (__m512)b, (__m512)c);
+#else
+    v16f r;
+    for (int l = 0; l < 16; l++) r[l] = FMA(a[l], b[l], c[l]);
+    return r;
+#endif
+}
+/* reduce16 of a vector, in registers: the same additions, operands in the same order */
+static inline float reduce16v(v16f v) {
+    const v8f h = hi8(v) + lo8(v);
+    v4f a, b;
+    __builtin_memcpy(&a, &h, 16);
+    __builtin_memcpy(&b, (const char *)&h + 16, 16);
+    const v4f q = b + a;
+    return (q[0] + q[2]) + (q[1] + q[3]);
+}
+/* reduce16v of 16 vectors at once (plan 7.4): out[i] = reduce16v(v[i]), the same additions (h = hi8 + lo8, q = h's
+ * high 4 + low 4, (q0 + q2) + (q1 + q3)) done 16 lanes at a time: AVX-512's shuffles put the halves, then the
+ * quarters, then the pairs of two vectors side by side in one register before each addition. A tile of 4 × 4 dots
+ * ends with one of these instead of 16 reductions of one vector each. */
+static inline void reduce16x16(const v16f *v, float *out) {
+#if defined(__AVX512F__)
+    __m512 X[8], Y[4], W[2];
+    for (int p = 0; p < 8; p++) {   /* [h of v 2p | h of v 2p+1], 8 each */
+        const __m512 a = (__m512)v[2 * p], b = (__m512)v[2 * p + 1];
+        X[p] = _mm512_add_ps(_mm512_shuffle_f32x4(a, b, 0xEE), _mm512_shuffle_f32x4(a, b, 0x44));
+    }
+    for (int p = 0; p < 4; p++)     /* [q of v 4p | 4p+1 | 4p+2 | 4p+3], 4 each */
+        Y[p] = _mm512_add_ps(_mm512_shuffle_f32x4(X[2 * p], X[2 * p + 1], 0xDD),
+                             _mm512_shuffle_f32x4(X[2 * p], X[2 * p + 1], 0x88));
+    for (int p = 0; p < 2; p++)     /* per 128-bit lane L: [Y 2p's q0 + q2, its q1 + q3, Y 2p+1's q0 + q2, q1 + q3] */
+        W[p] = _mm512_add_ps(_mm512_shuffle_ps(Y[2 * p], Y[2 * p + 1], 0x44), _mm512_shuffle_ps(Y[2 * p], Y[2 * p + 1], 0xEE));
+    /* per 128-bit lane L: the sums of vectors 4·0 + L, 4·1 + L, 4·2 + L, 4·3 + L */
+    const __m512 R = _mm512_add_ps(_mm512_shuffle_ps(W[0], W[1], 0x88), _mm512_shuffle_ps(W[0], W[1], 0xDD));
+    float r[16];
+    _mm512_storeu_ps(r, R);
+    for (int L = 0; L < 4; L++) for (int p = 0; p < 4; p++) out[4 * p + L] = r[4 * L + p];
+#else
+    for (int i = 0; i < 16; i++) out[i] = reduce16v(v[i]);
+#endif
 }
 
+/* ── the float dots ─────────────────────────────────────────────────────────────────────────────────────────────────
+ * ggml's lanes held as vectors of 16 (plan 7.2b: in registers, where arrays of floats were loaded and stored on every
+ * step; plan 7.3: 16 lanes, ggml's own registers): lane j of ggml's 64 (four AVX-512 registers of 16) is lane j % 16
+ * of vector j / 16, so each lane gets the same fused multiply-adds in the same order, and the sums at the end add the
+ * same lanes in ggml's order. */
+
+/* 64 lanes of FMA (4 vectors of 16) → one float, as GGML_F32x16_REDUCE adds its four vectors: (0 + 2) + (1 + 3),
+ * then reduce16 (attention's vt_lanes stops after the first step, to reduce 16 outputs at once) */
+static inline float reduce64v(v16f s0, v16f s1, v16f s2, v16f s3) { return reduce16v((s0 + s2) + (s1 + s3)); }
+/* Value i of a row as a float (xf_at, h2f, b2f) and values i … i+15 as a vector (xf16, xh16, xb16), for a row of
+ * floats, of halves or of bf16 */
+static inline float xf_at(const float *x, int i) { return x[i]; }
+static inline v16f xf16(const float *x, int i) { return ld16f(x + i); }
+static inline v16f xh16(const uint8_t *x, int i) { return ld16h(x + 2 * i); }
+static inline v16f xb16(const uint8_t *x, int i) { return ld16b(x + 2 * i); }
+
+/* The 64 lanes as 4 named vectors, so they stay in registers. LANES64(X16, x, W16, w, i): one step of 64 at value i,
+ * X16(x, i) · W16(w, i) 16 values at a time. (Attention's V·p, whose masked positions end the lanes early, keeps its
+ * lanes its own way: vt_lanes.) */
+#define LANES64_INIT v16f s0 = { 0 }, s1 = { 0 }, s2 = { 0 }, s3 = { 0 }
+#define LANES64(X16, x, W16, w, i)                                                                                  \
+    do {                                                                                                            \
+        s0 = fma16(X16(x, (i)), W16(w, (i)), s0); s1 = fma16(X16(x, (i) + 16), W16(w, (i) + 16), s1);               \
+        s2 = fma16(X16(x, (i) + 32), W16(w, (i) + 32), s2); s3 = fma16(X16(x, (i) + 48), W16(w, (i) + 48), s3);     \
+    } while (0)
+
 /* ggml_vec_dot_f32 (AVX-512): 64 values a step in 4 x 16 FMA lanes, reduced; then the rest in order, in a float —
- * GCC compiled that loop as products rounded and added, except the last (rest mod 4), which it fused. The loop runs
- * over npad ≥ n values: those past n are zeros (attention's masked positions), which change no sum but decide where
- * the steps of 64 end and the rest begins. */
-static float dot_f32_pad(const float *x, const float *w, int n, int npad) {
-    const int np = npad & ~63;
+ * GCC compiled that loop as products rounded and added, except the last (rest mod 4), which it fused. */
+static float dot_f32f(const float *x, const float *w, int n) {
+    const int np = n & ~63;
     float acc = 0.0f;
     if (np > 0) {
-        float s[64];
-        for (int j = 0; j < 64; j++) s[j] = 0.0f;
-        const int lim = np < n ? np : n;
-        for (int i = 0; i < lim; i += 64) {
-            const int m = lim - i < 64 ? lim - i : 64;
-            for (int j = 0; j < m; j++) s[j] = FMA(x[i + j], w[i + j], s[j]);
-        }
-        acc = reduce64(s);
+        LANES64_INIT;
+        for (int i = 0; i < np; i += 64) LANES64(xf16, x, xf16, w, i);
+        acc = reduce64v(s0, s1, s2, s3);
     }
-    const int fused = npad - ((npad - np) & 3);
-    for (int i = np; i < n && i < fused; i++) acc = acc + x[i] * w[i];
+    const int fused = n - ((n - np) & 3);
+    for (int i = np; i < fused; i++) acc = acc + x[i] * w[i];
     for (int i = fused; i < n; i++) acc = FMA(x[i], w[i], acc);
     return acc;
 }
 
 /* ggml_vec_dot_f16 (AVX-512 without FP16 arithmetic): the halves made floats, 64 a step in 4 x 16 FMA lanes, reduced
- * into a double; the rest, each product a float, added in the double; npad as for dot_f32_pad */
-static float dot_f16_pad(const uint8_t *x, const uint8_t *w, int n, int npad) {
-    const int np = npad & ~63;
-    double acc = 0.0;
-    if (np > 0) {
-        float s[64];
-        for (int j = 0; j < 64; j++) s[j] = 0.0f;
-        const int lim = np < n ? np : n;
-        for (int i = 0; i < lim; i += 64) {
-            const int m = lim - i < 64 ? lim - i : 64;
-            for (int j = 0; j < m; j++) s[j] = FMA(h2f(x, i + j), h2f(w, i + j), s[j]);
-        }
-        acc = (double)reduce64(s);
+ * into a double; the rest, each product a float, added in the double. Written once for an input of halves (dot_f16h)
+ * and once for an input already made floats (dot_hf: fp16 → fp32 is exact, so a row converted once gives the same
+ * floats as converting it again for every weight row — plan 7.2). */
+#define DOT_F16(NAME, XT, XAT, X16)                                                                                 \
+    static float NAME(const XT *x, const uint8_t *w, int n) {                                                       \
+        const int np = n & ~63;                                                                                     \
+        double acc = 0.0;                                                                                           \
+        if (np > 0) {                                                                                               \
+            LANES64_INIT;                                                                                           \
+            for (int i = 0; i < np; i += 64) LANES64(X16, x, xh16, w, i);                                           \
+            acc = (double)reduce64v(s0, s1, s2, s3);                                                                \
+        }                                                                                                           \
+        for (int i = np; i < n; i++) acc += (double)(XAT(x, i) * h2f(w, i));                                        \
+        return (float)acc;                                                                                          \
     }
-    for (int i = np; i < n; i++) acc += (double)(h2f(x, i) * h2f(w, i));
-    return (float)acc;
-}
+DOT_F16(dot_f16h, uint8_t, h2f, xh16)
+DOT_F16(dot_hf, float, xf_at, xf16)
+
+/* An input of halves (f16_row; bf16_row the same of bf16) made floats once, on the stack, when it is at most F16_STACK
+ * values (32 KB): else NULL, read as it is. LD8: 8 values as floats; AT(x, i): value i. */
+#define F16_STACK 8192
+#define HALF_ROW(NAME, LD8, AT)                                                                                     \
+    static inline const float *NAME(const uint8_t *x, int n, float *buf) {                                          \
+        if (n > F16_STACK) return NULL;                                                                             \
+        int i = 0;                                                                                                  \
+        for (; i + 8 <= n; i += 8) { const v8f v = LD8(x + 2 * i); __builtin_memcpy(buf + i, &v, 32); }             \
+        for (; i < n; i++) buf[i] = AT(x, i);                                                                       \
+        return buf;                                                                                                 \
+    }
+HALF_ROW(f16_row, ld8h, h2f)
+HALF_ROW(bf16_row, ld8b, b2f)
 
 static float dot_f32(const uint8_t *xb, const uint8_t *wb, int n) {
-    return dot_f32_pad((const float *)xb, (const float *)wb, n, n);
+    return dot_f32f((const float *)xb, (const float *)wb, n);
 }
-
-static float dot_f16(const uint8_t *xb, const uint8_t *wb, int n) { return dot_f16_pad(xb, wb, n, n); }
 
 /* ggml_vec_dot_bf16 (AVX512F without BF16 dots): 32 a step in 2 x 16 lanes (GCC fused the code's multiply and add),
- * each reduced and added to a double, the first then the second; the rest as products of floats added in the double */
-static float dot_bf16(const uint8_t *x, const uint8_t *w, int n) {
-    float c1[16], c2[16];
-    for (int l = 0; l < 16; l++) c1[l] = c2[l] = 0.0f;
-    int i = 0;
-    for (; i + 32 <= n; i += 32)
-        for (int l = 0; l < 16; l++) {
-            c1[l] = FMA(b2f(x, i + l), b2f(w, i + l), c1[l]);
-            c2[l] = FMA(b2f(x, i + 16 + l), b2f(w, i + 16 + l), c2[l]);
-        }
-    double acc = 0.0;
-    acc += (double)reduce16(c1);
-    acc += (double)reduce16(c2);
-    for (; i < n; i++) acc += (double)(b2f(x, i) * b2f(w, i));
-    return (float)acc;
+ * each reduced and added to a double, the first then the second; the rest as products of floats added in the double.
+ * Written once for an input of bf16 (dot_bf16) and once for an input already made floats (dot_bxf: bf16 → fp32 is
+ * exact, as for dot_hf). The 2 x 16 lanes as 2 named vectors (registers, as LANES64): c1, c2. */
+#define DOT_BF16(NAME, XT, XAT, X16)                                                                                \
+    static float NAME(const XT *x, const uint8_t *w, int n) {                                                       \
+        v16f c1 = { 0 }, c2 = { 0 };                                                                                \
+        int i = 0;                                                                                                  \
+        for (; i + 32 <= n; i += 32) {                                                                              \
+            c1 = fma16(X16(x, i), xb16(w, i), c1);                                                                  \
+            c2 = fma16(X16(x, i + 16), xb16(w, i + 16), c2);                                                        \
+        }                                                                                                           \
+        double acc = 0.0;                                                                                           \
+        acc += (double)reduce16v(c1);                                                                               \
+        acc += (double)reduce16v(c2);                                                                               \
+        for (; i < n; i++) acc += (double)(XAT(x, i) * b2f(w, i));                                                  \
+        return (float)acc;                                                                                          \
+    }
+DOT_BF16(dot_bf16, uint8_t, b2f, xb16)
+DOT_BF16(dot_bxf, float, xf_at, xf16)
+
+/* ── the integer dots of the quantised types ───────────────────────────────────────────────────────────────────────
+ * The integer sums of 32 values in ggml's 8 AVX2 lanes: lane l = a[4l]·b[4l] + … + a[4l+3]·b[4l+3] — a the weights'
+ * values (int8, or 0..63), b the input's (Q8_0 / Q8_K: −127..127, never −128). Integer sums are exact, so they are
+ * taken in whatever order is fastest.
+ * - AVX2: ggml's own mul_sum_i8_pairs — |a| times b with a's sign (sign), pairs to int16 (maddubs), pairs of those to
+ *   int32 (madd). maddubs saturates only for a pair of −128 weights against a pair of −128 inputs (2·128·128), and
+ *   the input is never −128: exact. With AVX-512 VNNI (or AVX-VNNI), as ggml's mul_sum_us8_pairs_float there: the
+ *   four products of a lane summed into an int32 by one dpbusd, which never saturates.
+ * - Else: the 32 products as int16, then each pair (the two int16 halves of an int32, sign-extended: the sum is the
+ *   same on either byte order), then each pair of pairs (the halves of an int64). Shifts left are done unsigned (no
+ *   signed overflow). */
+static inline v8i32 ilanes32v(v32i8 va, v32i8 vb) {
+#if defined(__AVX2__)
+    const __m256i a = (__m256i)va, b = (__m256i)vb;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    return (v8i32)_mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_sign_epi8(a, a), _mm256_sign_epi8(b, a));
+#elif defined(__AVXVNNI__)
+    return (v8i32)_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), _mm256_sign_epi8(a, a), _mm256_sign_epi8(b, a));
+#else
+    const __m256i p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(a, a), _mm256_sign_epi8(b, a));
+    return (v8i32)_mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+#endif
+#elif defined(NN_NEON)
+    /* (sdot where the CPU has it: lane l the 4 products of bytes 4l … 4l+3; else the products as int16 (smull, never
+     * above 2^14 in size), pairs (saddlp), pairs of pairs (addp)) */
+    int8x16_t a[2], b[2];
+    int32x4_t r[2];
+    __builtin_memcpy(a, &va, 32);
+    __builtin_memcpy(b, &vb, 32);
+    for (int h = 0; h < 2; h++) {
+#if defined(__ARM_FEATURE_DOTPROD)
+        r[h] = vdotq_s32(vdupq_n_s32(0), a[h], b[h]);
+#else
+        r[h] = vpaddq_s32(vpaddlq_s16(vmull_s8(vget_low_s8(a[h]), vget_low_s8(b[h]))),
+                          vpaddlq_s16(vmull_high_s8(a[h], b[h])));
+#endif
+    }
+    v8i32 o;
+    __builtin_memcpy(&o, r, 32);
+    return o;
+#else
+    const v32i16 p = __builtin_convertvector(va, v32i16) * __builtin_convertvector(vb, v32i16);
+    const v16i32 h = (v16i32)p;
+    const v16i32 s2 = ((v16i32)((v16u32)h << 16) >> 16) + (h >> 16);
+    const v8i64 h2 = (v8i64)s2;
+    return __builtin_convertvector(((v8i64)((v8u64)h2 << 32) >> 32) + (h2 >> 32), v8i32);
+#endif
+}
+static inline int ilanes_sum(v8i32 v) { return ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7])); }
+
+/* ggml's 8 float lanes of a quantised dot. lanes8_fma adds d · (a block's 8 integer lane sums) to each lane by FMA;
+ * lanes8_sum is quants.c's hsum_float_8 ("hsum8": ((a4 + a0) + (a6 + a2)) + ((a5 + a1) + (a7 + a3))), in registers.
+ * FMA lane by lane on vector operands is lowered to one vector fused multiply-add (or to libm's fmaf where the CPU has
+ * none: still one rounding). */
+typedef struct { v8f v; } lanes8;
+static inline void lanes8_fma(lanes8 *acc, float d, v8i32 q) {
+    const v8f qf = __builtin_convertvector(q, v8f);
+    v8f r;
+    for (int l = 0; l < 8; l++) r[l] = FMA(d, qf[l], acc->v[l]);
+    acc->v = r;
+}
+static inline float lanes8_sum(const lanes8 *acc) {   /* (hsum8's additions, in registers) */
+    v4f lo, hi;
+    __builtin_memcpy(&lo, &acc->v, 16);
+    __builtin_memcpy(&hi, (const char *)&acc->v + 16, 16);
+    const v4f s = hi + lo;
+    return (s[0] + s[2]) + (s[1] + s[3]);
 }
 
-/* weights Q8_0, input Q8_0 (ggml_vec_dot_q8_0_q8_0, AVX2): per block d = dw·dx; 8 float lanes, lane l the integer sum
- * of values 4l … 4l+3, accumulated by FMA; hsum8 */
-static float dot_q8_0(const uint8_t *x, const uint8_t *w, int n) {
-    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    for (int b = 0; b < n / QK8_0; b++, x += Q8_0_BYTES, w += Q8_0_BYTES) {
-        const int8_t *qx = (const int8_t *)(x + 2), *qw = (const int8_t *)(w + 2);
-        const float d = nn_f16_to_f32(rd16(w)) * nn_f16_to_f32(rd16(x));
-        for (int l = 0; l < 8; l++) {
-            const int q = qw[4 * l] * qx[4 * l] + qw[4 * l + 1] * qx[4 * l + 1] + qw[4 * l + 2] * qx[4 * l + 2]
-                        + qw[4 * l + 3] * qx[4 * l + 3];
-            acc[l] = FMA(d, (float)q, acc[l]);
-        }
-    }
-    return hsum8(acc);
-}
+/* A Q8_0 weight block's 32 values (int8, after its fp16 scale) */
+static inline v32i8 q8_0_values(const uint8_t *w) { return (v32i8)ld32(w + 2); }
 
-/* weights Q5_0, input Q8_0 (ggml_vec_dot_q5_0_q8_0, AVX2): as Q8_0, the weights' value j (j < 16: qs[j]'s low nibble,
- * else qs[j - 16]'s high nibble; its 5th bit qh bit j) minus 16 */
-static float dot_q5_0(const uint8_t *x, const uint8_t *w, int n) {
-    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    for (int b = 0; b < n / QK8_0; b++, x += Q8_0_BYTES, w += Q5_0_BYTES) {
-        const int8_t *qx = (const int8_t *)(x + 2);
-        const uint8_t *qs = w + 6;
-        const uint32_t qh = (uint32_t)w[2] | ((uint32_t)w[3] << 8) | ((uint32_t)w[4] << 16) | ((uint32_t)w[5] << 24);
-        int v[QK8_0];
-        for (int j = 0; j < QK8_0 / 2; j++) {
-            v[j] = (int)((qs[j] & 0x0f) | (((qh >> j) & 1u) << 4)) - 16;
-            v[j + 16] = (int)((qs[j] >> 4) | (((qh >> (j + 16)) & 1u) << 4)) - 16;
-        }
-        const float d = nn_f16_to_f32(rd16(w)) * nn_f16_to_f32(rd16(x));
-        for (int l = 0; l < 8; l++) {
-            const int q = v[4 * l] * qx[4 * l] + v[4 * l + 1] * qx[4 * l + 1] + v[4 * l + 2] * qx[4 * l + 2]
-                        + v[4 * l + 3] * qx[4 * l + 3];
-            acc[l] = FMA(d, (float)q, acc[l]);
-        }
-    }
-    return hsum8(acc);
+/* Q5_0's 32 values (−16 … 15) from its 16 bytes of nibbles and 32 high bits, in registers (a 32-byte load would read
+ * past the block; two 16-byte halves joined through memory stall the load): the nibbles as four 64-bit words {q0, q1,
+ * q0 >> 4, q1 >> 4} masked by 15 — a word shifted right by 4 moves each byte's high nibble to its low nibble — and,
+ * where byte j's 5th bit (qh's bit j) is clear, 0xf0 or'ed in: the nibble − 16 as an int8, as ggml does it. Each byte
+ * of qh repeated 8 times, one bit tested per byte. Both the same on either byte order. */
+static inline v32i8 q5_0_values(const uint8_t *w) {
+#if defined(__AVX2__)
+    /* (AVX2: ggml's bytes_from_nibbles_32 and bytes_from_bits_32 — qh read as a little-endian word, as x86 is; each
+     * byte of qh spread over 8 bytes by a shuffle, all other bits set, compared with all ones) */
+    uint32_t qh;
+    __builtin_memcpy(&qh, w + 2, 4);
+    const __m128i t = _mm_loadu_si128((const __m128i *)(const void *)(w + 6));
+    const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(t, 4), t), _mm256_set1_epi8(15));
+    const __m256i spread = _mm256_shuffle_epi8(_mm256_set1_epi32((int)qh),
+        _mm256_setr_epi64x(0, 0x0101010101010101ll, 0x0202020202020202ll, 0x0303030303030303ll));
+    const __m256i set = _mm256_cmpeq_epi8(_mm256_or_si256(spread, _mm256_set1_epi64x(0x7fbfdfeff7fbfdfell)),
+                                          _mm256_set1_epi64x(-1));
+    return (v32i8)_mm256_or_si256(nib, _mm256_andnot_si256(set, _mm256_set1_epi8((char)0xf0)));
+#else
+    uint64_t q0, q1;
+    __builtin_memcpy(&q0, w + 6, 8);
+    __builtin_memcpy(&q1, w + 14, 8);
+    const v4u64 nib = { q0, q1, q0 >> 4, q1 >> 4 };
+    v4u64 rep = { w[2], w[3], w[4], w[5] };
+    rep |= rep << 8;
+    rep |= rep << 16;
+    rep |= rep << 32;
+    const v32u8 m = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+                      1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const v32i8 clear = ((v32u8)rep & m) == 0;   /* (a typed mask: the comparison rule, under "vectors") */
+    return (v32i8)(((v32u8)nib & 15) | ((v32u8)clear & 0xf0));
+#endif
+}
+/* Q4_0's 32 values (−8 … 7) from its 16 bytes of nibbles (after its fp16 scale): q5_0_values' nibbles, minus 8 (AVX2:
+ * ggml's bytes_from_nibbles_32 and sub_epi8 of 8) */
+static inline v32i8 q4_0_values(const uint8_t *w) {
+#if defined(__AVX2__)
+    const __m128i t = _mm_loadu_si128((const __m128i *)(const void *)(w + 2));
+    const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(t, 4), t), _mm256_set1_epi8(15));
+    return (v32i8)_mm256_sub_epi8(nib, _mm256_set1_epi8(8));
+#else
+    uint64_t q0, q1;
+    __builtin_memcpy(&q0, w + 2, 8);
+    __builtin_memcpy(&q1, w + 10, 8);
+    const v4u64 nib = { q0, q1, q0 >> 4, q1 >> 4 };
+    return (v32i8)((v32u8)nib & 15) - 8;
+#endif
 }
 
 /* Q4_K's 6-bit scale and min of group j (0..7) from its 12 bytes (ggml's get_scale_min_k4). */
@@ -345,43 +1101,102 @@ static inline void scale_min_k4(int j, const uint8_t *q, int *sc, int *m) {
 }
 
 static inline float q8k_d(const uint8_t *x) { float d; __builtin_memcpy(&d, x, 4); return d; }
+/* Q8_K's sum of its 16 values 16j … 16j + 15 */
 static inline int q8k_bsum(const uint8_t *x, int j) { return (int16_t)rd16(x + 4 + QK_K + 2 * j); }
 
-/* Q4_K's value e (0..255) of a block: each 64 values are 32 bytes, the low nibbles values 64k … 64k+31 (group 2k),
- * the high nibbles the next 32 (group 2k+1) */
-static inline int q4k_value(const uint8_t *qs, int e) {
-    const uint8_t b = qs[32 * (e / 64) + (e % 32)];
-    return (e % 64) < 32 ? (b & 0x0f) : (b >> 4);
+/* A Q4_K or Q5_K block's 8 scales and mins (the same 12 bytes, from w + 4), for q4k_pairs and q5k_block. */
+#if defined(__AVX2__)
+/* ggml's own code: the 12 bytes unpacked as four words (its utmp). Returns the scales, int16 0-7 in each half; *mins:
+ * the mins times the input's group sums (each two of Q8_K's sums of 16), by one madd — lane k = min(2k)·sum(2k) +
+ * min(2k+1)·sum(2k+1) */
+static inline __m256i k4_scales_mins(const uint8_t *w, const uint8_t *x, __m128i *mins) {
+    uint32_t u[4];
+    __builtin_memcpy(u, w + 4, 12);
+    u[3] = ((u[2] >> 4) & 0x0f0f0f0fu) | (((u[1] >> 6) & 0x03030303u) << 4);
+    const uint32_t a = u[1] & 0x3f3f3f3fu;
+    u[1] = (u[2] & 0x0f0f0f0fu) | (((u[0] >> 6) & 0x03030303u) << 4);
+    u[2] = a;
+    u[0] &= 0x3f3f3f3fu;
+    /* (int16: scales 0-7, then mins 0-7) */
+    const __m256i ms = _mm256_cvtepu8_epi16(_mm_set_epi32((int)u[3], (int)u[2], (int)u[1], (int)u[0]));
+    const __m256i bs = _mm256_loadu_si256((const __m256i *)(const void *)(x + 4 + QK_K));
+    const __m128i gsum = _mm_hadd_epi16(_mm256_castsi256_si128(bs), _mm256_extracti128_si256(bs, 1));
+    *mins = _mm_madd_epi16(_mm256_extracti128_si256(ms, 1), gsum);
+    const __m128i sc = _mm256_castsi256_si128(ms);
+    return _mm256_set_m128i(sc, sc);
+}
+/* group g's scale in every int16: its two bytes, 2g and 2g + 1, picked by the shuffle */
+static inline __m256i k4_scale(__m256i scales, int g) {
+    return _mm256_shuffle_epi8(scales, _mm256_set1_epi16((short)(((2 * g + 1) << 8) | (2 * g))));
+}
+#else
+static inline void k4_scales(const uint8_t *w, int *sc, int *mn) {
+    for (int g = 0; g < 8; g++) scale_min_k4(g, w + 4, &sc[g], &mn[g]);
 }
 
-/* weights Q4_K, input Q8_K (ggml_vec_dot_q4_K_q8_K, AVX2): per block d = dy·d, dmin = −dy·dmin; 8 float lanes, lane l
- * the integer sum over the 8 groups of scale · (values 4l … 4l+3 of the group, times the input's); 4 lanes for the
- * mins, lane m = min(2m)·sum(2m) + min(2m+1)·sum(2m+1) (a group's input sum: two of Q8_K's sums of 16); both by FMA;
- * hsum8 of the first plus (0 + 2) + (1 + 3) of the second */
-static float dot_q4_k(const uint8_t *x, const uint8_t *w, int n) {
-    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, accm[4] = { 0, 0, 0, 0 };
-    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q4_K_BYTES) {
-        const uint8_t *qs = w + 16;
-        const int8_t *q8 = (const int8_t *)(x + 4);
-        const float dy = q8k_d(x);
-        const float d = dy * nn_f16_to_f32(rd16(w)), dmin = -dy * nn_f16_to_f32(rd16(w + 2));
-        int sc[8], mn[8];
-        for (int g = 0; g < 8; g++) scale_min_k4(g, w + 4, &sc[g], &mn[g]);
-        for (int m = 0; m < 4; m++) {
-            const int prod = mn[2 * m] * (q8k_bsum(x, 4 * m) + q8k_bsum(x, 4 * m + 1))
-                           + mn[2 * m + 1] * (q8k_bsum(x, 4 * m + 2) + q8k_bsum(x, 4 * m + 3));
-            accm[m] = FMA(dmin, (float)prod, accm[m]);
-        }
-        int lane[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-        for (int g = 0; g < 8; g++)
-            for (int l = 0; l < 8; l++) {
-                int s = 0;
-                for (int k = 0; k < 4; k++) s += q4k_value(qs, 32 * g + 4 * l + k) * q8[32 * g + 4 * l + k];
-                lane[l] += sc[g] * s;
-            }
-        for (int l = 0; l < 8; l++) acc[l] = FMA(d, (float)lane[l], acc[l]);
+/* A Q4_K block's groups 2k and 2k+1 against the input's values 64k … 64k+63: scale · lanes of each (ilanes32v), added.
+ * The 64 values are 32 bytes, the low nibbles group 2k, the high nibbles group 2k+1. */
+static inline v8i32 q4k_pair(const uint8_t *qs, const uint8_t *q8, const int *sc, int k) {
+    const v32u8 q = ld32(qs + 32 * k);
+    return ilanes32v((v32i8)(q & 15), (v32i8)ld32(q8 + 64 * k)) * sc[2 * k]
+         + ilanes32v((v32i8)(q >> 4), (v32i8)ld32(q8 + 64 * k + 32)) * sc[2 * k + 1];
+}
+#endif
+
+/* One Q4_K block against one Q8_K block, its exact integers by pairs of groups: pk[k] (k = 0..3) in 8 lanes, lane l =
+ * scale(2k)·(values 4l … 4l+3 of group 2k, times the input's) + scale(2k+1)·(the same of group 2k+1), and the mins' 4
+ * lanes, lane k = min(2k)·sum(2k) + min(2k+1)·sum(2k+1) (a group's input sum: two of Q8_K's sums of 16). AVX2 (plan
+ * 7.2b): ggml's own code — the scales and the mins' lanes by k4_scales_mins, the nibbles times the input by maddubs
+ * (values 0..15: no sign trick, no saturation), each lane pair times its group's scale by madd. */
+static inline void q4k_pairs(const uint8_t *w, const uint8_t *x, v8i32 *pk, v4i32 *mins) {
+#if defined(__AVX2__)
+    __m128i mprod;
+    const __m256i scales = k4_scales_mins(w, x, &mprod);
+    *mins = (v4i32)mprod;
+    const __m256i m4 = _mm256_set1_epi8(15);
+    for (int k = 0; k < 4; k++) {
+        const __m256i sl = k4_scale(scales, 2 * k), sh = k4_scale(scales, 2 * k + 1);
+        const __m256i q4 = _mm256_loadu_si256((const __m256i *)(const void *)(w + 16 + 32 * k));
+        const __m256i lo = _mm256_and_si256(q4, m4), hi = _mm256_and_si256(_mm256_srli_epi16(q4, 4), m4);
+        const __m256i pl = _mm256_madd_epi16(sl, _mm256_maddubs_epi16(lo,
+                               _mm256_loadu_si256((const __m256i *)(const void *)(x + 4 + 64 * k))));
+        const __m256i ph = _mm256_madd_epi16(sh, _mm256_maddubs_epi16(hi,
+                               _mm256_loadu_si256((const __m256i *)(const void *)(x + 4 + 64 * k + 32))));
+        pk[k] = (v8i32)_mm256_add_epi32(pl, ph);
     }
-    return hsum8(acc) + ((accm[0] + accm[2]) + (accm[1] + accm[3]));
+#else
+    int sc[8], mn[8];
+    k4_scales(w, sc, mn);
+    v4i32 m;
+    for (int i = 0; i < 4; i++)
+        m[i] = mn[2 * i] * (q8k_bsum(x, 4 * i) + q8k_bsum(x, 4 * i + 1))
+             + mn[2 * i + 1] * (q8k_bsum(x, 4 * i + 2) + q8k_bsum(x, 4 * i + 3));
+    *mins = m;
+    for (int k = 0; k < 4; k++) pk[k] = q4k_pair(w + 16, x + 4, sc, k);
+#endif
+}
+/* the block's 8 lanes over all its groups (ggml_vec_dot_q4_K_q8_K's), and its mins' lanes */
+static inline v8i32 q4k_block(const uint8_t *w, const uint8_t *x, v4i32 *mins) {
+    v8i32 pk[4];
+    q4k_pairs(w, x, pk, mins);
+    return (pk[0] + pk[1]) + (pk[2] + pk[3]);
+}
+
+/* weights Q4_K, input Q8_K (ggml_vec_dot_q4_K_q8_K, AVX2): per block d = dy·d, dmin = −dy·dmin; 8 float lanes, each the
+ * block's integer lane (q4k_block); 4 lanes for its mins; both by FMA; hsum8 of the first plus (0 + 2) + (1 + 3) of
+ * the second */
+static float dot_q4_k(const uint8_t *x, const uint8_t *w, int n) {
+    lanes8 acc = { 0 };
+    float accm[4] = { 0, 0, 0, 0 };
+    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q4_K_BYTES) {
+        const float dy = q8k_d(x);
+        const float d = dy * f16s(w), dmin = -dy * f16s(w + 2);
+        v4i32 mins;
+        const v8i32 lane = q4k_block(w, x, &mins);
+        for (int m = 0; m < 4; m++) accm[m] = FMA(dmin, (float)mins[m], accm[m]);
+        lanes8_fma(&acc, d, lane);
+    }
+    return lanes8_sum(&acc) + ((accm[0] + accm[2]) + (accm[1] + accm[3]));
 }
 
 /* weights Q4_K repacked 8 rows at a time — what llama.cpp runs for a Q4_K matmul weight whose row count is a multiple
@@ -391,230 +1206,1200 @@ static float dot_q4_k(const uint8_t *x, const uint8_t *w, int n) {
  * rows at a time, AVX-512 and AVX2 alike) one pair of groups (per = 2). The gemm reads its input from
  * ggml_quantize_mat_q8_K_4x8, which differs from quantize_row_q8_K only when +amax and −amax are both in a block: it
  * takes the positive one where the row quantiser takes the first. That negates q, d and the sums exactly (nearest even
- * is symmetric), and every product here has one factor from q or the sums and one from d: the floats are the same. */
-static inline float q4_kx8_dot(const uint8_t *x, const uint8_t *w, int n, int per) {
-    float acc = 0.0f, accm = 0.0f;
-    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q4_K_BYTES) {
-        const uint8_t *qs = w + 16;
-        const int8_t *q8 = (const int8_t *)(x + 4);
-        const float dy = q8k_d(x);
-        const float dd = nn_f16_to_f32(rd16(w)) * dy, dm = nn_f16_to_f32(rd16(w + 2)) * dy;
-        for (int g0 = 0; g0 < 8; g0 += per) {
-            int isum = 0, imin = 0;
-            for (int g = g0; g < g0 + per; g++) {
-                int sc, m, dot = 0;
-                scale_min_k4(g, w + 4, &sc, &m);
-                for (int e = 32 * g; e < 32 * g + 32; e++) dot += q4k_value(qs, e) * q8[e];
-                isum += sc * dot;
-                imin += m * (q8k_bsum(x, 2 * g) + q8k_bsum(x, 2 * g + 1));
-            }
-            acc = FMA((float)isum, dd, acc);
-            accm = FMA((float)imin, dm, accm);
+ * is symmetric), and every product here has one factor from q or the sums and one from d: the floats are the same.
+ * (The gemm: the K-quant tiles, below; the gemv: q4_kx8_gemv8.) */
+
+/* 8 fp16 → 8 floats (exact): F16C's vcvtph2ps where the CPU has it, else f16_to_f32 lane by lane */
+static inline v8f f16x8(const uint16_t *h) {
+#if defined(__F16C__)
+    return (v8f)_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(const void *)h));
+#elif defined(NN_NEON)
+    return ld8h((const uint8_t *)h);
+#else
+    v8f f;
+    for (int i = 0; i < 8; i++) f[i] = f16_to_f32(h[i]);
+    return f;
+#endif
+}
+
+/* The gemv (per = 8: a whole block per FMA) for 8 weight rows at once (plan 7.2b: what ggml's repacked gemv gains from
+ * its layout, without repacking): per block, each row's integers from q4k_block — isum the sum of its lanes, imin of
+ * its mins (exact, so any grouping gives them) — and the floats of row r in lane r, each lane exactly one row's
+ * operations: dd = d·dy, dm = dmin·dy, acc = FMA(isum, dd, acc), accm = FMA(imin, dm, accm), out = acc − accm.
+ * w: the first row; wrow: the bytes of a row.
+ * (It reads each row straight through, GEMV8_CHUNK blocks at a time — the integers into small arrays — then
+ * takes the chunk's floats block by block: 8 rows read side by side in blocks of 144 bytes defeat the hardware's
+ * prefetch, and weights come from memory)
+ * GEMV8_FN(NAME, WBYTES, DOFF, INTS) defines NAME_gemv8 for weight blocks of WBYTES bytes with fp16 d and dmin at
+ * DOFF and DOFF + 2; INTS sets isum[b][r] and imin[b][r] from weight block wr and input block xb (Q2_K's: q2_kx8_gemv8,
+ * after q2k_lanes — ggml_gemv_q2_K_8x8_q8_K, a whole block per FMA too). */
+#define GEMV8_CHUNK 16
+#define GEMV8_FN(NAME, WBYTES, DOFF, INTS)                                                                          \
+    static void NAME##_gemv8(const uint8_t *x, const uint8_t *w, size_t wrow, int n, float *out) {                  \
+        v8f acc = { 0 }, accm = { 0 };                                                                              \
+        const int nb = n / QK_K;                                                                                    \
+        for (int b0 = 0; b0 < nb; b0 += GEMV8_CHUNK) {                                                              \
+            const int c = nb - b0 < GEMV8_CHUNK ? nb - b0 : GEMV8_CHUNK;                                            \
+            v8i32 isum[GEMV8_CHUNK], imin[GEMV8_CHUNK];                                                             \
+            uint16_t dh[GEMV8_CHUNK][8], mh[GEMV8_CHUNK][8];                                                        \
+            for (int r = 0; r < 8; r++) {                                                                           \
+                const uint8_t *wr = w + (size_t)r * wrow + (size_t)b0 * (WBYTES), *xb = x + (size_t)b0 * Q8_K_BYTES; \
+                for (int b = 0; b < c; b++, wr += (WBYTES), xb += Q8_K_BYTES) {                                     \
+                    INTS                                                                                            \
+                    dh[b][r] = rd16(wr + (DOFF));                                                                   \
+                    mh[b][r] = rd16(wr + (DOFF) + 2);                                                               \
+                }                                                                                                   \
+            }                                                                                                       \
+            for (int b = 0; b < c; b++) {                                                                           \
+                const float dy = q8k_d(x + (size_t)(b0 + b) * Q8_K_BYTES);                                          \
+                const v8f dd = f16x8(dh[b]) * dy, dm = f16x8(mh[b]) * dy;                                           \
+                const v8f fi = __builtin_convertvector(isum[b], v8f), fm = __builtin_convertvector(imin[b], v8f);   \
+                v8f a, am;                                                                                          \
+                for (int l = 0; l < 8; l++) { a[l] = FMA(fi[l], dd[l], acc[l]); am[l] = FMA(fm[l], dm[l], accm[l]); } \
+                acc = a;                                                                                            \
+                accm = am;                                                                                          \
+            }                                                                                                       \
+        }                                                                                                           \
+        const v8f r = acc - accm;                                                                                   \
+        __builtin_memcpy(out, &r, 32);                                                                              \
+    }
+GEMV8_FN(q4_kx8, Q4_K_BYTES, 0,
+    v4i32 mins;
+    isum[b][r] = ilanes_sum(q4k_block(wr, xb, &mins));
+    imin[b][r] = (mins[0] + mins[1]) + (mins[2] + mins[3]);)
+
+/* A Q6_K block's half h (0, 1): its 4 runs of 32 values, 0..63 */
+static inline void q6k_values(const uint8_t *w, int h, v32u8 v[4]) {
+    const v32u8 ql0 = ld32(w + 64 * h), ql1 = ld32(w + 64 * h + 32), qh = ld32(w + 128 + 32 * h);
+    v[0] = (ql0 & 15) | ((qh & 3) << 4);
+    v[1] = (ql1 & 15) | (((qh >> 2) & 3) << 4);
+    v[2] = (ql0 >> 4) | (((qh >> 4) & 3) << 4);
+    v[3] = (ql1 >> 4) | ((qh >> 6) << 4);
+}
+/* A Q6_K block's 8 integer lanes against a Q8_K block: lane l the sum over the 8 runs of 32 of scale · (values
+ * 4l … 4l+3 of the run, times the input's) — lanes 0-3 take the run's first scale, 4-7 its second — minus
+ * 32·(scale(2l)·sum(2l) + scale(2l+1)·sum(2l+1)) of Q8_K's sums of 16. The values are taken 0..63 (the −32 comes from
+ * the input's sums): each 128 take 64 ql bytes and 32 qh bytes; run k (0..3) of a half is ql[32(k&1) …]'s low (k < 2)
+ * or high nibbles with qh's bits 2k, 2k+1 above them. AVX2 (plan 7.2b): ggml's own code — the values times the input by
+ * maddubs (0..63: no saturation), each lane pair times its scale by madd (the scales picked by a shuffle), the sums'
+ * part by one madd shifted left by 5. */
+static inline v8i32 q6k_lanes(const uint8_t *w, const uint8_t *x) {
+#if defined(__AVX2__)
+    const __m128i sc = _mm_loadu_si128((const __m128i *)(const void *)(w + 192));
+    const __m256i bs = _mm256_loadu_si256((const __m256i *)(const void *)(x + 4 + QK_K));
+    const __m256i m15 = _mm256_set1_epi8(15), m3 = _mm256_set1_epi8(3);
+    __m256i sumi = _mm256_setzero_si256();
+    for (int h = 0; h < 2; h++) {
+        const __m256i ql0 = _mm256_loadu_si256((const __m256i *)(const void *)(w + 64 * h));
+        const __m256i ql1 = _mm256_loadu_si256((const __m256i *)(const void *)(w + 64 * h + 32));
+        const __m256i qh = _mm256_loadu_si256((const __m256i *)(const void *)(w + 128 + 32 * h));
+        const __m256i v[4] = {
+            _mm256_or_si256(_mm256_and_si256(ql0, m15), _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4)),
+            _mm256_or_si256(_mm256_and_si256(ql1, m15), _mm256_slli_epi16(_mm256_and_si256(qh, _mm256_set1_epi8(12)), 2)),
+            _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0, 4), m15), _mm256_and_si256(qh, _mm256_set1_epi8(48))),
+            _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1, 4), m15),
+                            _mm256_srli_epi16(_mm256_and_si256(qh, _mm256_set1_epi8((char)0xc0)), 2)),
+        };
+        for (int k = 0; k < 4; k++) {
+            const int r = 4 * h + k;
+            /* (int16 0-7 the run's first scale, 8-15 its second) */
+            const __m256i s = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(sc,
+                _mm_set_epi64x((long long)(0x0101010101010101ull * (unsigned)(2 * r + 1)),
+                               (long long)(0x0101010101010101ull * (unsigned)(2 * r)))));
+            const __m256i p16 = _mm256_maddubs_epi16(v[k],
+                _mm256_loadu_si256((const __m256i *)(const void *)(x + 4 + 32 * r)));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(s, p16));
         }
     }
-    return acc - accm;
+    return (v8i32)_mm256_sub_epi32(sumi, _mm256_slli_epi32(_mm256_madd_epi16(bs, _mm256_cvtepi8_epi16(sc)), 5));
+#else
+    const int8_t *sc = (const int8_t *)(w + 192);
+    const uint8_t *q8 = x + 4;
+    v8i32 lane = { 0 };
+    for (int h = 0; h < 2; h++) {
+        v32u8 v[4];
+        q6k_values(w, h, v);
+        for (int k = 0; k < 4; k++) {
+            const int r = 4 * h + k, s0 = sc[2 * r], s1 = sc[2 * r + 1];
+            const v8i32 s = { s0, s0, s0, s0, s1, s1, s1, s1 };
+            lane += ilanes32v((v32i8)v[k], (v32i8)ld32(q8 + 32 * r)) * s;
+        }
+    }
+    for (int l = 0; l < 8; l++)
+        lane[l] -= 32 * (sc[2 * l] * q8k_bsum(x, 2 * l) + sc[2 * l + 1] * q8k_bsum(x, 2 * l + 1));
+    return lane;
+#endif
 }
-static float dot_q4_kx8(const uint8_t *x, const uint8_t *w, int n) { return q4_kx8_dot(x, w, n, 8); }
-static float dot_q4_kx8_gemm(const uint8_t *x, const uint8_t *w, int n) { return q4_kx8_dot(x, w, n, 2); }
 
-/* Q6_K's value e (0..255) of a block, 0..63 (the −32 is applied through the input's sums): each 128 values take 64 ql
- * bytes and 32 qh bytes; value l + 32k (k = 0..3) of a half is ql[l + 32(k&1)]'s low (k < 2) or high nibble with
- * qh[l]'s bits 2k, 2k+1 above it */
-static inline int q6k_value(const uint8_t *w, int e) {
-    const int h = e / 128, k = (e % 128) / 32, l = e % 32;
-    const uint8_t b = w[64 * h + l + 32 * (k & 1)];
-    const int lo = k < 2 ? (b & 0x0f) : (b >> 4);
-    return lo | (((w[128 + 32 * h + l] >> (2 * k)) & 3) << 4);
-}
-
-/* weights Q6_K, input Q8_K (ggml_vec_dot_q6_K_q8_K, AVX2): per block d = dy·d; 8 float lanes, lane l the integer sum
- * over the 8 runs of 32 of scale · (values 4l … 4l+3 of the run, times the input's) — lanes 0-3 take the run's first
- * scale, 4-7 its second — minus 32·(scale(2l)·sum(2l) + scale(2l+1)·sum(2l+1)) of Q8_K's sums of 16; by FMA; hsum8 */
+/* weights Q6_K, input Q8_K (ggml_vec_dot_q6_K_q8_K, AVX2): per block d = dy·d; ggml's 8 float lanes, each the block's
+ * integer lane (q6k_lanes) by FMA; hsum8 */
 static float dot_q6_k(const uint8_t *x, const uint8_t *w, int n) {
-    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q6_K_BYTES) {
-        const int8_t *sc = (const int8_t *)(w + 192);
-        const int8_t *q8 = (const int8_t *)(x + 4);
-        const float d = q8k_d(x) * nn_f16_to_f32(rd16(w + 208));
-        int lane[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-        for (int r = 0; r < 8; r++)
-            for (int l = 0; l < 8; l++) {
-                int s = 0;
-                for (int k = 0; k < 4; k++) s += q6k_value(w, 32 * r + 4 * l + k) * q8[32 * r + 4 * l + k];
-                lane[l] += sc[2 * r + (l >= 4)] * s;
-            }
-        for (int l = 0; l < 8; l++) {
-            lane[l] -= 32 * (sc[2 * l] * q8k_bsum(x, 2 * l) + sc[2 * l + 1] * q8k_bsum(x, 2 * l + 1));
-            acc[l] = FMA(d, (float)lane[l], acc[l]);
-        }
-    }
-    return hsum8(acc);
+    lanes8 acc = { 0 };
+    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q6_K_BYTES)
+        lanes8_fma(&acc, q8k_d(x) * f16s(w + 208), q6k_lanes(w, x));
+    return lanes8_sum(&acc);
 }
 
-/* A batch of eight input rows or more of Q4_K (not repacked) or Q6_K goes through ggml's tiled matmul
- * (ggml-cpu/tiled: ggml_compute_forward_mul_mat_tiled, AVX-512 VNNI microkernel; the input still Q8_K): per block the
- * exact integers s1 = Σ scale·(dot − BIAS·sum) and, for Q4_K, s2 = Σ min·sum over its groups (Q4_K: 8 of 32, BIAS 0;
- * Q6_K: 16 of 16, BIAS 32 — its values are taken 0..63 and the −32 comes from the input's sums), then
- * r = (float)s1·d, for Q4_K r = FMA(−dmin, (float)s2, r) (fnmadd), and acc = FMA(r, dy, acc) (written as a product
- * and a sum, which GCC fuses) ("q4_kt", "q6_kt") */
-static float dot_q4_kt(const uint8_t *x, const uint8_t *w, int n) {
-    float acc = 0.0f;
-    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q4_K_BYTES) {
-        const uint8_t *qs = w + 16;
-        const int8_t *q8 = (const int8_t *)(x + 4);
-        int s1 = 0, s2 = 0;
-        for (int g = 0; g < 8; g++) {
-            int sc, m, dot = 0;
-            scale_min_k4(g, w + 4, &sc, &m);
-            for (int e = 32 * g; e < 32 * g + 32; e++) dot += q4k_value(qs, e) * q8[e];
-            s1 += sc * dot;
-            s2 += m * (q8k_bsum(x, 2 * g) + q8k_bsum(x, 2 * g + 1));
-        }
-        float r = (float)s1 * nn_f16_to_f32(rd16(w));
-        r = FMA(-nn_f16_to_f32(rd16(w + 2)), (float)s2, r);
-        acc = FMA(r, q8k_d(x), acc);
-    }
-    return acc;
+/* Q3_K's 16 scales of 16 values, each its 6 bits − 32: scale i's low 4 bits are byte i % 8's nibble i / 8, its high
+ * 2 bits byte 8 + i % 4's bits 2·(i / 4) (ggml's kmask unpack of the 12 bytes, written per byte: any endianness) */
+static inline void q3k_scales(const uint8_t *w, int8_t sc[16]) {
+    const uint8_t *s = w + 96;
+    for (int i = 0; i < 16; i++)
+        sc[i] = (int8_t)((((s[i % 8] >> (4 * (i / 8))) & 15) | (((s[8 + i % 4] >> (2 * (i / 4))) & 3) << 4)) - 32);
 }
-static float dot_q6_kt(const uint8_t *x, const uint8_t *w, int n) {
-    float acc = 0.0f;
-    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q6_K_BYTES) {
-        const int8_t *sc = (const int8_t *)(w + 192);
-        const int8_t *q8 = (const int8_t *)(x + 4);
-        int s1 = 0;
-        for (int s = 0; s < 16; s++) {
-            int dot = 0;
-            for (int e = 16 * s; e < 16 * s + 16; e++) dot += q6k_value(w, e) * q8[e];
-            s1 += sc[s] * (dot - 32 * q8k_bsum(x, s));
+
+/* A Q3_K block's 8 integer lanes against a Q8_K block: lane l the sum over the 8 runs of 32 of scale · (values
+ * 4l … 4l+3 of the run, times the input's) — lanes 0-3 take the run's first scale, 4-7 its second. Run 4j + k (j the
+ * half of 128, k 0..3) is qs[32j …]'s bits 2k, 2k+1 minus 4 where hmask's bit 4j + k is clear: each value −4 … 3
+ * in its own lane (ggml subtracts the 4 value by value, unlike Q6_K's 32 from the input's sums). AVX2: ggml's own
+ * code (ggml_vec_dot_q3_K_q8_K) — the 2 bits and the 4 each times the input by maddubs, subtracted, each lane pair
+ * times its scale by madd (the scales picked by a shuffle, as q6k_lanes picks them). */
+static inline v8i32 q3k_lanes(const uint8_t *w, const uint8_t *x) {
+#if defined(__AVX2__)
+    uint32_t aux[3];
+    __builtin_memcpy(aux, w + 96, 12);
+    const uint32_t k1 = 0x03030303, k2 = 0x0f0f0f0f;
+    const __m128i sc = _mm_sub_epi8(_mm_set_epi32((int)(((aux[1] >> 4) & k2) | (((aux[2] >> 6) & k1) << 4)),
+                                                  (int)(((aux[0] >> 4) & k2) | (((aux[2] >> 4) & k1) << 4)),
+                                                  (int)((aux[1] & k2) | (((aux[2] >> 2) & k1) << 4)),
+                                                  (int)((aux[0] & k2) | ((aux[2] & k1) << 4))),
+                                    _mm_set1_epi8(32));
+    const __m256i hb = _mm256_loadu_si256((const __m256i *)(const void *)w);
+    const __m256i m3 = _mm256_set1_epi8(3), one = _mm256_set1_epi8(1);
+    __m256i sumi = _mm256_setzero_si256();
+    for (int j = 0; j < 2; j++) {
+        const __m256i q = _mm256_loadu_si256((const __m256i *)(const void *)(w + 32 + 32 * j));
+        for (int k = 0; k < 4; k++) {
+            const int r = 4 * j + k;
+            const __m256i lo = _mm256_and_si256(_mm256_srli_epi16(q, 2 * k), m3);
+            /* (4 where hmask's bit r is clear: ~hmask & (1 << r) moved to bit 0 of each byte, then times 4) */
+            const __m256i h4 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_andnot_si256(hb, _mm256_slli_epi16(one, r)), r), 2);
+            const __m256i x8 = _mm256_loadu_si256((const __m256i *)(const void *)(x + 4 + 32 * r));
+            const __m256i p16 = _mm256_sub_epi16(_mm256_maddubs_epi16(lo, x8), _mm256_maddubs_epi16(h4, x8));
+            const __m256i s = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(sc,
+                _mm_set_epi64x((long long)(0x0101010101010101ull * (unsigned)(2 * r + 1)),
+                               (long long)(0x0101010101010101ull * (unsigned)(2 * r)))));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(s, p16));
         }
-        const float r = (float)s1 * nn_f16_to_f32(rd16(w + 208));
-        acc = FMA(r, q8k_d(x), acc);
     }
-    return acc;
+    return (v8i32)sumi;
+#else
+    int8_t sc[16];
+    q3k_scales(w, sc);
+    const v32u8 hm = ld32(w);
+    v8i32 lane = { 0 };
+    for (int j = 0; j < 2; j++) {
+        const v32u8 q = ld32(w + 32 + 32 * j);
+        for (int k = 0; k < 4; k++) {
+            const int r = 4 * j + k, s0 = sc[2 * r], s1 = sc[2 * r + 1];
+            const v32u8 lo = (q >> (2 * k)) & 3, h4 = ((~hm >> r) & 1) << 2;
+            const v8i32 s = { s0, s0, s0, s0, s1, s1, s1, s1 };
+            lane += ilanes32v((v32i8)lo - (v32i8)h4, (v32i8)ld32(x + 4 + 32 * r)) * s;
+        }
+    }
+    return lane;
+#endif
+}
+
+/* weights Q3_K, input Q8_K (ggml_vec_dot_q3_K_q8_K, AVX2): per block d = dy·d; ggml's 8 float lanes, each the block's
+ * integer lane (q3k_lanes) by FMA; hsum8 */
+static float dot_q3_k(const uint8_t *x, const uint8_t *w, int n) {
+    lanes8 acc = { 0 };
+    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q3_K_BYTES)
+        lanes8_fma(&acc, q8k_d(x) * f16s(w + 108), q3k_lanes(w, x));
+    return lanes8_sum(&acc);
+}
+
+/* A Q2_K block's 8 integer lanes against a Q8_K block (as q3k_lanes): run r = 4j + k is qs[32j …]'s bits 2k, 2k+1
+ * (0..3), lanes 0-3 times scale 2r (its byte's low nibble), 4-7 times scale 2r + 1. AVX2: ggml's own code
+ * (ggml_vec_dot_q2_K_q8_K) — the values times the input by maddubs, each lane pair times its scale by madd (the
+ * scales picked by a shuffle, as q3k_lanes picks them). */
+static inline v8i32 q2k_lanes(const uint8_t *w, const uint8_t *x) {
+#if defined(__AVX2__)
+    const __m128i sc = _mm_and_si128(_mm_loadu_si128((const __m128i *)(const void *)w), _mm_set1_epi8(15));
+    const __m256i m3 = _mm256_set1_epi8(3);
+    __m256i sumi = _mm256_setzero_si256();
+    for (int j = 0; j < 2; j++) {
+        const __m256i q = _mm256_loadu_si256((const __m256i *)(const void *)(w + 16 + 32 * j));
+        for (int k = 0; k < 4; k++) {
+            const int r = 4 * j + k;
+            const __m256i lo = _mm256_and_si256(_mm256_srli_epi16(q, 2 * k), m3);
+            const __m256i x8 = _mm256_loadu_si256((const __m256i *)(const void *)(x + 4 + 32 * r));
+            const __m256i s = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(sc,
+                _mm_set_epi64x((long long)(0x0101010101010101ull * (unsigned)(2 * r + 1)),
+                               (long long)(0x0101010101010101ull * (unsigned)(2 * r)))));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(s, _mm256_maddubs_epi16(lo, x8)));
+        }
+    }
+    return (v8i32)sumi;
+#else
+    v8i32 lane = { 0 };
+    for (int j = 0; j < 2; j++) {
+        const v32u8 q = ld32(w + 16 + 32 * j);
+        for (int k = 0; k < 4; k++) {
+            const int r = 4 * j + k, s0 = w[2 * r] & 15, s1 = w[2 * r + 1] & 15;
+            const v8i32 s = { s0, s0, s0, s0, s1, s1, s1, s1 };
+            lane += ilanes32v((v32i8)((q >> (2 * k)) & 3), (v32i8)ld32(x + 4 + 32 * r)) * s;
+        }
+    }
+    return lane;
+#endif
+}
+/* Q2_K's mins against the input's sums of 16, as ggml's one madd: lane l = min(2l)·sum(2l) + min(2l+1)·sum(2l+1) */
+static inline v8i32 q2k_mins(const uint8_t *w, const uint8_t *x) {
+    v8i32 m;
+    for (int l = 0; l < 8; l++)
+        m[l] = (w[2 * l] >> 4) * q8k_bsum(x, 2 * l) + (w[2 * l + 1] >> 4) * q8k_bsum(x, 2 * l + 1);
+    return m;
+}
+
+/* weights Q2_K, input Q8_K (ggml_vec_dot_q2_K_q8_K, AVX2): per block ggml's 8 float lanes take the mins first —
+ * FMA(−dy·dmin, the mins' lane) — then FMA(dy·d, the block's lane); hsum8 */
+static float dot_q2_k(const uint8_t *x, const uint8_t *w, int n) {
+    lanes8 acc = { 0 };
+    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q2_K_BYTES) {
+        const float dy = q8k_d(x);
+        lanes8_fma(&acc, -dy * f16s(w + 82), q2k_mins(w, x));
+        lanes8_fma(&acc, dy * f16s(w + 80), q2k_lanes(w, x));
+    }
+    return lanes8_sum(&acc);
+}
+/* Q2_K repacked (AVX-512 builds of ggml repack a Q2_K matmul weight whose row count is a multiple of 8): the gemv
+ * a whole block per FMA pair, as Q4_K's (the gemm: q2_kx8g, 8 groups of 16 per FMA pair) */
+GEMV8_FN(q2_kx8, Q2_K_BYTES, 80,
+    isum[b][r] = ilanes_sum(q2k_lanes(wr, xb));
+    imin[b][r] = ilanes_sum(q2k_mins(wr, xb));)
+
+/* IQ4_NL's and IQ4_XS's 16 levels (ggml's kvalues_iq4nl) */
+static const int8_t KVALUES_IQ4[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+/* 16 bytes of 4-bit codes → their 32 levels, the low nibbles' first, then the high ones' (an IQ4_XS group, an IQ4_NL
+ * block). AVX2: ggml's pshufb of the table; NEON: tbl; else one by one. */
+static inline v32i8 iq4_levels(const uint8_t *q) {
+#if defined(__AVX2__)
+    const __m128i t = _mm_loadu_si128((const __m128i *)(const void *)KVALUES_IQ4), m4 = _mm_set1_epi8(15);
+    const __m128i b = _mm_loadu_si128((const __m128i *)(const void *)q);
+    return (v32i8)_mm256_set_m128i(_mm_shuffle_epi8(t, _mm_and_si128(_mm_srli_epi16(b, 4), m4)),
+                                   _mm_shuffle_epi8(t, _mm_and_si128(b, m4)));
+#elif defined(NN_NEON)
+    const int8x16_t t = vld1q_s8(KVALUES_IQ4);
+    const uint8x16_t b = vld1q_u8(q);
+    const int8x16_t r[2] = { vqtbl1q_s8(t, vandq_u8(b, vdupq_n_u8(15))), vqtbl1q_s8(t, vshrq_n_u8(b, 4)) };
+    v32i8 o;
+    __builtin_memcpy(&o, r, 32);
+    return o;
+#else
+    v32i8 o;
+    for (int i = 0; i < 16; i++) {
+        o[i] = KVALUES_IQ4[q[i] & 15];
+        o[16 + i] = KVALUES_IQ4[q[i] >> 4];
+    }
+    return o;
+#endif
+}
+/* An IQ4_NL weight block's 32 values (its levels, after its fp16 scale; tinyBLAS's load(block_iq4_nl)) */
+static inline v32i8 iq4_nl_values(const uint8_t *w) { return iq4_levels(w + 2); }
+/* IQ4_XS's scale of group g (0..7): ls − 32, ls's low 4 bits scales_l[g / 2]'s nibble g % 2, its high 2 bits
+ * scales_h's bits 2g (ggml's extraction, per byte: any endianness) */
+static inline int iq4xs_scale(const uint8_t *w, int g) {
+    const unsigned sh = rd16(w + 2);
+    return (int)(((w[4 + g / 2] >> (4 * (g % 2))) & 15) | (((sh >> (2 * g)) & 3) << 4)) - 32;
+}
+/* An IQ4_XS block's 8 integer lanes against a Q8_K block: lane l the sum over the 8 groups of 32 of the group's scale
+ * · (levels 4l … 4l+3 times the input's). ggml's AVX2 code (ggml_vec_dot_iq4_xs_q8_K) takes the levels times the
+ * input by the sign trick and each lane pair times the scale by madd: the same integers, exact in any order. */
+static inline v8i32 iq4xs_lanes(const uint8_t *w, const uint8_t *x) {
+    v8i32 lane = { 0 };
+    for (int g = 0; g < 8; g++)
+        lane += ilanes32v(iq4_levels(w + 8 + 16 * g), (v32i8)ld32(x + 4 + 32 * g)) * iq4xs_scale(w, g);
+    return lane;
+}
+/* weights IQ4_XS, input Q8_K (ggml_vec_dot_iq4_xs_q8_K, AVX2): per block FMA(d·dy, the block's lane) into ggml's 8
+ * float lanes; hsum8 */
+static float dot_iq4_xs(const uint8_t *x, const uint8_t *w, int n) {
+    lanes8 acc = { 0 };
+    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += IQ4_XS_BYTES)
+        lanes8_fma(&acc, f16s(w) * q8k_d(x), iq4xs_lanes(w, x));
+    return lanes8_sum(&acc);
+}
+
+/* A Q5_K block's groups 2k (lo) and 2k + 1 (hi), 32 values each; qh: the block's 32 bytes of 5th bits (w + 16) */
+static inline void q5k_values(const uint8_t *w, v32u8 qh, int k, v32u8 *lo, v32u8 *hi) {
+    const v32u8 q = ld32(w + 48 + 32 * k);
+    *lo = (q & 15) | (((qh >> (2 * k)) & 1) << 4);
+    *hi = (q >> 4) | (((qh >> (2 * k + 1)) & 1) << 4);
+}
+/* One Q5_K block against one Q8_K block: its 8 integer lanes — lane l the sum over the 8 groups of 32 of scale ·
+ * (values 4l … 4l+3 of the group, times the input's) — and *imin = Σ min·(the group's input sum), exact. The values
+ * are Q4_K's nibbles (group 2k the low ones of qs[32k …], 2k + 1 the high) plus 16 where qh[i]'s bit 2k (2k + 1) is
+ * set. AVX2: ggml's own code (ggml_vec_dot_q5_K_q8_K) — Q4_K's scale unpack, the values times the input by maddubs
+ * (0..31: no saturation), each lane pair times its group's scale by madd, the mins by one madd and two hadds. */
+static inline v8i32 q5k_block(const uint8_t *w, const uint8_t *x, int *imin) {
+#if defined(__AVX2__)
+    __m128i prod;
+    const __m256i scales = k4_scales_mins(w, x, &prod);
+    *imin = _mm_cvtsi128_si32(_mm_hadd_epi32(_mm_hadd_epi32(prod, _mm_setzero_si128()), _mm_setzero_si128()));
+    const __m256i m4 = _mm256_set1_epi8(15), one = _mm256_set1_epi8(1);
+    const __m256i hb = _mm256_loadu_si256((const __m256i *)(const void *)(w + 16));
+    __m256i sumi = _mm256_setzero_si256();
+    for (int k = 0; k < 4; k++) {
+        const __m256i sl = k4_scale(scales, 2 * k), sh = k4_scale(scales, 2 * k + 1);
+        const __m256i q = _mm256_loadu_si256((const __m256i *)(const void *)(w + 48 + 32 * k));
+        /* (each byte's bit 2k / 2k + 1 of qh moved to bit 0: a 16-bit shift, then only bit 0 of each byte kept) */
+        const __m256i lo = _mm256_add_epi8(_mm256_and_si256(q, m4),
+            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hb, 2 * k), one), 4));
+        const __m256i hi = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(q, 4), m4),
+            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hb, 2 * k + 1), one), 4));
+        const __m256i pl = _mm256_madd_epi16(sl, _mm256_maddubs_epi16(lo,
+                               _mm256_loadu_si256((const __m256i *)(const void *)(x + 4 + 64 * k))));
+        const __m256i ph = _mm256_madd_epi16(sh, _mm256_maddubs_epi16(hi,
+                               _mm256_loadu_si256((const __m256i *)(const void *)(x + 4 + 64 * k + 32))));
+        sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(pl, ph));
+    }
+    return (v8i32)sumi;
+#else
+    int sc[8], mn[8];
+    k4_scales(w, sc, mn);
+    int m = 0;
+    for (int g = 0; g < 8; g++) m += mn[g] * (q8k_bsum(x, 2 * g) + q8k_bsum(x, 2 * g + 1));
+    *imin = m;
+    const v32u8 qh = ld32(w + 16);
+    v8i32 lane = { 0 };
+    for (int k = 0; k < 4; k++) {
+        v32u8 lo, hi;
+        q5k_values(w, qh, k, &lo, &hi);
+        lane += ilanes32v((v32i8)lo, (v32i8)ld32(x + 4 + 64 * k)) * sc[2 * k]
+              + ilanes32v((v32i8)hi, (v32i8)ld32(x + 4 + 64 * k + 32)) * sc[2 * k + 1];
+    }
+    return lane;
+#endif
+}
+
+/* weights Q5_K, input Q8_K (ggml_vec_dot_q5_K_q8_K, AVX2): per block d = dy·d, dmin = −dy·dmin; 8 float lanes, each
+ * the block's integer lane (q5k_block) by FMA; the mins as one float, summs = FMA(dmin, (float)imin, summs) — GCC
+ * fuses ggml's `summs += dmin * …` there (vfmadd231ss in libggml-cpu); hsum8 of the lanes, plus summs */
+static float dot_q5_k(const uint8_t *x, const uint8_t *w, int n) {
+    lanes8 acc = { 0 };
+    float summs = 0;
+    for (int b = 0; b < n / QK_K; b++, x += Q8_K_BYTES, w += Q5_K_BYTES) {
+        const float dy = q8k_d(x);
+        const float d = dy * f16s(w), dmin = -dy * f16s(w + 2);
+        int imin;
+        const v8i32 lane = q5k_block(w, x, &imin);
+        summs = FMA(dmin, (float)imin, summs);
+        lanes8_fma(&acc, d, lane);
+    }
+    return lanes8_sum(&acc) + summs;
 }
 
 /* xq: rows input rows in the vec_dot type (rows of d_in values); W: d_out weight rows of d_in; bias: d_out or NULL;
- * out: rows * d_out floats. d_in a multiple of the block (32 for Q8_0 / Q5_0, 256 for Q4_K / Q6_K). */
-void nn_linear_f32(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)d_in * 4, (size_t)d_in * 4, dot_f32)
-}
+ * out: rows * d_out floats. d_in a multiple of the block (32 for Q8_0, Q5_0, Q4_0 and IQ4_NL, 256 for the K-quants and
+ * IQ4_XS).
+ * LIN_EXPORT(NAME, body) defines the exported nn_linear_NAME; LINEAR_FN(NAME, GRAN, body over j0 … j1) defines
+ * lin_NAME and an nn_linear_NAME that hands it to the pool. */
+#define LIN_EXPORT(NAME, ...)                                                                                       \
+    void nn_linear_##NAME(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias,          \
+                          float *out) {                                                                             \
+        __VA_ARGS__                                                                                                 \
+    }
+#define LINEAR_FN(NAME, GRAN, ...)                                                                                  \
+    static void lin_##NAME(const struct lin *a, int j0, int j1) {                                                   \
+        LIN_UNPACK;                                                                                                 \
+        __VA_ARGS__                                                                                                 \
+    }                                                                                                               \
+    LIN_EXPORT(NAME, LINEAR(lin_##NAME, GRAN))
+LINEAR_FN(f32, 1, ROW_LOOP((size_t)d_in * 4, (size_t)d_in * 4, dot_f32))
+
+/* ── tiles (plan 7.4) ─────────────────────────────────────────────────────────────────────────────────────────────
+ * A kernel whose outputs are independent dots computes them TILE_RM weight rows × TILE_RN input rows at a time, a
+ * tile's accumulators in registers: a weight block loaded (and unpacked) once serves TILE_RN input rows, an input
+ * block TILE_RM weight rows, and the tile's chains of multiply-adds run side by side instead of each waiting on its
+ * own. The input rows go in blocks of TILE_RB (kept in L2 while the weight tiles pass). A tile changes which outputs
+ * are computed together, never an output's own operations, so a tiled kernel gives the bits of the same dot taken
+ * one output at a time — llama.cpp's batch kernels (tinyBLAS) tile the same way for the same reason.
+ *   TILED_FN(NAME, TILE, XS, WS) defines lin_NAME over tiles (exported by LIN_EXPORT). TILE(x, xs, w, ws, bs,
+ * d_in, nm, nr, y, ys, bias) computes nm ≤ TILE_RM weight rows (w, w + ws, …) × nr ≤ TILE_RN input rows (x,
+ * x + xs, …) into y[r · ys + m]; TILE_CALL calls it with constant sizes for a full tile and for every shorter run of
+ * input rows (a step's one; the 2 or 3 a batch ends with — plan 7.9 (f): with runtime sizes their accumulators lived
+ * in memory, a 15-row Q8_0 batch 1.5× ggml's time), which the compiler unrolls into registers; only a tile of fewer
+ * weight rows (d_out's last) keeps runtime sizes. XS / WS: bytes per input / weight row (expressions of d_in); bs: the stride of a
+ * block of NN_KV_BLOCK values in a weight row that is attention's V (OFF_KV), ignored by a matmul's contiguous rows
+ * (OFF_ROW: 0 is passed). Attention's K·q and V·p of a batch are tiles of the same kernel (nn_attention). */
+/* the byte offset of value i of a weight row: contiguous (a matmul, K), or V's blocks (nnkern.h) */
+_Static_assert(NN_KV_BLOCK % 64 == 0, "a run of 16 values (the tiles) or 64 (the step's V·p lanes) stays in one block");
+#define OFF_ROW(i, VW, bs) ((size_t)(i) * (VW))
+#define OFF_KV(i, VW, bs)                                                                                           \
+    ((size_t)((unsigned)(i) / NN_KV_BLOCK) * (bs) + (size_t)((unsigned)(i) % NN_KV_BLOCK) * (VW))
+#if defined(__AVX512F__)
+#define TILE_RM 4   /* (16 accumulators + 4 rows of weights + an input of AVX-512's 32 registers) */
+#define TILE_RN 4
+#else
+#define TILE_RM 2   /* (AVX2's 16 registers; a v16f is 2 of them there) */
+#define TILE_RN 2
+#endif
+#ifndef TILE_RB
+#define TILE_RB 64
+#endif
+/* one tile, with constant sizes for TILE_RM weight rows and each count of input rows (1 … TILE_RN) */
+#define TILE_CALL(TILE, xr, xs, wj, ws, bs, d_in, nm, nr, y, ys, bj)                                                \
+    do {                                                                                                            \
+        if ((nm) == TILE_RM && (nr) == TILE_RN) TILE(xr, xs, wj, ws, bs, d_in, TILE_RM, TILE_RN, y, ys, bj);       \
+        else if ((nm) == TILE_RM && (nr) == 1) TILE(xr, xs, wj, ws, bs, d_in, TILE_RM, 1, y, ys, bj);               \
+        else if (TILE_RN > 2 && (nm) == TILE_RM && (nr) == 2) TILE(xr, xs, wj, ws, bs, d_in, TILE_RM, 2, y, ys, bj); \
+        else if (TILE_RN > 3 && (nm) == TILE_RM && (nr) == 3) TILE(xr, xs, wj, ws, bs, d_in, TILE_RM, 3, y, ys, bj); \
+        else TILE(xr, xs, wj, ws, bs, d_in, nm, nr, y, ys, bj);                                                     \
+    } while (0)
+#define TILED_FN(NAME, TILE, XS, WS)                                                                                \
+    static void lin_##NAME(const struct lin *a, int j0, int j1) {                                                   \
+        LIN_UNPACK;                                                                                                 \
+        const size_t xs = (XS), ws = (WS);                                                                          \
+        for (int rb = 0; rb < rows; rb += TILE_RB) {                                                                \
+            const int re = rb + TILE_RB < rows ? rb + TILE_RB : rows;                                               \
+            for (int j = j0; j < j1; j += TILE_RM) {                                                                \
+                const int nm = j1 - j < TILE_RM ? j1 - j : TILE_RM;                                                 \
+                const uint8_t *wj = (const uint8_t *)W + (size_t)j * ws;                                            \
+                const float *bj = bias ? bias + j : NULL;                                                           \
+                for (int r = rb; r < re; r += TILE_RN) {                                                            \
+                    const int nr = re - r < TILE_RN ? re - r : TILE_RN;                                             \
+                    TILE_CALL(TILE, (const uint8_t *)xq + (size_t)r * xs, xs, wj, ws, 0, d_in, nm, nr,              \
+                              out + (size_t)r * d_out + j, d_out, bj);                                              \
+                }                                                                                                   \
+            }                                                                                                       \
+        }                                                                                                           \
+    }
 
 /* A batch (two input rows or more) of F32, F16 or BF16 goes through llamafile's tinyBLAS when d_out is a multiple of
  * 4 (ggml_compute_forward_mul_mat → llamafile_sgemm, AVX-512: tinyBLAS<16, __m512, …>): one accumulator of 16 lanes,
  * lane l = fma over values l, l+16, l+32, … in order — the last n mod 16 values one more fma into lanes 0, 1, …
- * (load_partial) — then reduce16. Each output is that dot whatever the tiling, so these are the same rows → outputs
- * as nn_linear_*, in that order ("x16"). (A lane starts at +0 and never becomes −0, so lanes a partial load leaves
- * alone are what its zeros would give.) */
-static float dot16_f32(const uint8_t *xb, const uint8_t *wb, int n) {
-    const float *x = (const float *)xb, *w = (const float *)wb;
-    float c[16] = { 0 };
-    for (int i = 0; i < n; i++) c[i % 16] = FMA(w[i], x[i], c[i % 16]);
-    return reduce16(c);
+ * (load_partial: the lanes past them multiply zeros, as tinyBLAS's masked load gives) — then reduce16 ("x16"); a full
+ * tile of 4 × 4 its 16 reductions at once (reduce16x16). LD16 / LDP: 16 weight values / the first n from bytes, VW
+ * bytes a value. The input is floats for every type: F16 / BF16 values widened once a row (nn_quant_f16f / bf16f) —
+ * the numbers tinyBLAS widens from halves at every load. y[r · ys + m] gets output (r, m): ys is the output's row
+ * stride (a matmul's d_out; attention's own, plan 7.4). X16_BODY(FN, LD16, LDP, VW, OFF) is the tile with weight
+ * offsets OFF (16 values never cross a block of V: NN_KV_BLOCK is a multiple of 16): X16_TILE makes a matmul's
+ * (x16t_NAME, contiguous) and its lin_NAME, X16_V the tile over V's blocks (x16v_NAME, attention's V·p). */
+static inline v16f ld16fb(const uint8_t *p) { v16f v; __builtin_memcpy(&v, p, 64); return v; }
+#define X16_BODY(FN, LD16, LDP, VW, OFF)                                                                            \
+    static inline __attribute__((always_inline)) void FN(const uint8_t *x, size_t xs, const uint8_t *w, size_t ws,   \
+                                                        size_t bs, int d_in, const int nm, const int nr, float *y,  \
+                                                        int ys, const float *bias) {                               \
+        (void)bs;                                                                                                   \
+        v16f acc[TILE_RM][TILE_RN];                                                                                 \
+        for (int m = 0; m < nm; m++) for (int r = 0; r < nr; r++) acc[m][r] = (v16f){ 0 };                           \
+        int i = 0;                                                                                                  \
+        for (; i + 16 <= d_in; i += 16) {                                                                           \
+            v16f wv[TILE_RM];                                                                                       \
+            for (int m = 0; m < nm; m++) wv[m] = LD16(w + (size_t)m * ws + OFF(i, VW, bs));                         \
+            for (int r = 0; r < nr; r++) {                                                                          \
+                const v16f xv = ld16fb(x + (size_t)r * xs + 4 * (size_t)i);                                         \
+                for (int m = 0; m < nm; m++) acc[m][r] = fma16(wv[m], xv, acc[m][r]);                               \
+            }                                                                                                       \
+        }                                                                                                           \
+        if (i < d_in) {                                                                                             \
+            v16f wv[TILE_RM];                                                                                       \
+            for (int m = 0; m < nm; m++) wv[m] = LDP(w + (size_t)m * ws + OFF(i, VW, bs), d_in - i);                \
+            for (int r = 0; r < nr; r++) {                                                                          \
+                const v16f xv = ld16f_part(x + (size_t)r * xs + 4 * (size_t)i, d_in - i);                           \
+                for (int m = 0; m < nm; m++) acc[m][r] = fma16(wv[m], xv, acc[m][r]);                               \
+            }                                                                                                       \
+        }                                                                                                           \
+        float s[TILE_RM * TILE_RN];                                                                                 \
+        if (nm * nr == 16) reduce16x16(&acc[0][0], s);                                                              \
+        else for (int m = 0; m < nm; m++) for (int r = 0; r < nr; r++) s[m * TILE_RN + r] = reduce16v(acc[m][r]);   \
+        for (int m = 0; m < nm; m++)                                                                                \
+            for (int r = 0; r < nr; r++)                                                                            \
+                y[(size_t)r * ys + m] = canon(bias ? s[m * TILE_RN + r] + bias[m] : s[m * TILE_RN + r]);           \
+    }
+#define X16_TILE(NAME, LD16, LDP, VW)                                                                               \
+    X16_BODY(x16t_##NAME, LD16, LDP, VW, OFF_ROW)                                                                   \
+    TILED_FN(NAME, x16t_##NAME, (size_t)d_in * 4, (size_t)d_in * (VW))
+#define X16_V(NAME, LD16, LDP, VW) X16_BODY(x16v_##NAME, LD16, LDP, VW, OFF_KV)
+X16_TILE(f32x16, ld16fb, ld16f_part, 4)
+X16_TILE(f16x16, ld16h, ld16h_part, 2)
+X16_TILE(bf16x16, ld16b, ld16b_part, 2)
+X16_V(f32x16, ld16fb, ld16f_part, 4)
+X16_V(f16x16, ld16h, ld16h_part, 2)
+LIN_EXPORT(f32x16, LINEAR(lin_f32x16, 1))
+LIN_EXPORT(f16x16, LINEAR(lin_f16x16, 1))
+LIN_EXPORT(bf16x16, LINEAR(lin_bf16x16, 1))
+/* (each chunk converts the input row once by ROW, then DOTF takes the floats; a row too long for the stack: DOTH) */
+#define HALF_LOOP(ROW, DOTF, DOTH)                                                                                  \
+    float buf[F16_STACK];                                                                                           \
+    for (int r = 0; r < rows; r++) {                                                                                \
+        const uint8_t *xr = (const uint8_t *)xq + (size_t)r * d_in * 2;                                             \
+        const float *xf = ROW(xr, d_in, buf);                                                                       \
+        float *y = out + (size_t)r * d_out;                                                                         \
+        for (int j = j0; j < j1; j++) {                                                                             \
+            const uint8_t *wr = (const uint8_t *)W + (size_t)j * d_in * 2;                                          \
+            const float s = xf ? DOTF(xf, wr, d_in) : DOTH(xr, wr, d_in);                                           \
+            y[j] = canon(bias ? s + bias[j] : s);                                                                   \
+        }                                                                                                           \
+    }
+LINEAR_FN(f16, 1, HALF_LOOP(f16_row, dot_hf, dot_f16h))
+LINEAR_FN(bf16, 1, HALF_LOOP(bf16_row, dot_bxf, dot_bf16))
+/* Weights Q8_0, Q5_0, Q4_0 or IQ4_NL (not repacked), input Q8_0 (ggml_vec_dot_q8_0_q8_0 / _q5_0_q8_0 / _q4_0_q8_0,
+ * AVX2; a batch through tinyBLAS_Q0_AVX gives each output the same; IQ4_NL's vec_dot does not — its one row is
+ * dot_iq4_nl, below), one row or a batch: per block d = dw · dx; 8 float lanes, lane l += d · (the integer sum of
+ * values 4l … 4l+3) by FMA; hsum8. VALS(wb): a weight block's 32 values (Q5_0's value j: j < 16 qs[j]'s low nibble,
+ * else qs[j − 16]'s high nibble, its 5th bit qh's bit j, minus 16; Q4_0's the same nibbles minus 8; IQ4_NL's their
+ * levels). In tiles
+ * (above): a weight block is unpacked once for TILE_RN input rows. (A batch of OP_LANES rows or more: the outer
+ * product, below.) */
+#define Q8_TILE(NAME, WBYTES, VALS)                                                                                 \
+    static inline __attribute__((always_inline)) void q8t_##NAME(const uint8_t *x, size_t xs, const uint8_t *w,     \
+                                                                size_t ws, size_t bs, int d_in, const int nm,       \
+                                                                const int nr, float *y, int d_out,                  \
+                                                                const float *bias) {                                \
+        (void)bs;                                                                                                   \
+        lanes8 acc[TILE_RM][TILE_RN];                                                                               \
+        for (int m = 0; m < nm; m++) for (int r = 0; r < nr; r++) acc[m][r].v = (v8f){ 0 };                         \
+        for (int b = 0; b < d_in / QK8_0; b++) {                                                                    \
+            v32i8 wv[TILE_RM];                                                                                      \
+            float dw[TILE_RM];                                                                                      \
+            for (int m = 0; m < nm; m++) {                                                                          \
+                const uint8_t *wb = w + (size_t)m * ws + (size_t)b * (WBYTES);                                      \
+                wv[m] = VALS(wb);                                                                                   \
+                dw[m] = f16s(wb);                                                                                   \
+            }                                                                                                       \
+            /* (unrolled, so that acc[m][r] is a register, not a stack slot each block loads and stores) */         \
+            _Pragma("GCC unroll 4") for (int r = 0; r < nr; r++) {                                                  \
+                const uint8_t *xb = x + (size_t)r * xs + (size_t)b * Q8_0_BYTES;                                    \
+                const v32i8 xv = (v32i8)ld32(xb + 2);                                                               \
+                const float dx = f16s(xb);                                                                          \
+                _Pragma("GCC unroll 4") for (int m = 0; m < nm; m++)                                                \
+                    lanes8_fma(&acc[m][r], dw[m] * dx, ilanes32v(wv[m], xv));                                       \
+            }                                                                                                       \
+        }                                                                                                           \
+        for (int m = 0; m < nm; m++)                                                                                \
+            for (int r = 0; r < nr; r++) {                                                                          \
+                const float s = lanes8_sum(&acc[m][r]);                                                             \
+                y[(size_t)r * d_out + m] = canon(bias ? s + bias[m] : s);                                           \
+            }                                                                                                       \
+    }                                                                                                               \
+    TILED_FN(NAME, q8t_##NAME, (size_t)(d_in / QK8_0) * Q8_0_BYTES, (size_t)(d_in / QK8_0) * (WBYTES))
+Q8_TILE(q8_0, Q8_0_BYTES, q8_0_values)
+Q8_TILE(q5_0, Q5_0_BYTES, q5_0_values)
+Q8_TILE(iq4_nl, IQ4_NL_BYTES, iq4_nl_values)
+Q8_TILE(q4_0, Q4_0_BYTES, q4_0_values)
+/* One input row (a generation step): weight rows one at a time, the input's block scales made floats once — the same
+ * operations per output as the tile, measured faster than a tile of TILE_RM weight rows over one input row (plan 7.4:
+ * SmolLM2-135M Q8_0's step matmuls, one thread, 13.1 ms against 15.7–19.5). Up to Q8_ROW_MAX blocks (d_in ≤
+ * F16_STACK); a longer row goes to the tile. q8r_NAME(x, nb, w, ws, n, y, bias): n weight rows of nb blocks from w,
+ * ws bytes apart — a matmul's, or the positions of a Q8_0 K cache (nn_attention). */
+#define Q8_ROW_MAX (F16_STACK / QK8_0)
+#define Q8_ROW(NAME, WBYTES, VALS)                                                                                  \
+    static inline __attribute__((always_inline)) void q8r_##NAME(const uint8_t *x, int nb, const uint8_t *w,        \
+                                                                size_t ws, int n, float *y, const float *bias) {    \
+        float xd[Q8_ROW_MAX];                                                                                       \
+        for (int b = 0; b < nb; b++) xd[b] = f16s(x + (size_t)b * Q8_0_BYTES);                                     \
+        for (int j = 0; j < n; j++) {                                                                               \
+            const uint8_t *wj = w + (size_t)j * ws;                                                                 \
+            lanes8 acc = { 0 };                                                                                     \
+            for (int b = 0; b < nb; b++) {                                                                          \
+                const uint8_t *wb = wj + (size_t)b * (WBYTES);                                                      \
+                lanes8_fma(&acc, f16s(wb) * xd[b], ilanes32v(VALS(wb), (v32i8)ld32(x + (size_t)b * Q8_0_BYTES + 2)));\
+            }                                                                                                       \
+            const float s = lanes8_sum(&acc);                                                                       \
+            y[j] = canon(bias ? s + bias[j] : s);                                                                   \
+        }                                                                                                           \
+    }                                                                                                               \
+    static void lin_##NAME##r(const struct lin *a, int j0, int j1) {                                                \
+        LIN_UNPACK;                                                                                                 \
+        (void)d_out;                                                                                                \
+        const int nb = d_in / QK8_0;                                                                                \
+        const size_t ws = (size_t)nb * (WBYTES);                                                                    \
+        q8r_##NAME((const uint8_t *)xq, nb, (const uint8_t *)W + (size_t)j0 * ws, ws, j1 - j0, out + j0,           \
+                   bias ? bias + j0 : NULL);                                                                        \
+    }
+Q8_ROW(q8_0, Q8_0_BYTES, q8_0_values)
+Q8_ROW(q5_0, Q5_0_BYTES, q5_0_values)
+Q8_ROW(q4_0, Q4_0_BYTES, q4_0_values)
+/* One input row of IQ4_NL (not repacked) is not tinyBLAS's: llamafile_sgemm declines a batch of fewer than 2 rows,
+ * and llama.cpp runs ggml_vec_dot_iq4_nl_q8_0 (its AVX2 code, also in the AVX-512 build) — blocks in pairs, the even
+ * block's 8 lanes FMA'd into one accumulator and the odd one's into another, hsum_float_8 of their lane sums; an odd
+ * last block after them in scalar, sum = FMA((float)its integer, dy·dx, sum) (fused by GCC in ggml's build). */
+static float dot_iq4_nl(const uint8_t *x, const uint8_t *w, int n) {
+    const int nb = n / QK8_0;
+    lanes8 a1 = { 0 }, a2 = { 0 };
+    int b = 0;
+    for (; b + 1 < nb; b += 2) {
+        const uint8_t *w0 = w + (size_t)b * IQ4_NL_BYTES, *w1 = w0 + IQ4_NL_BYTES;
+        const uint8_t *x0 = x + (size_t)b * Q8_0_BYTES, *x1 = x0 + Q8_0_BYTES;
+        lanes8_fma(&a1, f16s(x0) * f16s(w0), ilanes32v(iq4_nl_values(w0), (v32i8)ld32(x0 + 2)));
+        lanes8_fma(&a2, f16s(x1) * f16s(w1), ilanes32v(iq4_nl_values(w1), (v32i8)ld32(x1 + 2)));
+    }
+    lanes8 s;
+    s.v = a1.v + a2.v;
+    float sum = lanes8_sum(&s);
+    if (b < nb) {
+        const uint8_t *wb = w + (size_t)b * IQ4_NL_BYTES, *xb = x + (size_t)b * Q8_0_BYTES;
+        sum = FMA((float)ilanes_sum(ilanes32v(iq4_nl_values(wb), (v32i8)ld32(xb + 2))), f16s(xb) * f16s(wb), sum);
+    }
+    return sum;
 }
-static float dot16_f16(const uint8_t *x, const uint8_t *w, int n) {
-    float c[16] = { 0 };
-    for (int i = 0; i < n; i++) c[i % 16] = FMA(h2f(w, i), h2f(x, i), c[i % 16]);
-    return reduce16(c);
+static void lin_iq4_nlr(const struct lin *a, int j0, int j1) {
+    LIN_UNPACK;
+    ROW_LOOP((size_t)(d_in / QK8_0) * Q8_0_BYTES, (size_t)(d_in / QK8_0) * IQ4_NL_BYTES, dot_iq4_nl)
 }
-static float dot16_bf16(const uint8_t *x, const uint8_t *w, int n) {
-    float c[16] = { 0 };
-    for (int i = 0; i < n; i++) c[i % 16] = FMA(b2f(w, i), b2f(x, i), c[i % 16]);
-    return reduce16(c);
+LINEAR_FN(q2_k, 1, ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * Q2_K_BYTES, dot_q2_k))
+LINEAR_FN(q3_k, 1, ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * Q3_K_BYTES, dot_q3_k))
+LINEAR_FN(q4_k, 1, ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * Q4_K_BYTES, dot_q4_k))
+LINEAR_FN(q5_k, 1, ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * Q5_K_BYTES, dot_q5_k))
+LINEAR_FN(q6_k, 1, ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * Q6_K_BYTES, dot_q6_k))
+LINEAR_FN(iq4_xs, 1, ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * IQ4_XS_BYTES, dot_iq4_xs))
+
+/* ── batches as an outer product (plan 7.4) ───────────────────────────────────────────────────────────────────────
+ * A batch of Q2_K … Q6_K or IQ4_XS — eight input rows or more, through ggml's tiled matmul ("q2_kt" … "q6_kt",
+ * "iq4_xst"), or a repacked Q2_K's / Q4_K's gemm rows ("q2_kx8", "q4_kx8") — and a batch of Q8_0, Q5_0, Q4_0 or IQ4_NL
+ * (the last two also repacked: "q4_0x8", "iq4_nlx8") of OP_LANES input rows or more computes OP_LANES weight rows at
+ * once, one a lane. Their blocks are unpacked once (kt_prep_*, q0_prep_*: the values transposed — 4 of a row
+ * side by side, a step 64 bytes — and the scales a lane each), a chunk of blocks at a time, for every input row of a
+ * run of OP_RB. Then per input row and block: 4 input values at a time against the 16 rows (dp4u / dp4s: each lane's
+ * 4 products), the exact integers ggml sums — grouped by weight row instead of by lane: exact in any order — and each
+ * lane's float operations, the ones llama.cpp's kernel does for that output:
+ *   q2_kt … q6_kt (ggml-cpu/tiled: ggml_compute_forward_mul_mat_tiled, AVX-512 VNNI microkernel; the input
+ *     Q8_K): s1 = Σ scale·(dot − BIAS·sum), for Q2_K / Q4_K / Q5_K s2 = Σ min·sum, over its groups (Q4_K / Q5_K: 8
+ *     of 32, BIAS 0 — Q5_K the same kernel as Q4_K, its values 0..31; Q2_K: 16 of 16, BIAS 0; Q6_K: 16 of 16,
+ *     BIAS 32 — its values taken 0..63, the −32 from the input's sums of 16; Q3_K: Q6_K's kernel with BIAS 4, its
+ *     values taken 0..7, its scales the 6 bits − 32); r = (float)s1·d; with mins r = FMA(−dmin, (float)s2, r)
+ *     (fnmadd); acc = FMA(r, dy, acc) (a product and a sum, which GCC fuses)
+ *   q4_kx8's gemm (ggml_gemm_q4_K_8x8_q8_K, per = 2, above): per pair of groups k, acc = FMA(isum_k, d·dy, acc),
+ *     accm = FMA(imin_k, dmin·dy, accm); the value acc − accm. q2_kx8's (ggml_gemm_q2_K_8x8_q8_K, AVX-512): the
+ *     same per half block (8 groups of 16)
+ *   Q8_0, Q5_0 (as Q8_TILE: ggml's 8 lanes of an output, lane k the values 4k … 4k+3 of each block): 8 accumulators,
+ *     acc_k = FMA(isum_k, dw·dx, acc_k); the value hsum8's additions (lanes8_sum)
+ * A tile of fewer rows (d_out's last) unpacks zeros for the others and stores its own. Unpacking a tile costs about
+ * what ten input rows' products do, so the run is long (OP_RB 128: a chunk's input, ≤ 300 KB, stays in L2) and Q8_0 /
+ * Q5_0 take it from OP_LANES rows — a tile then serves at least as many input rows as it holds weight rows (measured,
+ * 960 × 2560: the row tiles win below 10–12 rows, this from 12–16); fewer rows stay in Q8_TILE, the same bits. */
+#define OP_LANES 16
+#define OP_RB 128
+#define KT_CHUNK 8
+#define Q0_CHUNK 32
+struct kt_prep {
+    uint8_t q[KT_CHUNK][QK_K / 4][OP_LANES][4];   /* [block][step][row]: values 4·step … 4·step + 3 of the row */
+    int32_t sc[KT_CHUNK][16][OP_LANES];             /* group scales (Q4_K / Q5_K: 8 groups, the others 16) */
+    int32_t mn[KT_CHUNK][16][OP_LANES];             /* group mins (Q2_K: 16, Q4_K / Q5_K: 8) */
+    float d[KT_CHUNK][OP_LANES], dmin[KT_CHUNK][OP_LANES];
+};
+struct q0_prep {
+    uint8_t q[Q0_CHUNK][QK8_0 / 4][OP_LANES][4];  /* [block][step][row]: values 4·step … 4·step + 3 (int8) */
+    int32_t sw[Q0_CHUNK][QK8_0 / 4][OP_LANES];    /* −128 × their sum (dp4s's VNNI form; Q0_BIAS) */
+    float d[Q0_CHUNK][OP_LANES];
+};
+static inline v16i32 ld16i(const int32_t *p) { v16i32 v; __builtin_memcpy(&v, p, 64); return v; }
+static inline uint32_t rd32(const uint8_t *p) { uint32_t v; __builtin_memcpy(&v, p, 4); return v; }
+#if defined(NN_NEON)
+/* acc + for each of 16 lanes the 4 products of its weight bytes w64[4l … 4l+3] (int8) with x4's 4 bytes (int8):
+ * sdot where the CPU has it, else ilanes32v's smull / saddlp / addp (exact either way) */
+static inline v16i32 dp4_neon(v16i32 acc, const uint8_t *w64, uint32_t x4) {
+    const int8x16_t xb = vreinterpretq_s8_u32(vdupq_n_u32(x4));
+    int32x4_t h[4];
+    __builtin_memcpy(h, &acc, 64);
+    for (int i = 0; i < 4; i++) {
+        const int8x16_t wv = vreinterpretq_s8_u8(vld1q_u8(w64 + 16 * i));
+#if defined(__ARM_FEATURE_DOTPROD)
+        h[i] = vdotq_s32(h[i], wv, xb);
+#else
+        h[i] = vaddq_s32(h[i], vpaddq_s32(vpaddlq_s16(vmull_s8(vget_low_s8(wv), vget_low_s8(xb))),
+                                          vpaddlq_s16(vmull_high_s8(wv, xb))));
+#endif
+    }
+    __builtin_memcpy(&acc, h, 64);
+    return acc;
 }
-void nn_linear_f32x16(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)d_in * 4, (size_t)d_in * 4, dot16_f32)
+#endif
+/* dp4u: acc + for each lane l the 4 products of its weight bytes w64[4l … 4l+3] (0..63) with x4's 4 input bytes
+ * (int8). AVX-512 VNNI's vpdpbusd (the weights unsigned, the input signed); AVX-VNNI's on halves; AVX2: maddubs then
+ * madd (a pair at most 2·63·128 in size: no saturation); else lane by lane. */
+static inline v16i32 dp4u(v16i32 acc, const uint8_t *w64, uint32_t x4) {
+#if defined(__AVX512VNNI__) && defined(__AVX512F__)
+    return (v16i32)_mm512_dpbusd_epi32((__m512i)acc, _mm512_loadu_si512(w64), _mm512_set1_epi32((int)x4));
+#elif defined(__AVX2__)
+    const __m256i xb = _mm256_set1_epi32((int)x4);
+    __m256i h[2];
+    __builtin_memcpy(h, &acc, 64);
+    for (int i = 0; i < 2; i++) {
+        const __m256i wv = _mm256_loadu_si256((const __m256i *)(const void *)(w64 + 32 * i));
+#if defined(__AVXVNNI__)
+        h[i] = _mm256_dpbusd_avx_epi32(h[i], wv, xb);
+#else
+        h[i] = _mm256_add_epi32(h[i], _mm256_madd_epi16(_mm256_maddubs_epi16(wv, xb), _mm256_set1_epi16(1)));
+#endif
+    }
+    __builtin_memcpy(&acc, h, 64);
+    return acc;
+#elif defined(NN_NEON)
+    return dp4_neon(acc, w64, x4);   /* (weights 0..63: the same values read as int8) */
+#else
+    v16u32 w;
+    __builtin_memcpy(&w, w64, 64);
+    for (int e = 0; e < 4; e++) acc += (v16i32)((w >> (8 * e)) & 255u) * (int32_t)(int8_t)(x4 >> (8 * e));
+    return acc;
+#endif
 }
-void nn_linear_f16x16(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)d_in * 2, (size_t)d_in * 2, dot16_f16)
+/* dp4ss: acc + for each lane l the 4 products of its weight bytes w64[4l … 4l+3] (int8, never −128: IQ4's levels)
+ * with x4's 4 input bytes (int8, never −128), by ggml's sign trick — |w| unsigned times x carrying w's sign: AVX-512
+ * VNNI's vpdpbusd (the sign by a masked negation: AVX-512 has no vpsignb), AVX-VNNI's on halves, AVX2 maddubs (a pair
+ * at most 2·127·127: no saturation) then madd; NEON's signed dot; else lane by lane (each byte sign-extended by
+ * shifts: the unsigned one left, the signed one right). Exact everywhere. (dp4u would saturate or misread levels past
+ * 127 if they were biased to unsigned, as ggml's tiled kernel notes for iq4_xs.) */
+static inline v16i32 dp4ss(v16i32 acc, const uint8_t *w64, uint32_t x4) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    const __m512i w = _mm512_loadu_si512(w64), x = _mm512_set1_epi32((int)x4);
+    const __m512i sx = _mm512_mask_sub_epi8(x, _mm512_movepi8_mask(w), _mm512_setzero_si512(), x);
+    return (v16i32)_mm512_dpbusd_epi32((__m512i)acc, _mm512_abs_epi8(w), sx);
+#elif defined(__AVX2__)
+    const __m256i xb = _mm256_set1_epi32((int)x4);
+    __m256i h[2];
+    __builtin_memcpy(h, &acc, 64);
+    for (int i = 0; i < 2; i++) {
+        const __m256i wv = _mm256_loadu_si256((const __m256i *)(const void *)(w64 + 32 * i));
+        const __m256i aw = _mm256_sign_epi8(wv, wv), sx = _mm256_sign_epi8(xb, wv);
+#if defined(__AVXVNNI__)
+        h[i] = _mm256_dpbusd_avx_epi32(h[i], aw, sx);
+#else
+        h[i] = _mm256_add_epi32(h[i], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), _mm256_set1_epi16(1)));
+#endif
+    }
+    __builtin_memcpy(&acc, h, 64);
+    return acc;
+#elif defined(NN_NEON)
+    return dp4_neon(acc, w64, x4);
+#else
+    v16u32 w;
+    __builtin_memcpy(&w, w64, 64);
+    for (int e = 0; e < 4; e++)
+        acc += ((v16i32)(w << (24 - 8 * e)) >> 24) * (int32_t)(int8_t)(x4 >> (8 * e));
+    return acc;
+#endif
 }
-void nn_linear_bf16x16(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)d_in * 2, (size_t)d_in * 2, dot16_bf16)
+/* dp4s: for each lane l the 4 products of its weight bytes w64[4l … 4l+3] (int8) with x4's 4 input bytes (int8, a
+ * Q8_0 input: never −128), summed. With VNNI (Q0_BIAS): vpdpbusd on x + 128 (unsigned) and the weights (signed),
+ * started at sw = −128·Σw (the prep's); AVX2: ggml's sign trick — |w| by maddubs with x carrying w's sign (a pair
+ * at most 2·128·127: no saturation), then madd; else lane by lane. */
+#if (defined(__AVX512VNNI__) && defined(__AVX512F__)) || defined(__AVXVNNI__)
+#define Q0_BIAS 1
+#else
+#define Q0_BIAS 0
+#endif
+static inline v16i32 dp4s(const int32_t *sw, const uint8_t *w64, uint32_t x4) {
+#if defined(__AVX512VNNI__) && defined(__AVX512F__)
+    return (v16i32)_mm512_dpbusd_epi32(_mm512_loadu_si512(sw), _mm512_set1_epi32((int)(x4 ^ 0x80808080u)),
+                                       _mm512_loadu_si512(w64));
+#elif defined(__AVX2__)
+    v16i32 acc;
+    __m256i h[2];
+#if defined(__AVXVNNI__)
+    const __m256i xb = _mm256_set1_epi32((int)(x4 ^ 0x80808080u));
+    for (int i = 0; i < 2; i++)
+        h[i] = _mm256_dpbusd_avx_epi32(_mm256_loadu_si256((const __m256i *)(const void *)(sw + 8 * i)), xb,
+                                       _mm256_loadu_si256((const __m256i *)(const void *)(w64 + 32 * i)));
+#else
+    (void)sw;
+    const __m256i xb = _mm256_set1_epi32((int)x4);
+    for (int i = 0; i < 2; i++) {
+        const __m256i wv = _mm256_loadu_si256((const __m256i *)(const void *)(w64 + 32 * i));
+        h[i] = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xb, wv)),
+                                 _mm256_set1_epi16(1));
+    }
+#endif
+    __builtin_memcpy(&acc, h, 64);
+    return acc;
+#elif defined(NN_NEON)
+    (void)sw;
+    return dp4_neon((v16i32){ 0 }, w64, x4);
+#else
+    (void)sw;
+    v16u32 w;
+    __builtin_memcpy(&w, w64, 64);
+    v16i32 acc = { 0 };
+    for (int e = 0; e < 4; e++)
+        acc += ((v16i32)(w << (24 - 8 * e)) >> 24) * (int32_t)(int8_t)(x4 >> (8 * e));
+    return acc;
+#endif
 }
-void nn_linear_f16(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)d_in * 2, (size_t)d_in * 2, dot_f16)
+/* a row's 256 values (one byte each) into the tile, row m of block b */
+static inline void kt_put(struct kt_prep *P, int b, int m, const uint8_t *v) {
+    for (int k = 0; k < QK_K / 4; k++) __builtin_memcpy(P->q[b][k][m], v + 4 * k, 4);
 }
-void nn_linear_bf16(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)d_in * 2, (size_t)d_in * 2, dot_bf16)
+/* KT_PREP(NAME, WBYTES, DOFF, body): kt_prep_NAME unpacks nm rows (w, w + ws, …) of c blocks of WBYTES bytes, w at the
+ * first of them. The body, for block wb of row m: the 256 values into v (32 bytes a run), the scales into P->sc[b][g][m]
+ * and, of the types with mins, P->mn[b][g][m] and P->dmin[b][m]; d is the fp16 at DOFF. */
+#define KT_PREP(NAME, WBYTES, DOFF, ...)                                                                            \
+    static void kt_prep_##NAME(const uint8_t *w, size_t ws, int nm, int c, struct kt_prep *P) {                     \
+        if (nm < OP_LANES) __builtin_memset(P, 0, sizeof *P);                                                       \
+        for (int b = 0; b < c; b++)                                                                                 \
+            for (int m = 0; m < nm; m++) {                                                                          \
+                const uint8_t *wb = w + (size_t)m * ws + (size_t)b * (WBYTES);                                      \
+                v32u8 v[QK_K / 32];                                                                                 \
+                __VA_ARGS__                                                                                         \
+                kt_put(P, b, m, (const uint8_t *)v);                                                                \
+                P->d[b][m] = f16s(wb + (DOFF));                                                                     \
+            }                                                                                                       \
+    }
+KT_PREP(q4_k, Q4_K_BYTES, 0,
+    for (int k = 0; k < 4; k++) {   /* (group 2k the low nibbles of 32 bytes, 2k + 1 the high) */
+        const v32u8 q = ld32(wb + 16 + 32 * k);
+        v[2 * k] = q & 15;
+        v[2 * k + 1] = q >> 4;
+    }
+    for (int g = 0; g < 8; g++) scale_min_k4(g, wb + 4, &P->sc[b][g][m], &P->mn[b][g][m]);
+    P->dmin[b][m] = f16s(wb + 2);)
+KT_PREP(q5_k, Q5_K_BYTES, 0,
+    const v32u8 qh = ld32(wb + 16);
+    for (int k = 0; k < 4; k++) q5k_values(wb, qh, k, &v[2 * k], &v[2 * k + 1]);
+    for (int g = 0; g < 8; g++) scale_min_k4(g, wb + 4, &P->sc[b][g][m], &P->mn[b][g][m]);
+    P->dmin[b][m] = f16s(wb + 2);)
+KT_PREP(q6_k, Q6_K_BYTES, 208,
+    for (int h = 0; h < 2; h++) q6k_values(wb, h, v + 4 * h);
+    for (int g = 0; g < 16; g++) P->sc[b][g][m] = (int8_t)wb[192 + g];)
+KT_PREP(q2_k, Q2_K_BYTES, 80,
+    for (int j = 0; j < 2; j++) {   /* (as q2k_lanes: run 4j + k the bits 2k, 2k+1 of 32 bytes) */
+        const v32u8 q = ld32(wb + 16 + 32 * j);
+        for (int k = 0; k < 4; k++) v[4 * j + k] = (q >> (2 * k)) & 3;
+    }
+    for (int g = 0; g < 16; g++) {
+        P->sc[b][g][m] = wb[g] & 15;
+        P->mn[b][g][m] = wb[g] >> 4;
+    }
+    P->dmin[b][m] = f16s(wb + 82);)
+KT_PREP(q3_k, Q3_K_BYTES, 108,
+    const v32u8 hm = ld32(wb);
+    for (int j = 0; j < 2; j++) {   /* (as q3k_lanes, the values 0..7: the 2 bits and hmask's bit 4j + k as 4) */
+        const v32u8 q = ld32(wb + 32 + 32 * j);
+        for (int k = 0; k < 4; k++) v[4 * j + k] = ((q >> (2 * k)) & 3) | (((hm >> (4 * j + k)) & 1) << 2);
+    }
+    int8_t sc[16];
+    q3k_scales(wb, sc);
+    for (int g = 0; g < 16; g++) P->sc[b][g][m] = sc[g];)
+/* IQ4_XS: the levels kept signed (int8's bytes, read by dp4ss), the 8 scales ls − 32 */
+KT_PREP(iq4_xs, IQ4_XS_BYTES, 0,
+    for (int g = 0; g < 8; g++) {
+        v[g] = (v32u8)iq4_levels(wb + 8 + 16 * g);
+        P->sc[b][g][m] = iq4xs_scale(wb, g);
+    })
+/* Q8_0 / Q5_0 (VALS: a block's 32 values as int8); with Q0_BIAS also each step's −128·Σw, from the transposed bytes
+ * (each lane's 4 bytes sign-extended by shifts: the unsigned shift left, the signed one right) */
+#define Q0_PREP(NAME, WBYTES, VALS)                                                                                 \
+    static void q0_prep_##NAME(const uint8_t *w, size_t ws, int nm, int c, struct q0_prep *P) {                     \
+        if (nm < OP_LANES) __builtin_memset(P, 0, sizeof *P);                                                       \
+        for (int b = 0; b < c; b++)                                                                                 \
+            for (int m = 0; m < nm; m++) {                                                                          \
+                const uint8_t *wb = w + (size_t)m * ws + (size_t)b * (WBYTES);                                      \
+                const v32i8 v = VALS(wb);                                                                           \
+                uint8_t vb[QK8_0];                                                                                  \
+                __builtin_memcpy(vb, &v, QK8_0);                                                                    \
+                for (int k = 0; k < QK8_0 / 4; k++) __builtin_memcpy(P->q[b][k][m], vb + 4 * k, 4);                 \
+                P->d[b][m] = f16s(wb);                                                                              \
+            }                                                                                                       \
+        if (Q0_BIAS)                                                                                                \
+            for (int b = 0; b < c; b++)                                                                             \
+                for (int k = 0; k < QK8_0 / 4; k++) {                                                               \
+                    v16u32 u;                                                                                       \
+                    __builtin_memcpy(&u, P->q[b][k], 64);                                                           \
+                    const v16i32 s = ((v16i32)(u << 24) >> 24) + ((v16i32)(u << 16) >> 24) +                        \
+                                     ((v16i32)(u << 8) >> 24) + ((v16i32)u >> 24);                                  \
+                    const v16i32 sw = s * -128;                                                                     \
+                    __builtin_memcpy(P->sw[b][k], &sw, 64);                                                         \
+                }                                                                                                   \
+    }
+Q0_PREP(q8_0, Q8_0_BYTES, q8_0_values)
+Q0_PREP(q5_0, Q5_0_BYTES, q5_0_values)
+Q0_PREP(iq4_nl, IQ4_NL_BYTES, iq4_nl_values)
+Q0_PREP(q4_0, Q4_0_BYTES, q4_0_values)
+/* group g's dot for the 16 rows against input block xb, in groups of 4·N4 values (N4 8: Q4_K's / Q5_K's 32, 4:
+ * Q2_K's 16); kt_gsum the input's sum over that group (Q8_K's sums are of 16) */
+static inline v16i32 kt_group(const struct kt_prep *P, int b, int g, int n4, const uint8_t *xb) {
+    v16i32 ag = { 0 };
+    for (int k = n4 * g; k < n4 * g + n4; k++) ag = dp4u(ag, P->q[b][k][0], rd32(xb + 4 + 4 * k));
+    return ag;
 }
-void nn_linear_q8_0(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)(d_in / QK8_0) * Q8_0_BYTES, (size_t)(d_in / QK8_0) * Q8_0_BYTES, dot_q8_0)
+static inline int kt_gsum(const uint8_t *xb, int g, int n4) {
+    return n4 == 4 ? q8k_bsum(xb, g) : q8k_bsum(xb, 2 * g) + q8k_bsum(xb, 2 * g + 1);
 }
-void nn_linear_q5_0(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)(d_in / QK8_0) * Q8_0_BYTES, (size_t)(d_in / QK8_0) * Q5_0_BYTES, dot_q5_0)
-}
-void nn_linear_q4_k(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * Q4_K_BYTES, dot_q4_k)
-}
+/* OP_FN(NAME, BLOCK, XBYTES, WBYTES, PREP_T, PREP, CHUNK, NACC, VALUE, body): op_NAME(a, j0, j1, r1) for weight
+ * rows j0 … j1 − 1 and input rows 0 … r1 − 1. BLOCK values a block, XBYTES / WBYTES an input / weight block's bytes;
+ * PREP unpacks CHUNK blocks of a tile into P (a PREP_T); the body updates the lanes' NACC accumulators acc[] for
+ * input block xb, block b of the chunk; VALUE the lanes' outputs from the accumulators A[]. */
+#define OP_FN(NAME, BLOCK, XBYTES, WBYTES, PREP_T, PREP, CHUNK, NACC, VALUE, ...)                                   \
+    static void op_##NAME(const struct lin *a, int j0, int j1, int r1) {                                            \
+        LIN_UNPACK;                                                                                                 \
+        const int nb = d_in / (BLOCK);                                                                              \
+        const size_t xs = (size_t)nb * (XBYTES), ws = (size_t)nb * (WBYTES);                                        \
+        PREP_T P;                                                                                                   \
+        v16f accs[OP_RB][NACC];                                                                                     \
+        for (int rb = 0; rb < r1; rb += OP_RB) {                                                                    \
+            const int re = rb + OP_RB < r1 ? rb + OP_RB : r1;                                                       \
+            for (int j = j0; j < j1; j += OP_LANES) {                                                               \
+                const int nm = j1 - j < OP_LANES ? j1 - j : OP_LANES;                                               \
+                for (int r = 0; r < re - rb; r++)                                                                   \
+                    for (int i = 0; i < (NACC); i++) accs[r][i] = (v16f){ 0 };                                      \
+                for (int b0 = 0; b0 < nb; b0 += (CHUNK)) {                                                          \
+                    const int c = nb - b0 < (CHUNK) ? nb - b0 : (CHUNK);                                            \
+                    PREP((const uint8_t *)W + (size_t)j * ws + (size_t)b0 * (WBYTES), ws, nm, c, &P);               \
+                    for (int r = rb; r < re; r++) {                                                                 \
+                        v16f acc[NACC];                                                                             \
+                        for (int i = 0; i < (NACC); i++) acc[i] = accs[r - rb][i];                                  \
+                        const uint8_t *xr = (const uint8_t *)xq + (size_t)r * xs + (size_t)b0 * (XBYTES);           \
+                        for (int b = 0; b < c; b++) {                                                               \
+                            const uint8_t *xb = xr + (size_t)b * (XBYTES);                                          \
+                            __VA_ARGS__                                                                             \
+                        }                                                                                           \
+                        for (int i = 0; i < (NACC); i++) accs[r - rb][i] = acc[i];                                  \
+                    }                                                                                               \
+                }                                                                                                   \
+                for (int r = rb; r < re; r++) {                                                                     \
+                    const v16f *A = accs[r - rb];                                                                   \
+                    const v16f v = VALUE;                                                                           \
+                    for (int m = 0; m < nm; m++)                                                                    \
+                        out[(size_t)r * d_out + j + m] = canon(bias ? v[m] + bias[j + m] : v[m]);                   \
+                }                                                                                                   \
+            }                                                                                                       \
+        }                                                                                                           \
+    }
+/* the tiled body of the types with scales and mins, groups of 4·N4 values (one kernel in ggml-cpu/tiled: Q4_K and
+ * Q5_K 8 groups of 32, N4 8; Q2_K 16 of 16, N4 4) */
+#define KT_SCMIN_BODY(N4)                                                                                           \
+    v16i32 s1 = { 0 }, s2 = { 0 };                                                                                  \
+    for (int g = 0; g < QK_K / 4 / (N4); g++) {                                                                     \
+        s1 += kt_group(&P, b, g, (N4), xb) * ld16i(P.sc[b][g]);                                                     \
+        s2 += ld16i(P.mn[b][g]) * kt_gsum(xb, g, (N4));                                                             \
+    }                                                                                                               \
+    v16f rr = __builtin_convertvector(s1, v16f) * ld16f(P.d[b]);                                                    \
+    rr = fma16(-ld16f(P.dmin[b]), __builtin_convertvector(s2, v16f), rr);                                           \
+    acc[0] = fma16(rr, (v16f){ 0 } + q8k_d(xb), acc[0]);
+OP_FN(q2_kt, QK_K, Q8_K_BYTES, Q2_K_BYTES, struct kt_prep, kt_prep_q2_k, KT_CHUNK, 1, A[0], KT_SCMIN_BODY(4))
+OP_FN(q4_kt, QK_K, Q8_K_BYTES, Q4_K_BYTES, struct kt_prep, kt_prep_q4_k, KT_CHUNK, 1, A[0], KT_SCMIN_BODY(8))
+OP_FN(q5_kt, QK_K, Q8_K_BYTES, Q5_K_BYTES, struct kt_prep, kt_prep_q5_k, KT_CHUNK, 1, A[0], KT_SCMIN_BODY(8))
+/* the tiled body of the types with signed scales and no mins (one kernel in ggml-cpu/tiled: Q6_K and Q3_K, 16 groups
+ * of 16, the values taken unsigned (dp4u) and BIAS times the input's sums of 16 subtracted; IQ4_XS, 8 groups of 32,
+ * its levels signed (dp4ss), BIAS 0 — ggml biases them by 128 and subtracts 128·the sums: the same integers) */
+#define KT_BIAS_BODY(BIAS, N4, DP)                                                                                  \
+    v16i32 s1 = { 0 };                                                                                              \
+    for (int g = 0; g < QK_K / 4 / (N4); g++) {                                                                     \
+        v16i32 ag = (v16i32){ 0 } + -(BIAS) * kt_gsum(xb, g, (N4));                                                 \
+        for (int k = (N4) * g; k < (N4) * g + (N4); k++) ag = DP(ag, P.q[b][k][0], rd32(xb + 4 + 4 * k));           \
+        s1 += ag * ld16i(P.sc[b][g]);                                                                               \
+    }                                                                                                               \
+    const v16f rr = __builtin_convertvector(s1, v16f) * ld16f(P.d[b]);                                              \
+    acc[0] = fma16(rr, (v16f){ 0 } + q8k_d(xb), acc[0]);
+OP_FN(q3_kt, QK_K, Q8_K_BYTES, Q3_K_BYTES, struct kt_prep, kt_prep_q3_k, KT_CHUNK, 1, A[0], KT_BIAS_BODY(4, 4, dp4u))
+OP_FN(q6_kt, QK_K, Q8_K_BYTES, Q6_K_BYTES, struct kt_prep, kt_prep_q6_k, KT_CHUNK, 1, A[0], KT_BIAS_BODY(32, 4, dp4u))
+OP_FN(iq4_xst, QK_K, Q8_K_BYTES, IQ4_XS_BYTES, struct kt_prep, kt_prep_iq4_xs, KT_CHUNK, 1, A[0],
+      KT_BIAS_BODY(0, 8, dp4ss))
+/* a repacked gemm's body (groups of 4·N4 values, PER groups to one FMA pair: Q4_K 2 of 32, Q2_K 8 of 16) */
+#define KX8_BODY(N4, PER)                                                                                           \
+    const float dy = q8k_d(xb);                                                                                     \
+    const v16f dd = ld16f(P.d[b]) * dy, dm = ld16f(P.dmin[b]) * dy;                                                 \
+    for (int k = 0; k < QK_K / 4 / (N4); k += (PER)) {                                                              \
+        v16i32 pk = { 0 }, mk = { 0 };                                                                              \
+        for (int g = k; g < k + (PER); g++) {                                                                       \
+            pk += kt_group(&P, b, g, (N4), xb) * ld16i(P.sc[b][g]);                                                 \
+            mk += ld16i(P.mn[b][g]) * kt_gsum(xb, g, (N4));                                                         \
+        }                                                                                                           \
+        acc[0] = fma16(__builtin_convertvector(pk, v16f), dd, acc[0]);                                              \
+        acc[1] = fma16(__builtin_convertvector(mk, v16f), dm, acc[1]);                                              \
+    }
+OP_FN(q2_kx8g, QK_K, Q8_K_BYTES, Q2_K_BYTES, struct kt_prep, kt_prep_q2_k, KT_CHUNK, 2, A[0] - A[1], KX8_BODY(4, 8))
+OP_FN(q4_kx8g, QK_K, Q8_K_BYTES, Q4_K_BYTES, struct kt_prep, kt_prep_q4_k, KT_CHUNK, 2, A[0] - A[1], KX8_BODY(8, 2))
+#define Q0_VALUE ((A[4] + A[0]) + (A[6] + A[2])) + ((A[5] + A[1]) + (A[7] + A[3]))
+#define Q0_BODY                                                                                                     \
+    const v16f d = ld16f(P.d[b]) * f16s(xb);                                                                        \
+    for (int k = 0; k < QK8_0 / 4; k++)                                                                             \
+        acc[k] = fma16(__builtin_convertvector(dp4s(P.sw[b][k], P.q[b][k][0], rd32(xb + 2 + 4 * k)), v16f), d, acc[k]);
+OP_FN(q8_0o, QK8_0, Q8_0_BYTES, Q8_0_BYTES, struct q0_prep, q0_prep_q8_0, Q0_CHUNK, 8, Q0_VALUE, Q0_BODY)
+OP_FN(q5_0o, QK8_0, Q8_0_BYTES, Q5_0_BYTES, struct q0_prep, q0_prep_q5_0, Q0_CHUNK, 8, Q0_VALUE, Q0_BODY)
+OP_FN(iq4_nlo, QK8_0, Q8_0_BYTES, IQ4_NL_BYTES, struct q0_prep, q0_prep_iq4_nl, Q0_CHUNK, 8, Q0_VALUE, Q0_BODY)
+OP_FN(q4_0o, QK8_0, Q8_0_BYTES, Q4_0_BYTES, struct q0_prep, q0_prep_q4_0, Q0_CHUNK, 8, Q0_VALUE, Q0_BODY)
+/* a repacked IQ4_NL's or Q4_0's gemm (ggml_gemm_iq4_nl_8x8_q8_0 / _q4_0_8x8_q8_0, AVX-512 or AVX2:
+ * gemm_q4_b32_8x8_q8_0_lut_avx): per block the integer sum of its 32 products, acc = FMA(isum, dw·dx, acc) — for each
+ * output what its gemv does */
+#define Q0X8_BODY                                                                                                   \
+    const v16f d = ld16f(P.d[b]) * f16s(xb);                                                                        \
+    v16i32 s = { 0 };                                                                                               \
+    for (int k = 0; k < QK8_0 / 4; k++) s += dp4s(P.sw[b][k], P.q[b][k][0], rd32(xb + 2 + 4 * k));                 \
+    acc[0] = fma16(__builtin_convertvector(s, v16f), d, acc[0]);
+OP_FN(iq4_nlx8o, QK8_0, Q8_0_BYTES, IQ4_NL_BYTES, struct q0_prep, q0_prep_iq4_nl, Q0_CHUNK, 1, A[0], Q0X8_BODY)
+OP_FN(q4_0x8o, QK8_0, Q8_0_BYTES, Q4_0_BYTES, struct q0_prep, q0_prep_q4_0, Q0_CHUNK, 1, A[0], Q0X8_BODY)
+/* OP_LIN(NAME): lin_NAME, op_NAME over every input row; OP_EXPORT(NAME): that, and the nn_linear_NAME of a type whose
+ * every batch it is */
+#define OP_LIN(NAME) static void lin_##NAME(const struct lin *a, int j0, int j1) { op_##NAME(a, j0, j1, a->rows); }
+#define OP_EXPORT(NAME) OP_LIN(NAME) LIN_EXPORT(NAME, LINEAR(lin_##NAME, OP_LANES))
+OP_LIN(q8_0o)
+OP_LIN(q5_0o)
+OP_LIN(iq4_nlo)
+OP_LIN(iq4_nlx8o)
+OP_LIN(q4_0o)
+OP_LIN(q4_0x8o)
+OP_EXPORT(q2_kt)
+OP_EXPORT(q3_kt)
+OP_EXPORT(q4_kt)
+OP_EXPORT(q5_kt)
+OP_EXPORT(q6_kt)
+OP_EXPORT(iq4_xst)
+/* Q8_0 / Q5_0 / Q4_0: OP_LANES input rows or more as the outer product, 2 … OP_LANES − 1 in the row tiles, one row (a
+ * step) row by row (the same bits). IQ4_NL the same from 2 rows (tinyBLAS); one row is its vec_dot (dot_iq4_nl), at
+ * any length. */
+#define Q8_PICK(NAME)                                                                                               \
+    if (rows >= OP_LANES) { LINEAR(lin_##NAME##o, OP_LANES) }                                                       \
+    else if (rows == 1 && d_in / QK8_0 <= Q8_ROW_MAX) { LINEAR(lin_##NAME##r, 1) }                                  \
+    else { LINEAR(lin_##NAME, 1) }
+LIN_EXPORT(q8_0, Q8_PICK(q8_0))
+LIN_EXPORT(q5_0, Q8_PICK(q5_0))
+LIN_EXPORT(q4_0, Q8_PICK(q4_0))
+LIN_EXPORT(iq4_nl, if (rows >= OP_LANES) { LINEAR(lin_iq4_nlo, OP_LANES) }
+                   else if (rows == 1) { LINEAR(lin_iq4_nlr, 1) }
+                   else { LINEAR(lin_iq4_nl, 1) })
+
 /* the same weights as llama.cpp computes them once repacked (d_out a multiple of 8; the rows stay in the file's
  * layout, only the arithmetic is the repacked kernel's). Its mul_mat (repack.cpp, forward_mul_mat_one_chunk) takes
- * every input row of the batch at once: the gemm over the first rows − rows % 4, the gemv over the rest */
-void nn_linear_q4_kx8(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    const size_t xb = (size_t)(d_in / QK_K) * Q8_K_BYTES, wb = (size_t)(d_in / QK_K) * Q4_K_BYTES;
-    ROWS_LOOP(0, rows - rows % 4, xb, wb, dot_q4_kx8_gemm)
-    ROWS_LOOP(rows - rows % 4, rows, xb, wb, dot_q4_kx8)
-}
-void nn_linear_q6_k(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * Q6_K_BYTES, dot_q6_k)
-}
-void nn_linear_q4_kt(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * Q4_K_BYTES, dot_q4_kt)
-}
-void nn_linear_q6_kt(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out) {
-    ROW_LOOP((size_t)(d_in / QK_K) * Q8_K_BYTES, (size_t)(d_in / QK_K) * Q6_K_BYTES, dot_q6_kt)
-}
+ * every input row of the batch at once: the gemm over the first rows − rows % 4 (the K-quant tiles), the gemv over
+ * the rest. (The gemv's rows 8 weight rows at a time: d_out is a multiple of 8, as for llama.cpp's repacking —
+ * kernels.lua refuses another; the pool's chunks are whole groups of 16, the last ending at d_out.) Q2_K's and
+ * Q4_K's, one body. */
+#define KX8_LINEAR(NAME, WBYTES)                                                                                    \
+    LINEAR_FN(NAME, OP_LANES,                                                                                       \
+        const size_t xb = (size_t)(d_in / QK_K) * Q8_K_BYTES, wb = (size_t)(d_in / QK_K) * (WBYTES);                \
+        op_##NAME##g(a, j0, j1, rows - rows % 4);                                                                   \
+        for (int r = rows - rows % 4; r < rows; r++) {                                                              \
+            const uint8_t *xr = (const uint8_t *)xq + (size_t)r * xb;                                               \
+            float *y = out + (size_t)r * d_out;                                                                     \
+            for (int j = j0; j + 8 <= j1; j += 8) {                                                                 \
+                float s[8];                                                                                         \
+                NAME##_gemv8(xr, (const uint8_t *)W + (size_t)j * wb, wb, d_in, s);                                 \
+                for (int i = 0; i < 8; i++) y[j + i] = canon(bias ? s[i] + bias[j + i] : s[i]);                     \
+            }                                                                                                       \
+        })
+KX8_LINEAR(q2_kx8, Q2_K_BYTES)
+KX8_LINEAR(q4_kx8, Q4_K_BYTES)
+/* The repacked types of 32-value blocks over Q8_0 input (ggml_gemv_iq4_nl_8x8_q8_0 / _q4_0_8x8_q8_0 / their gemm,
+ * x86's gemv_q4_b32_8x8_q8_0_lut_avx / gemm_…: the values by a table — IQ4_NL's levels, Q4_0's nibbles stored ^ 8 and
+ * sign-extended, which is nibble − 8 — d_out a multiple of 8): per block one integer, the
+ * sum of its 32 products, and acc = FMA(isum, dw·dx, acc). The gemm does for each output exactly what the gemv does,
+ * so the batch's rows need not be split as the K-quants' are: OP_LANES rows or more go to the outer product
+ * (Q0X8_BODY), fewer each through Q0X8_GEMV — 8 weight rows at a time, each read straight through, Q0X8_CHUNK blocks
+ * of integers before their floats (as GEMV8_FN). */
+#define Q0X8_CHUNK 32
+#define Q0X8_GEMV(NAME, WBYTES, VALS)                                                                               \
+    static void NAME##_gemv8(const uint8_t *x, const uint8_t *w, size_t wrow, int n, float *out) {                  \
+        v8f acc = { 0 };                                                                                            \
+        const int nb = n / QK8_0;                                                                                   \
+        for (int b0 = 0; b0 < nb; b0 += Q0X8_CHUNK) {                                                               \
+            const int c = nb - b0 < Q0X8_CHUNK ? nb - b0 : Q0X8_CHUNK;                                              \
+            v8i32 isum[Q0X8_CHUNK];                                                                                 \
+            uint16_t dh[Q0X8_CHUNK][8];                                                                             \
+            for (int r = 0; r < 8; r++) {                                                                           \
+                const uint8_t *wr = w + (size_t)r * wrow + (size_t)b0 * (WBYTES), *xb = x + (size_t)b0 * Q8_0_BYTES; \
+                for (int b = 0; b < c; b++, wr += (WBYTES), xb += Q8_0_BYTES) {                                     \
+                    isum[b][r] = ilanes_sum(ilanes32v(VALS(wr), (v32i8)ld32(xb + 2)));                              \
+                    dh[b][r] = rd16(wr);                                                                            \
+                }                                                                                                   \
+            }                                                                                                       \
+            for (int b = 0; b < c; b++) {                                                                           \
+                const v8f dd = f16x8(dh[b]) * f16s(x + (size_t)(b0 + b) * Q8_0_BYTES);                              \
+                const v8f fi = __builtin_convertvector(isum[b], v8f);                                               \
+                v8f a;                                                                                              \
+                for (int l = 0; l < 8; l++) a[l] = FMA(fi[l], dd[l], acc[l]);                                       \
+                acc = a;                                                                                            \
+            }                                                                                                       \
+        }                                                                                                           \
+        __builtin_memcpy(out, &acc, 32);                                                                            \
+    }                                                                                                               \
+    static void lin_##NAME##r(const struct lin *a, int j0, int j1) {                                                \
+        LIN_UNPACK;                                                                                                 \
+        const size_t xs = (size_t)(d_in / QK8_0) * Q8_0_BYTES, ws = (size_t)(d_in / QK8_0) * (WBYTES);              \
+        for (int r = 0; r < rows; r++) {                                                                            \
+            const uint8_t *xr = (const uint8_t *)xq + (size_t)r * xs;                                               \
+            float *y = out + (size_t)r * d_out;                                                                     \
+            for (int j = j0; j + 8 <= j1; j += 8) {                                                                 \
+                float s[8];                                                                                         \
+                NAME##_gemv8(xr, (const uint8_t *)W + (size_t)j * ws, ws, d_in, s);                                 \
+                for (int i = 0; i < 8; i++) y[j + i] = canon(bias ? s[i] + bias[j + i] : s[i]);                     \
+            }                                                                                                       \
+        }                                                                                                           \
+    }                                                                                                               \
+    LIN_EXPORT(NAME, if (rows >= OP_LANES) { LINEAR(lin_##NAME##o, OP_LANES) } else { LINEAR(lin_##NAME##r, 8) })
+Q0X8_GEMV(iq4_nlx8, IQ4_NL_BYTES, iq4_nl_values)
+Q0X8_GEMV(q4_0x8, Q4_0_BYTES, q4_0_values)
 
 /* ── dequantisation: n values (a multiple of the block) to floats, in ggml's order of operations (ggml's floats bit
  * for bit, but a NaN is always 0x7fc00000: canon) ───────────────────────────────────────────────────────────────── */
 void nn_dequant_f16(const void *src, int n, float *out) {
     const uint8_t *p = (const uint8_t *)src;
-    for (int i = 0; i < n; i++) out[i] = canon(nn_f16_to_f32(rd16(p + 2 * i)));
+    for (int i = 0; i < n; i++) out[i] = canon(f16_to_f32(rd16(p + 2 * i)));
 }
 void nn_dequant_bf16(const void *src, int n, float *out) {
     const uint8_t *p = (const uint8_t *)src;
     for (int i = 0; i < n; i++) out[i] = canon(bf16_to_f32(rd16(p + 2 * i)));
 }
-void nn_dequant_q8_0(const void *src, int n, float *out) {
-    const uint8_t *p = (const uint8_t *)src;
-    for (int b = 0; b < n / QK8_0; b++, p += Q8_0_BYTES, out += QK8_0) {
-        const float d = nn_f16_to_f32(rd16(p));
-        const int8_t *q = (const int8_t *)(p + 2);
-        for (int j = 0; j < QK8_0; j++) out[j] = canon(q[j] * d);
+/* blocks of 32, a value times the block's scale (ggml's dequantize_row_q8_0, _q5_0, _iq4_nl, _q4_0) */
+#define DEQUANT_Q0(NAME, WBYTES, VALS)                                                                              \
+    void nn_dequant_##NAME(const void *src, int n, float *out) {                                                    \
+        const uint8_t *p = (const uint8_t *)src;                                                                    \
+        for (int b = 0; b < n / QK8_0; b++, p += (WBYTES), out += QK8_0) {                                          \
+            const float d = f16_to_f32(rd16(p));                                                                    \
+            const v32i8 v = VALS(p);                                                                                \
+            int8_t q[QK8_0];                                                                                        \
+            __builtin_memcpy(q, &v, QK8_0);                                                                         \
+            for (int j = 0; j < QK8_0; j++) out[j] = canon((float)q[j] * d);                                        \
+        }                                                                                                           \
     }
-}
-void nn_dequant_q5_0(const void *src, int n, float *out) {
+DEQUANT_Q0(q8_0, Q8_0_BYTES, q8_0_values)
+DEQUANT_Q0(q5_0, Q5_0_BYTES, q5_0_values)
+DEQUANT_Q0(iq4_nl, IQ4_NL_BYTES, iq4_nl_values)
+DEQUANT_Q0(q4_0, Q4_0_BYTES, q4_0_values)
+/* (ggml's dequantize_row_q2_K: per group of 16 dl = d·scale, ml = dmin·min, then dl·value − ml) */
+void nn_dequant_q2_k(const void *src, int n, float *out) {
     const uint8_t *p = (const uint8_t *)src;
-    for (int b = 0; b < n / QK8_0; b++, p += Q5_0_BYTES, out += QK8_0) {
-        const float d = nn_f16_to_f32(rd16(p));
-        uint32_t qh = (uint32_t)p[2] | ((uint32_t)p[3] << 8) | ((uint32_t)p[4] << 16) | ((uint32_t)p[5] << 24);
-        const uint8_t *qs = p + 6;
-        for (int j = 0; j < QK8_0 / 2; j++) {
-            int x0 = (int)((qs[j] & 0x0f) | (((qh >> j) & 1u) << 4)) - 16;
-            int x1 = (int)((qs[j] >> 4) | (((qh >> (j + 16)) & 1u) << 4)) - 16;
-            out[j] = canon(x0 * d);
-            out[j + QK8_0 / 2] = canon(x1 * d);
+    for (int b = 0; b < n / QK_K; b++, p += Q2_K_BYTES) {
+        const float d = f16_to_f32(rd16(p + 80)), min = f16_to_f32(rd16(p + 82));
+        for (int e = 0; e < QK_K; e++) {
+            const float dl = d * (float)(p[e / 16] & 15), ml = min * (float)(p[e / 16] >> 4);
+            const int v = (p[16 + 32 * (e / 128) + e % 32] >> (2 * (e % 128 / 32))) & 3;
+            out[e] = canon(dl * (float)v - ml);
         }
+        out += QK_K;
     }
 }
-void nn_dequant_q4_k(const void *src, int n, float *out) {
+/* (ggml's dequantize_row_q3_K: per group of 16, dl = d·(scale − 32), then each value dl·(2 bits − (hbit ? 0 : 4))) */
+void nn_dequant_q3_k(const void *src, int n, float *out) {
     const uint8_t *p = (const uint8_t *)src;
-    for (int b = 0; b < n / QK_K; b++, p += Q4_K_BYTES) {
-        const float d = nn_f16_to_f32(rd16(p)), min = nn_f16_to_f32(rd16(p + 2));
-        const uint8_t *q = p + 16;
-        for (int g = 0; g < 8; g += 2, q += 32) {
+    for (int b = 0; b < n / QK_K; b++, p += Q3_K_BYTES) {
+        const float d = f16_to_f32(rd16(p + 108));
+        int8_t sc[16];
+        q3k_scales(p, sc);
+        for (int e = 0; e < QK_K; e++) {
+            const int h = e / 128, j = e % 128 / 32, l = e % 32;
+            const float dl = d * (float)sc[e / 16];
+            const int v = ((p[32 + 32 * h + l] >> (2 * j)) & 3) - (((p[l] >> (4 * h + j)) & 1) ? 0 : 4);
+            out[e] = canon(dl * (float)v);
+        }
+        out += QK_K;
+    }
+}
+/* (ggml's dequantize_row_q4_K and _q5_K, one but for the 5th bit: per group of 32 d·scale·value − dmin·min; five:
+ * blocks of Q5_K, value 64k + i's 5th bit qh[i % 32]'s bit 2k + i / 32, the nibbles after qh) */
+static inline __attribute__((always_inline)) void dequant_k4(const uint8_t *p, int n, float *out, const int five) {
+    for (int b = 0; b < n / QK_K; b++, p += five ? Q5_K_BYTES : Q4_K_BYTES) {
+        const float d = f16_to_f32(rd16(p)), min = f16_to_f32(rd16(p + 2));
+        const uint8_t *qh = p + 16, *q = five ? p + 48 : p + 16;
+        for (int g = 0; g < 8; g += 2, q += 32) {   /* (two groups in 32 bytes: the low nibbles, then the high) */
             int sc, m;
             scale_min_k4(g, p + 4, &sc, &m);
             const float d1 = d * sc, m1 = min * m;
             scale_min_k4(g + 1, p + 4, &sc, &m);
             const float d2 = d * sc, m2 = min * m;
-            for (int l = 0; l < 32; l++) *out++ = canon(d1 * (q[l] & 0x0f) - m1);
-            for (int l = 0; l < 32; l++) *out++ = canon(d2 * (q[l] >> 4) - m2);
+            for (int l = 0; l < 32; l++) *out++ = canon(d1 * ((q[l] & 0x0f) + (five ? ((qh[l] >> g) & 1) * 16 : 0)) - m1);
+            for (int l = 0; l < 32; l++) *out++ = canon(d2 * ((q[l] >> 4) + (five ? ((qh[l] >> (g + 1)) & 1) * 16 : 0)) - m2);
         }
     }
 }
+void nn_dequant_q4_k(const void *src, int n, float *out) { dequant_k4((const uint8_t *)src, n, out, 0); }
+void nn_dequant_q5_k(const void *src, int n, float *out) { dequant_k4((const uint8_t *)src, n, out, 1); }
 void nn_dequant_q6_k(const void *src, int n, float *out) {
     const uint8_t *p = (const uint8_t *)src;
     for (int b = 0; b < n / QK_K; b++, p += Q6_K_BYTES) {
-        const float d = nn_f16_to_f32(rd16(p + 208));
+        const float d = f16_to_f32(rd16(p + 208));
         const uint8_t *ql = p, *qh = p + 128;
         const int8_t *sc = (const int8_t *)(p + 192);
         for (int h = 0; h < 2; h++, out += 128, ql += 64, qh += 32, sc += 8) {
@@ -632,44 +2417,127 @@ void nn_dequant_q6_k(const void *src, int n, float *out) {
         }
     }
 }
-
-/* ── the graph's other operations, as ggml-cpu computes them for one token (ops.cpp, vec.h, vec.cpp) ─────────────── */
-
-/* RMS_NORM then MUL by the weight: each x·x a float, summed in a double; mean = (float)(sum / n);
- * scale = 1/sqrtf(mean + eps); out = (x·scale)·w */
-void nn_rms_norm(const float *x, int n, float eps, const float *w, float *out) {
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) sum += (double)(x[i] * x[i]);
-    const float mean = (float)(sum / n);
-    const float scale = 1.0f / sqrtf(mean + eps);
-    for (int i = 0; i < n; i++) out[i] = canon((x[i] * scale) * w[i]);
-}
-
-/* ROPE's cache for one position (ggml_rope_cache_init without scaling): theta_scale = powf(freq_base, −2/n_dims);
- * theta = pos, then ·theta_scale per pair; cache[2i] = cosf(theta), cache[2i+1] = sinf(theta) (libm's, as ggml) —
- * n_dims / 2 pairs */
-void nn_rope_cache(int pos, float freq_base, int n_dims, float *cache) {
-    const float theta_scale = powf(freq_base, -2.0f / (float)n_dims);
-    float theta = (float)pos;
-    for (int i = 0; i < n_dims / 2; i++) {
-        cache[2 * i] = canon(cosf(theta));
-        cache[2 * i + 1] = canon(sinf(theta));
-        theta = theta * theta_scale;
+/* (ggml's dequantize_row_iq4_xs: per group of 32 dl = d·(ls − 32), each value dl·level) */
+void nn_dequant_iq4_xs(const void *src, int n, float *out) {
+    const uint8_t *p = (const uint8_t *)src;
+    for (int b = 0; b < n / QK_K; b++, p += IQ4_XS_BYTES, out += QK_K) {
+        const float d = f16_to_f32(rd16(p));
+        for (int g = 0; g < 8; g++) {
+            const float dl = d * (float)iq4xs_scale(p, g);
+            const uint8_t *q = p + 8 + 16 * g;
+            for (int j = 0; j < 16; j++) {
+                out[32 * g + j] = canon(dl * (float)KVALUES_IQ4[q[j] & 15]);
+                out[32 * g + 16 + j] = canon(dl * (float)KVALUES_IQ4[q[j] >> 4]);
+            }
+        }
     }
 }
 
-/* ROPE NORM (adjacent pairs) on heads rows of hd values, in place: x0' = x0·cos − x1·sin, x1' = x0·sin + x1·cos as
- * GCC compiled ggml's rotate_pairs — the first product of each fused with the second rounded */
-void nn_rope_norm(float *x, int heads, int hd, const float *cache) {
-    for (int h = 0; h < heads; h++, x += hd)
-        for (int i = 0; i < hd / 2; i++) {
-            const float x0 = x[2 * i], x1 = x[2 * i + 1], c = cache[2 * i], s = cache[2 * i + 1];
-            x[2 * i] = canon(FMA(x0, c, -(x1 * s)));
-            x[2 * i + 1] = canon(FMA(x0, s, x1 * c));
-        }
+/* ── the graph's other operations, as ggml-cpu computes them (ops.cpp, vec.h, vec.cpp) ─────────────────────────────
+ * Each takes rows: ggml computes a batch's rows one by one with the same arithmetic as one row (plan 7.4). */
+
+/* RMS_NORM then MUL by the weight, rows of n: each x·x a float, summed in a double; mean = (float)(sum / n);
+ * scale = 1/sqrtf(mean + eps); out = (x·scale)·w. Rows over the pool (rows_par). */
+struct rms { const float *x, *w; float *out; int n; float eps; };
+static void rms_rows(const void *ctx, int r0, int r1) {
+    const struct rms *a = (const struct rms *)ctx;
+    const int n = a->n;
+    for (int r = r0; r < r1; r++) {
+        const float *x = a->x + (size_t)r * n, *w = a->w;
+        float *out = a->out + (size_t)r * n;
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) sum += (double)(x[i] * x[i]);
+        const float mean = (float)(sum / n);
+        const float scale = 1.0f / sqrtf(mean + a->eps);
+        for (int i = 0; i < n; i++) out[i] = canon((x[i] * scale) * w[i]);
+    }
+}
+void nn_rms_norm(const float *x, int rows, int n, float eps, const float *w, float *out) {
+    const struct rms a = { x, w, out, n, eps };
+    rows_par(rms_rows, &a, rows, n);
 }
 
-/* ggml_v_expf (AVX-512: ARM's routine, ~1.5 ulp; |n| > 192 flushes to 0 or infinity), one lane */
+/* ROPE's cache for rows positions pos, pos + 1, … (ggml_rope_cache_init without scaling, per row of a batch):
+ * theta_scale = powf(freq_base, −2/n_dims); theta = the position, then ·theta_scale per pair; cache[2i] = cosf(theta),
+ * cache[2i+1] = sinf(theta) (libm's, as ggml) — n_dims / 2 pairs a row, rows of n_dims floats */
+void nn_rope_cache(int pos, int rows, float freq_base, int n_dims, float *cache) {
+    const float theta_scale = powf(freq_base, -2.0f / (float)n_dims);
+    for (int r = 0; r < rows; r++, cache += n_dims) {
+        float theta = (float)(pos + r);
+        for (int i = 0; i < n_dims / 2; i++) {
+            cache[2 * i] = canon(cosf(theta));
+            cache[2 * i + 1] = canon(sinf(theta));
+            theta = theta * theta_scale;
+        }
+    }
+}
+
+/* ROPE NORM (adjacent pairs) in place on rows of heads × hd values, row r with cache row r (hd floats): x0' = x0·cos
+ * − x1·sin, x1' = x0·sin + x1·cos as GCC compiled ggml's rotate_pairs — the first product of each fused with the
+ * second rounded. Rows over the pool (rows_par). */
+struct rope { float *x; const float *cache; int heads, hd; };
+static void rope_rows(const void *ctx, int r0, int r1) {
+    const struct rope *a = (const struct rope *)ctx;
+    const int hd = a->hd;
+    for (int r = r0; r < r1; r++) {
+        const float *cache = a->cache + (size_t)r * hd;
+        float *x = a->x + (size_t)r * a->heads * hd;
+        for (int h = 0; h < a->heads; h++, x += hd)
+            for (int i = 0; i < hd / 2; i++) {
+                const float x0 = x[2 * i], x1 = x[2 * i + 1], c = cache[2 * i], s = cache[2 * i + 1];
+                x[2 * i] = canon(FMA(x0, c, -(x1 * s)));
+                x[2 * i + 1] = canon(FMA(x0, s, x1 * c));
+            }
+    }
+}
+void nn_rope_norm(float *x, int rows, int heads, int hd, const float *cache) {
+    const struct rope a = { x, cache, heads, hd };
+    rows_par(rope_rows, &a, rows, heads * hd);
+}
+
+/* FWHT in place (plan 7.11): each run of n values (n a power of 2) of rows of width values times the n × n Hadamard
+ * matrix over √n — what llama.cpp does to q and k before a quantised K cache (llama_mul_mat_hadamard; ggml's
+ * ggml_compute_forward_fwht): every value ·(1/√n), then log2 n rounds of u + v, u − v. Each is one rounded operation on
+ * the same two values in any order, so the vector width can't change a bit. Rows over the pool (rows_par). */
+struct fwht { float *x; int width, n; };
+static void fwht_rows(const void *ctx, int r0, int r1) {
+    const struct fwht *a = (const struct fwht *)ctx;
+    const int n = a->n;
+    const float scale = 1.0f / sqrtf((float)n);
+    float *x = a->x + (size_t)r0 * a->width, *end = a->x + (size_t)r1 * a->width;
+    for (; x < end; x += n) {
+        for (int i = 0; i < n; i++) x[i] *= scale;
+        for (int len = 1; len < n; len *= 2)
+            for (int i = 0; i < n; i += 2 * len) {
+                float *restrict p = x + i, *restrict q = x + i + len;
+                for (int j = 0; j < len; j++) {
+                    const float u = p[j], v = q[j];
+                    p[j] = u + v;
+                    q[j] = u - v;
+                }
+            }
+        for (int i = 0; i < n; i++) x[i] = canon(x[i]);
+    }
+}
+void nn_fwht(float *x, int rows, int width, int n) {
+    const struct fwht a = { x, width, n };
+    rows_par(fwht_rows, &a, rows, width);
+}
+
+/* ADD in place (the residual): x = x + y, n values (each value on its own: runs of them over the pool) */
+struct add { float *x; const float *y; };
+static void add_range(const void *ctx, int i0, int i1) {
+    const struct add *a = (const struct add *)ctx;
+    for (int i = i0; i < i1; i++) a->x[i] = canon(a->x[i] + a->y[i]);
+}
+void nn_add(float *x, const float *y, int n) {
+    const struct add a = { x, y };
+    rows_par(add_range, &a, n, 1);
+}
+
+/* ggml_v_expf (AVX-512: ARM's routine, ~1.5 ulp; |n| > 192 flushes to 0 or infinity), one lane — v_expf8's lanes
+ * where the CPU has no AVX2 and FMA (compiled only there) */
+#if !(defined(__AVX2__) && defined(__FMA__))
 static inline float v_expf(float x) {
     const float r = 0x1.8p23f;
     const float z = FMA(x, 0x1.715476p+0f, r);
@@ -685,36 +2553,131 @@ static inline float v_expf(float x) {
     p2.u = (uint64_t)((int)n + 1023) << 52;
     return (float)((double)j * p2.d);
 }
+#endif
 
-/* ggml_v_silu: x / (1 + v_expf(0 − x)) */
-static inline float v_silu(float x) { return x / (1.0f + v_expf(0.0f - x)); }
+/* v_expf on 8 lanes at once (plan 7.3): the same operations lane by lane — each FMA one vfmadd (FMA(−n, c, x) is
+ * vfnmadd: −(n·c) + x, the same single rounding), j·2^n in doubles rounded once to floats, then the |n| > 192 lanes
+ * blended in as v_expf returns them — so the same floats. A NaN lane needs nothing: vcvttps2dq gives 0x80000000,
+ * + 1023 sign-extended and shifted by 52 leaves the exponent 0x3ff, so j's NaN (x's, quieted, as v_expf returns n)
+ * is multiplied by 1.0 and comes out unchanged. (v_expf's own test exists because C's (int)NaN is undefined.) The
+ * 192 bound is ggml's; 2^±192 times j is already ±inf / 0 as a float, so the bound's exact value can't show; nor
+ * can the first FMA's fusing: 0x1.62e4p-1 has 17 bits and n at most 8, so n·c is exact (Cody–Waite's split). Without
+ * AVX2 and FMA, v_expf lane by lane. */
+static inline v8f v_expf8(v8f x) {
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 X = (__m256)x, r = _mm256_set1_ps(0x1.8p23f);
+    const __m256 n = _mm256_sub_ps(_mm256_fmadd_ps(X, _mm256_set1_ps(0x1.715476p+0f), r), r);
+    const __m256 b = _mm256_fnmadd_ps(n, _mm256_set1_ps(0x1.7f7d1cp-20f),
+                                      _mm256_fnmadd_ps(n, _mm256_set1_ps(0x1.62e4p-1f), X));
+    const __m256 u = _mm256_mul_ps(b, b);
+    const __m256 j = _mm256_fmadd_ps(
+        _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_set1_ps(0x1.0e4020p-7f), b, _mm256_set1_ps(0x1.573e2ep-5f)), u,
+                        _mm256_fmadd_ps(_mm256_set1_ps(0x1.555e66p-3f), b, _mm256_set1_ps(0x1.fffdb6p-2f))),
+        u, _mm256_fmadd_ps(_mm256_set1_ps(0x1.ffffecp-1f), b, _mm256_set1_ps(1.0f)));
+    /* (2^n as a double's exponent: (int)n + 1023 << 52; lanes with |n| > 192 are replaced below; a NaN lane comes
+     * out as it is, see above) */
+    const __m256i e = _mm256_add_epi32(_mm256_cvttps_epi32(n), _mm256_set1_epi32(1023));
+    const __m256d p0 = _mm256_castsi256_pd(_mm256_slli_epi64(_mm256_cvtepi32_epi64(_mm256_castsi256_si128(e)), 52));
+    const __m256d p1 = _mm256_castsi256_pd(_mm256_slli_epi64(_mm256_cvtepi32_epi64(_mm256_extracti128_si256(e, 1)), 52));
+    __m256 y = _mm256_set_m128(_mm256_cvtpd_ps(_mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(j, 1)), p1)),
+                               _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(j)), p0)));
+    const __m256 big = _mm256_cmp_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.0f), n), _mm256_set1_ps(192.0f), _CMP_GT_OQ);
+    const __m256 low = _mm256_cmp_ps(n, _mm256_setzero_ps(), _CMP_LE_OQ);
+    return (v8f)_mm256_blendv_ps(y, _mm256_blendv_ps(_mm256_set1_ps(INFINITY), _mm256_setzero_ps(), low), big);
+#else
+    v8f y;
+    for (int l = 0; l < 8; l++) y[l] = v_expf(x[l]);
+    return y;
+#endif
+}
+/* canon on 8 lanes */
+static inline v8f canon8(v8f v) {
+    v8f r;
+    for (int l = 0; l < 8; l++) r[l] = canon(v[l]);
+    return r;
+}
 
-/* SWIGLU (ggml_vec_swiglu_f32, AVX-512): out = silu(g)·u, 16 values at a time by v_silu, the rest by
- * x / (1 + expf(−x)) (libm's, as ggml); out may be u */
-void nn_swiglu(const float *g, const float *u, int n, float *out) {
-    int i = 0;
+/* SWIGLU (ggml_vec_swiglu_f32, AVX-512) on rows of n: out = silu(g)·u, each row 16 values at a time by ggml_v_silu
+ * (x / (1 + v_expf(0 − x)), on 8 lanes by v_expf8), its rest by x / (1 + expf(−x)) (libm's, as ggml); out may be u.
+ * Over the pool (rows_par_min) from SWIGLU_MIN values: one row in runs of whole sixteens (the last one to n, with the
+ * rest), rows whole rows each. Every value goes the way it goes on one thread. */
+struct swiglu { const float *g, *u; float *out; int n; };
+static void swiglu_range(const float *g, const float *u, float *out, int i, int n) {
     for (; i + 15 < n; i += 16)
-        for (int l = 0; l < 16; l++) out[i + l] = canon(v_silu(g[i + l]) * u[i + l]);
+        for (int h = 0; h < 16; h += 8) {
+            v8f gv, uv;
+            __builtin_memcpy(&gv, g + i + h, 32);
+            __builtin_memcpy(&uv, u + i + h, 32);
+            const v8f zero = { 0 }, one = { 1, 1, 1, 1, 1, 1, 1, 1 };
+            const v8f r = canon8(gv / (one + v_expf8(zero - gv)) * uv);
+            __builtin_memcpy(out + i + h, &r, 32);
+        }
     for (; i < n; i++) out[i] = canon(g[i] / (1.0f + expf(-g[i])) * u[i]);
+}
+static void swiglu_runs(const void *ctx, int r0, int r1) {   /* (one row's runs of 16) */
+    const struct swiglu *a = (const struct swiglu *)ctx;
+    swiglu_range(a->g, a->u, a->out, 16 * r0, r1 == a->n / 16 ? a->n : 16 * r1);
+}
+static void swiglu_rows(const void *ctx, int r0, int r1) {
+    const struct swiglu *a = (const struct swiglu *)ctx;
+    for (int r = r0; r < r1; r++) {
+        const size_t o = (size_t)r * a->n;
+        swiglu_range(a->g + o, a->u + o, a->out + o, 0, a->n);
+    }
+}
+#ifndef SWIGLU_MIN
+#define SWIGLU_MIN 1024
+#endif
+void nn_swiglu(const float *g, const float *u, int rows, int n, float *out) {
+    const struct swiglu a = { g, u, out, n };
+    if (rows == 1 && n >= 16) rows_par_min(swiglu_runs, &a, n / 16, 16, SWIGLU_MIN);
+    else rows_par_min(swiglu_rows, &a, rows, n, SWIGLU_MIN);
 }
 
 /* SOFT_MAX_EXT for one row of attention scores, in place (ggml_compute_forward_soft_max_f32): s·scale, the max, then
  * exp(s − max) — 16 at a time by v_expf, each 16 reduced (reduce16) and added to a double, the rest by libm's expf
  * added one by one — and s·(float)(1/sum). The row is npad long in llama.cpp (its n_kv); the values past n are
- * masked (−inf): their exp is 0, so only where the runs of 16 end depends on npad. */
+ * masked (−inf): their exp is 0, so only where the runs of 16 end depends on npad. The max is taken 16 lanes at a
+ * time: a max is exact in any order, and a NaN in the row makes every output NaN whichever max it meets. */
 void nn_softmax(float *s, int n, int npad, float scale) {
+    int i = 0;
+    v16f mv = (v16f){ 0 } - INFINITY;
+    for (; i + 16 <= n; i += 16) {
+        const v16f v = ld16f(s + i) * scale;
+        __builtin_memcpy(s + i, &v, 64);
+        const v16i32 gt = v > mv;
+        mv = (v16f)(((v16i32)v & gt) | ((v16i32)mv & ~gt));
+    }
     float max = -INFINITY;
-    for (int i = 0; i < n; i++) {
+    for (int l = 0; l < 16; l++) if (mv[l] > max) max = mv[l];
+    for (; i < n; i++) {
         s[i] = s[i] * scale;
         if (s[i] > max) max = s[i];
     }
     double sum = 0.0;
-    int i = 0;
-    for (; i + 15 < npad && i < n; i += 16) {
+    i = 0;
+    for (; i + 15 < npad && i + 16 <= n; i += 16) {   /* (whole runs of 16 below n) */
         float e[16];
-        for (int l = 0; l < 16; l++) e[l] = i + l < n ? v_expf(s[i + l] - max) : 0.0f;
+        for (int h = 0; h < 16; h += 8) {
+            v8f d;
+            __builtin_memcpy(&d, s + i + h, 32);
+            const v8f v = v_expf8(d - max);
+            __builtin_memcpy(e + h, &v, 32);
+        }
+        __builtin_memcpy(s + i, e, 64);
+        sum += (double)reduce16(e);
+    }
+    if (i + 15 < npad && i < n) {   /* (the run of 16 that n ends in: its masked lanes 0) */
+        float e[16];
+        for (int h = 0; h < 16; h += 8) {
+            v8f d = { 0 };
+            for (int l = 0; l < 8; l++) if (i + h + l < n) d[l] = s[i + h + l] - max;
+            const v8f v = v_expf8(d);
+            for (int l = 0; l < 8; l++) e[h + l] = i + h + l < n ? v[l] : 0.0f;
+        }
         for (int l = 0; l < 16 && i + l < n; l++) s[i + l] = e[l];
         sum += (double)reduce16(e);
+        i += 16;
     }
     for (; i < n; i++) {
         s[i] = expf(s[i] - max);
@@ -724,15 +2687,283 @@ void nn_softmax(float *s, int n, int npad, float scale) {
     for (int j = 0; j < n; j++) s[j] = canon(s[j] * inv);
 }
 
-/* out[j] = dot(x, row j) for nrows rows of W, row j at W + j·stride values: n values of each, in a loop of npad
- * (attention's V·p over llama.cpp's n_kv, the values past n masked: dot_f32_pad / dot_f16_pad) */
-void nn_dots_f32(const void *x, int n, int npad, const void *W, int stride, int nrows, float *out) {
-    for (int j = 0; j < nrows; j++)
-        out[j] = canon(dot_f32_pad((const float *)x, (const float *)W + (size_t)j * stride, n, npad));
+/* Attention's V·p for one row (the generation step; llama.cpp without flash attention: kqv = mul_mat(V^T, kq), for
+ * one token a ggml_vec_dot over its n_kv = npad positions for each output d, the positions past n masked, so their
+ * p is 0). The cache holds V transposed, as llama.cpp's does, in blocks of NN_KV_BLOCK positions (nnkern.h: output
+ * d's positions of a block together at V + d·NN_KV_BLOCK values, the next block bs bytes on; OFF_KV). Per output, ggml_vec_dot_f32 / _f16's 64 lanes over the positions below np = npad & ~63 (position j →
+ * lane j mod 64 = vector (j mod 64) / 16, element j mod 16), reduce64, then the positions np … n−1 as dot_f32f /
+ * dot_f16h add their rest — F32: products rounded and added in a float, the last (npad − np) mod 4 fused; F16: float
+ * products added in a double. The lanes stop at lim = min(np, n): a masked position's 0·V adds nothing to them.
+ *   vt_lanes: nd (1–4) outputs from d0, p's 16 values loaded once for the nd of them; the last lim mod 16 positions a
+ * partial load (zeros past lim, nothing past it read). Out: each output's (s0 + s2) + (s1 + s3), reduce64's first
+ * step, into T; vt_all then reduces 16 outputs at once (reduce16x16: reduce16v of each). p: floats (an F16 cache's
+ * as F16 values); V: VW bytes a value, 16 of them LD16 / the first n LDP. */
+#define VT_LANES(NAME, LD16, LDP, VW)                                                                               \
+    static inline __attribute__((always_inline)) void NAME(const float *p, int lim, const uint8_t *V, size_t bs,     \
+                                                          int d0, const int nd, v16f *T) {                         \
+        v16f acc[4][4];                                                                                             \
+        const uint8_t *row[4];                                                                                      \
+        for (int m = 0; m < nd; m++) {                                                                              \
+            for (int k = 0; k < 4; k++) acc[m][k] = (v16f){ 0 };                                                    \
+            row[m] = V + (size_t)(d0 + m) * NN_KV_BLOCK * (VW);                                                     \
+        }                                                                                                           \
+        int j = 0;                                                                                                  \
+        for (; j + 64 <= lim; j += 64)                                                                              \
+            for (int k = 0; k < 4; k++) {                                                                           \
+                const v16f pv = ld16f(p + j + 16 * k);                                                              \
+                for (int m = 0; m < nd; m++) acc[m][k] = fma16(pv, LD16(row[m] + OFF_KV(j + 16 * k, VW, bs)), acc[m][k]); \
+            }                                                                                                       \
+        for (; j + 16 <= lim; j += 16) {                                                                            \
+            const int k = (j & 63) >> 4;                                                                            \
+            const v16f pv = ld16f(p + j);                                                                           \
+            for (int m = 0; m < nd; m++) acc[m][k] = fma16(pv, LD16(row[m] + OFF_KV(j, VW, bs)), acc[m][k]);        \
+        }                                                                                                           \
+        if (j < lim) {                                                                                              \
+            const int k = (j & 63) >> 4;                                                                            \
+            const v16f pv = ld16f_part((const uint8_t *)(p + j), lim - j);                                          \
+            for (int m = 0; m < nd; m++) acc[m][k] = fma16(pv, LDP(row[m] + OFF_KV(j, VW, bs), lim - j), acc[m][k]); \
+        }                                                                                                           \
+        for (int m = 0; m < nd; m++) T[m] = (acc[m][0] + acc[m][2]) + (acc[m][1] + acc[m][3]);                      \
+    }
+VT_LANES(vt_lanes_f32, ld16fb, ld16f_part, 4)
+VT_LANES(vt_lanes_f16, ld16h, ld16h_part, 2)
+#define VT_ALL(LANES, p, lim, V, bs, hd, out)                                                                       \
+    do {                                                                                                            \
+        int d_ = 0;                                                                                                 \
+        for (; d_ + 16 <= (hd); d_ += 16) {                                                                         \
+            v16f T[16];                                                                                             \
+            for (int g = 0; g < 16; g += 4) LANES(p, lim, V, bs, d_ + g, 4, T + g);                                 \
+            reduce16x16(T, (out) + d_);                                                                             \
+        }                                                                                                           \
+        for (; d_ < (hd); d_++) {                                                                                   \
+            v16f T[1];                                                                                              \
+            LANES(p, lim, V, bs, d_, 1, T);                                                                         \
+            (out)[d_] = reduce16v(T[0]);                                                                            \
+        }                                                                                                           \
+    } while (0)
+static inline float f32_at(const uint8_t *v) { float f; __builtin_memcpy(&f, v, 4); return f; }
+static inline float f16_at(const uint8_t *v) { return f16_to_f32(rd16(v)); }
+
+/* (V: the kv head's first channel, block 0; bs: from one block of V to the next, in bytes) */
+static void vt_f32(const float *p, int n, int npad, const uint8_t *V, size_t bs, int hd, float *out) {
+    const int np = npad & ~63, lim = np < n ? np : n;
+    VT_ALL(vt_lanes_f32, p, lim, V, bs, hd, out);
+    if (n > np) {
+        const int fused = npad - ((npad - np) & 3);
+        for (int d = 0; d < hd; d++) {
+            const uint8_t *row = V + (size_t)d * NN_KV_BLOCK * 4;
+            float acc = out[d];
+            for (int j = np; j < n && j < fused; j++) acc = acc + p[j] * f32_at(row + OFF_KV(j, 4, bs));
+            for (int j = fused; j < n; j++) acc = FMA(p[j], f32_at(row + OFF_KV(j, 4, bs)), acc);
+            out[d] = acc;
+        }
+    }
+    for (int d = 0; d < hd; d++) out[d] = canon(out[d]);
 }
-void nn_dots_f16(const void *x, int n, int npad, const void *W, int stride, int nrows, float *out) {
-    for (int j = 0; j < nrows; j++)
-        out[j] = canon(dot_f16_pad((const uint8_t *)x, (const uint8_t *)W + (size_t)j * stride * 2, n, npad));
+static void vt_f16(const float *p, int n, int npad, const uint8_t *V, size_t bs, int hd, float *out) {
+    const int np = npad & ~63, lim = np < n ? np : n;
+    VT_ALL(vt_lanes_f16, p, lim, V, bs, hd, out);
+    if (n > np)
+        for (int d = 0; d < hd; d++) {
+            const uint8_t *row = V + (size_t)d * NN_KV_BLOCK * 2;
+            double acc = (double)out[d];
+            for (int j = np; j < n; j++) acc += (double)(p[j] * f16_at(row + OFF_KV(j, 2, bs)));
+            out[d] = (float)acc;
+        }
+    for (int d = 0; d < hd; d++) out[d] = canon(out[d]);
+}
+
+/* The cache's V (nnkern.h: transposed, as llama.cpp's v_trans, in blocks of NN_KV_BLOCK positions): rows of width
+ * values (a position's every kv head) as positions pos …, value c of row r to channel c of position pos + r — as
+ * halves (f32_to_f16, the numbers nn_quant_f16 gives) or, in a cache of kind NN_KV_F32, as the floats' own bits. Runs
+ * of channels over the pool. */
+struct vstore { int f16, rows, width, pos; const float *x; uint8_t *Vc; };
+static void vstore_range(const void *ctx, int c0, int c1) {
+    const struct vstore *a = (const struct vstore *)ctx;
+    const size_t w = a->f16 ? 2 : 4, bs = (size_t)a->width * NN_KV_BLOCK * w;
+    for (int c = c0; c < c1; c++) {
+        const float *x = a->x + c;
+        uint8_t *o = a->Vc + (size_t)c * NN_KV_BLOCK * w;
+        for (int r = 0; r < a->rows; r++) {
+            uint8_t *e = o + OFF_KV(a->pos + r, w, bs);
+            if (a->f16) wr16(e, f32_to_f16(x[(size_t)r * a->width]));
+            else __builtin_memcpy(e, x + (size_t)r * a->width, 4);
+        }
+    }
+}
+void nn_store_v(int kv, const float *x, int rows, int width, void *Vc, int pos) {
+    const struct vstore a = { kv != NN_KV_F32, rows, width, pos, x, (uint8_t *)Vc };
+    rows_par(vstore_range, &a, width, rows);
+}
+
+/* One layer's attention for n rows (tokens) at once, every head (plan 7.3; rows and tiles plan 7.4): one call whose
+ * items the pool's threads share — each output the same operations in the same order, so the same bits at any thread
+ * count. The cache (nnkern.h): K position by position, llama.cpp's [positions][nkv][hd] (kv head h of position j at
+ * (j·nkv + h)·hd values: floats, halves or, hd a multiple of 32, Q8_0 blocks); V transposed in blocks of NN_KV_BLOCK
+ * positions (output d of kv head h, position j at ((j / NN_KV_BLOCK)·nkv·hd + h·hd + d)·NN_KV_BLOCK + j %
+ * NN_KV_BLOCK: OFF_KV), floats or halves; kv says which (NN_KV_*); nkv = nh / group, head i reads kv head i / group.
+ * The n rows are the last n of npos positions, already in the cache: row t sees vis = npos − n + t + 1 positions
+ * (causal ≠ 0: a language model's mask), or every row all npos (causal = 0: BERT's — llama.cpp's build_attn_mha
+ * without a cache, the same arithmetic with a mask that hides only the padding past npos).
+ * Row t's head i: q at Q + (t·nh + i)·hd, out at A + (t·nh + i)·hd. An item is a block of NN_ATTN_BLOCK rows of one
+ * head — the last blocks first (they see the most positions; the pool hands chunks out as threads free up). Scratch,
+ * one slot per pool thread (its self), at S + self·NN_ATTN_BLOCK·(npad + hd): the block's scores, a row of npad each,
+ * then its q in K's type (F16 values as floats, or Q8_0 blocks), a row of hd each. kq, kp: NULL, or n·nh rows of npad
+ * floats whose first vis get row t, head i's scores before / probabilities after the softmax, at row t·nh + i
+ * (llama.lua's trace).
+ *   S = K · q              K F16: q as F16 values (quant_f16f: llama.cpp's mul_mat converts q to K's dot type);
+ *                          n ≥ 2 and npad % 4 == 0: tinyBLAS (x16t_f16x16 tiles of rows × positions, m = n_kv) — a
+ *                          tile of rows computes the positions its last row sees, which its earlier rows do not use;
+ *                          else nn_linear_f16's row dot (dot_hf). K F32: nn_linear_f32's row dot (no tinyBLAS: q, a
+ *                          permuted view, is not contiguous and needs no conversion). K Q8_0: q as Q8_0
+ *                          (quant_q8_0), then nn_linear_q8_0's dot — ggml_vec_dot_q8_0_q8_0 for one row, tinyBLAS for
+ *                          more, the same operations per score: q8r_q8_0 for one row, else tiles as F16's
+ *   nn_softmax(S, vis, npad, scale); V F16: p as F16 values (llama.cpp converts kq to V's type)
+ *   A = V · p              n ≥ 2 and hd % 4 == 0: tinyBLAS, F16 × F16 or F32 × F32 (x16v tiles of rows × outputs over
+ *                          the positions the block's last row sees, each row's p 0 past its own: how far a row's
+ *                          lanes run depends on the block, never on the tile, so every build gives the same bits);
+ *                          else ggml_vec_dot over npad (vt_f16 / vt_f32)
+ * n = 1 is the generation step. The pool's chunks are items (a job has at most 65535: then runs of them).
+ * Where this is not llama.cpp's arithmetic: llama.cpp multiplies the V of every position a row does not see (masked:
+ * past its own, up to npad) by p = 0 and adds it, so an infinite or NaN V there makes that row's output NaN; ours
+ * reads at most the positions the row's block sees, below npos. Bit for bit whenever the cache holds finite values —
+ * a V that is not finite comes from a model already computing infinities, whose own row is NaN in both — up to the
+ * sign of an output that is 0 because an F32 cache's products underflowed: a lane that became −0 that way, which
+ * llama.cpp's further 0·V may turn into +0. */
+struct attn {
+    int kv, f16, vstep, n, nh, group, nkv, hd, npos, npad, k16, v16, nblk, items, nchunks;   /* (f16: V as halves) */
+    float scale;
+    const float *Q;
+    const uint8_t *Kc, *Vc;
+    float *S, *kq, *kp, *A;
+};
+/* An item: head i's rows t0 … t0 + nb − 1 (nb at most NN_ATTN_BLOCK), and where they are. */
+struct attn_block {
+    int i, t0, nb, vis0;       /* row t0 + r sees vis0 + r·vstep positions: vstep 1 causal, 0 every row all npos */
+    int ys;                    /* from one row's q or output to the next row's, in floats */
+    size_t kh, ks, bs;         /* K's bytes of one head at one position, from one position to the next; from one block
+                                * of V to the next */
+    const uint8_t *K, *V;      /* the head's */
+    const float *Q;
+    float *A, *S, *Qf;         /* the outputs; the thread's scratch: nb rows of npad scores, nb of q in K's type */
+};
+#define ATTN_VIS(r) (b->vis0 + (r) * a->vstep)
+/* S = K · q */
+static inline __attribute__((always_inline)) void attn_scores(const struct attn *a, const struct attn_block *b) {
+    const int hd = a->hd, npad = a->npad, nb = b->nb;
+    const uint8_t *K = b->K;
+    const size_t ks = b->ks;
+    /* tiles of rows × positions, up to what a tile's last row sees; q (bytes), qs from one of its rows to the next */
+    #define KQ_TILES(TILE, q, qs)                                                                                   \
+        for (int r = 0; r < nb; r += TILE_RN) {                                                                     \
+            const int nr = nb - r < TILE_RN ? nb - r : TILE_RN, lim = ATTN_VIS(r + nr - 1);                         \
+            for (int j = 0; j < lim; j += TILE_RM) {                                                                \
+                const int nm = lim - j < TILE_RM ? lim - j : TILE_RM;                                               \
+                TILE_CALL(TILE, (q) + (size_t)r * (qs), qs, K + (size_t)j * ks, ks, 0, hd, nm, nr,                  \
+                          b->S + (size_t)r * npad + j, npad, NULL);                                                 \
+            }                                                                                                       \
+        }
+    if (a->k16) {
+        for (int r = 0; r < nb; r++) quant_f16f(b->Q + (size_t)r * b->ys, 1, hd, b->Qf + (size_t)r * hd);
+        KQ_TILES(x16t_f16x16, (const uint8_t *)b->Qf, 4 * (size_t)hd)
+    } else if (a->kv == NN_KV_Q8_0) {
+        uint8_t *q8 = (uint8_t *)b->Qf;         /* (34 bytes for 32 values: within a row's hd floats) */
+        for (int r = 0; r < nb; r++) quant_q8_0(b->Q + (size_t)r * b->ys, 1, hd, q8 + (size_t)r * b->kh);
+        if (nb == 1 && hd / QK8_0 <= Q8_ROW_MAX) q8r_q8_0(q8, hd / QK8_0, K, ks, b->vis0, b->S, NULL);
+        else KQ_TILES(q8t_q8_0, q8, b->kh)
+    } else
+        for (int r = 0; r < nb; r++) {
+            const int vis = ATTN_VIS(r);
+            const float *q = b->Q + (size_t)r * b->ys;
+            float *s = b->S + (size_t)r * npad;
+            if (a->f16) {
+                quant_f16f(q, 1, hd, b->Qf);
+                for (int j = 0; j < vis; j++) s[j] = canon(dot_hf(b->Qf, K + (size_t)j * ks, hd));
+            } else
+                for (int j = 0; j < vis; j++)
+                    s[j] = canon(dot_f32f(q, (const float *)(const void *)(K + (size_t)j * ks), hd));
+        }
+    #undef KQ_TILES
+}
+/* the softmax, row by row; p as V's type */
+static inline __attribute__((always_inline)) void attn_probs(const struct attn *a, const struct attn_block *b) {
+    for (int r = 0; r < b->nb; r++) {
+        const int vis = ATTN_VIS(r);
+        const size_t c = ((size_t)(b->t0 + r) * a->nh + b->i) * a->npad;
+        float *s = b->S + (size_t)r * a->npad;
+        if (a->kq) __builtin_memcpy(a->kq + c, s, 4 * (size_t)vis);
+        nn_softmax(s, vis, a->npad, a->scale);
+        if (a->kp) __builtin_memcpy(a->kp + c, s, 4 * (size_t)vis);
+        if (a->f16) quant_f16f(s, 1, vis, s);
+    }
+}
+/* A = V · p: as tiles every row of the block over the positions its last row sees (lim), each row's p 0 past its own —
+ * the same for every row on every build, whatever the tile's height */
+static inline __attribute__((always_inline)) void attn_values(const struct attn *a, const struct attn_block *b) {
+    const int hd = a->hd, npad = a->npad, nb = b->nb, ys = b->ys;
+    const uint8_t *V = b->V;
+    const size_t bs = b->bs;
+    if (!a->v16) {
+        for (int r = 0; r < nb; r++) {
+            const float *p = b->S + (size_t)r * npad;
+            if (a->f16) vt_f16(p, ATTN_VIS(r), npad, V, bs, hd, b->A + (size_t)r * ys);
+            else vt_f32(p, ATTN_VIS(r), npad, V, bs, hd, b->A + (size_t)r * ys);
+        }
+        return;
+    }
+    const int lim = ATTN_VIS(nb - 1);
+    for (int r = 0; r < nb; r++) {
+        const int vis = ATTN_VIS(r);
+        __builtin_memset(b->S + (size_t)r * npad + vis, 0, 4 * (size_t)(lim - vis));
+    }
+    for (int r = 0; r < nb; r += TILE_RN) {
+        const int nr = nb - r < TILE_RN ? nb - r : TILE_RN;
+        const uint8_t *p = (const uint8_t *)(b->S + (size_t)r * npad);
+        for (int d = 0; d < hd; d += TILE_RM) {
+            const int nm = hd - d < TILE_RM ? hd - d : TILE_RM;
+            float *y = b->A + (size_t)r * ys + d;
+            if (a->f16) TILE_CALL(x16v_f16x16, p, 4 * (size_t)npad, V + (size_t)d * NN_KV_BLOCK * 2,
+                                  (size_t)NN_KV_BLOCK * 2, bs, lim, nm, nr, y, ys, NULL);
+            else TILE_CALL(x16v_f32x16, p, 4 * (size_t)npad, V + (size_t)d * NN_KV_BLOCK * 4,
+                           (size_t)NN_KV_BLOCK * 4, bs, lim, nm, nr, y, ys, NULL);
+        }
+    }
+}
+static void attn_item(const struct attn *a, int c, int self) {
+    const int hd = a->hd, i = c % a->nh, kvh = i / a->group, t0 = (a->nblk - 1 - c / a->nh) * NN_ATTN_BLOCK;
+    const size_t w = a->f16 ? 2 : 4;            /* (V's bytes a value) */
+    const size_t kh = a->kv == NN_KV_Q8_0 ? (size_t)(hd / QK8_0) * Q8_0_BYTES : (size_t)hd * w;
+    float *S = a->S + (size_t)self * NN_ATTN_BLOCK * (a->npad + hd);
+    const struct attn_block b = {
+        .i = i, .t0 = t0, .nb = a->n - t0 < NN_ATTN_BLOCK ? a->n - t0 : NN_ATTN_BLOCK,
+        .vis0 = a->vstep ? a->npos - a->n + t0 + 1 : a->npos, .ys = a->nh * hd,
+        .kh = kh, .ks = kh * a->nkv, .bs = (size_t)a->nkv * hd * NN_KV_BLOCK * w,
+        .K = a->Kc + kvh * kh, .V = a->Vc + (size_t)kvh * hd * NN_KV_BLOCK * w,
+        .Q = a->Q + ((size_t)t0 * a->nh + i) * hd, .A = a->A + ((size_t)t0 * a->nh + i) * hd,
+        .S = S, .Qf = S + (size_t)NN_ATTN_BLOCK * a->npad,
+    };
+    attn_scores(a, &b);
+    attn_probs(a, &b);
+    attn_values(a, &b);
+}
+#undef ATTN_VIS
+static void attn_chunk(const void *ctx, int c, int self) {
+    const struct attn *a = (const struct attn *)ctx;
+    const int i0 = (int)((int64_t)a->items * c / a->nchunks), i1 = (int)((int64_t)a->items * (c + 1) / a->nchunks);
+    for (int i = i0; i < i1; i++) attn_item(a, i, self);
+}
+void nn_attention(int kv, int causal, const float *Q, int n, int nh, int group, int hd, const void *Kc, const void *Vc,
+                  int npos, int npad, float scale, float *S, float *kq, float *kp, float *A) {
+    const int nblk = (n + NN_ATTN_BLOCK - 1) / NN_ATTN_BLOCK, items = nblk * nh;
+    const struct attn a = {
+        .kv = kv, .f16 = kv != NN_KV_F32, .vstep = causal != 0,
+        .n = n, .nh = nh, .group = group, .nkv = nh / group, .hd = hd, .npos = npos, .npad = npad,
+        .k16 = kv == NN_KV_F16 && n >= 2 && npad % 4 == 0, .v16 = n >= 2 && hd % 4 == 0,
+        .nblk = nblk, .items = items, .nchunks = items < 65535 ? items : 65535,
+        .scale = scale, .Q = Q, .Kc = (const uint8_t *)Kc, .Vc = (const uint8_t *)Vc,
+        .S = S, .kq = kq, .kp = kp, .A = A,
+    };
+    pool_run(attn_chunk, &a, a.nchunks);
 }
 
 /* NORM then MUL by the weight and ADD the bias (BERT's layer norm; ggml_compute_forward_norm_f32): the sum of x in a
@@ -769,16 +3000,34 @@ void nn_layer_norm(const float *x, int n, float eps, const float *w, const float
 
 /* GELU (ggml_vec_gelu_f32 with GGML_GELU_FP16): x ≤ −10 → 0, x ≥ 10 → x, else ggml's table: x rounded to fp16, the
  * tanh approximation 0.5·f·(1 + tanhf(√(2/π)·f·(1 + 0.044715·f·f))) of that value (libm's tanhf; GCC fused
- * 1 + (0.044715·f)·f), rounded to fp16 again; out may be x */
+ * 1 + (0.044715·f)·f), rounded to fp16 again; out may be x. The table is ggml's too (ggml_table_gelu_f16): every half h
+ * → f32_to_f16(gelu_f32(f16_to_f32(h))), 65,536 of them (128 KB, static), filled once on the first call — the same
+ * composition per value, so the same bits; the values rounded to halves 8 or 4 at a time (quant_f16), runs of values
+ * over the pool (rows_par). */
 static inline float gelu_f32(float f) {
     const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f, GELU_COEF_A = 0.044715f;
     return 0.5f * f * (1.0f + tanhf(SQRT_2_OVER_PI * f * FMA(GELU_COEF_A * f, f, 1.0f)));
 }
-void nn_gelu(const float *x, int n, float *out) {
-    for (int i = 0; i < n; i++) {
-        const float v = x[i];
-        if (v <= -10.0f) out[i] = 0.0f;
-        else if (v >= 10.0f) out[i] = v;
-        else out[i] = canon(nn_f16_to_f32(nn_f32_to_f16(gelu_f32(nn_f16_to_f32(nn_f32_to_f16(v))))));
+static uint16_t gelu_table[1 << 16];
+static pthread_once_t gelu_once = PTHREAD_ONCE_INIT;
+static void gelu_fill(void) {
+    for (uint32_t h = 0; h < (1u << 16); h++) gelu_table[h] = f32_to_f16(gelu_f32(f16_to_f32((uint16_t)h)));
+}
+struct gelu_args { const float *x; float *out; };
+static void gelu_range(const void *ctx, int i0, int i1) {
+    const struct gelu_args *a = (const struct gelu_args *)ctx;
+    uint16_t h[256];
+    for (int i = i0; i < i1; i += 256) {
+        const int n = i1 - i < 256 ? i1 - i : 256;
+        quant_f16(a->x + i, 1, n, h);   /* (each value is read before its own out is written: out may be x) */
+        for (int k = 0; k < n; k++) {
+            const float v = a->x[i + k];
+            a->out[i + k] = v <= -10.0f ? 0.0f : v >= 10.0f ? v : canon(f16_to_f32(gelu_table[h[k]]));
+        }
     }
+}
+void nn_gelu(const float *x, int n, float *out) {
+    pthread_once(&gelu_once, gelu_fill);
+    const struct gelu_args a = { x, out };
+    rows_par(gelu_range, &a, n, 1);
 }

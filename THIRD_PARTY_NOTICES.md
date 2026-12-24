@@ -21,8 +21,9 @@ luamemo uses it when lua-cjson is not installed.
 The test suite's WordPiece fixture (`eval/fixtures/wordpiece/`: its texts and its vocabulary) is luamemo's own, made by
 `eval/nn/gen_wordpiece.py`. So is its BPE fixture (`eval/fixtures/bpe/`: a vocabulary learned from those texts and
 others written in `eval/nn/bpe_corpus.lua`, and checksums of llama.cpp's answers), made by `eval/nn/gen_bpe_fixture.lua`,
-and its engine fixture (`eval/fixtures/nn/`: the numbers llama.cpp computes on two tiny models of seeded weights that
-`eval/nn/nn_fixture.lua` writes at test time), made by `eval/nn/gen_nn_fixture.lua`.
+and its engine fixture (`eval/fixtures/nn/`: the numbers llama.cpp computes on tiny models of seeded weights that
+`eval/nn/nn_fixture.lua` writes at test time), made by `eval/nn/gen_nn_fixture.lua`. The engine's speed runs read text
+from luamemo's own documents (`eval/fixtures/speed/`).
 
 ## What luamemo downloads when you ask
 
@@ -43,6 +44,12 @@ integers with one scale per row (q8), and its tokenizer.json rewritten as tokeni
 **The benchmark datasets** (`memo eval fetch`) are downloaded from the sources `eval/datasets.json` names, each under
 its own licence (`memo eval fetch` says so as it downloads). Data used only in luamemo's development — GoEmotions (Google, Apache License 2.0) and DynaSent
 (Stanford, CC BY 4.0) for the sentiment head of plan Phase 5.5 — is not distributed, and nothing trained on it ships.
+
+**The models of the engine's speed runs** (`eval/nn/speed_models.lua fetch`, development and CI only; luamemo never
+downloads them for a user) come from Hugging Face at pinned revisions, checked against the SHA-256 the file lists:
+SmolLM2-135M-Instruct and SmolLM2-360M-Instruct (Hugging Face, Apache License 2.0) as GGUF files quantised by bartowski,
+and all-MiniLM-L6-v2 (sentence-transformers, Apache License 2.0) as a GGUF file made by Second State. They are not
+distributed.
 
 ---
 

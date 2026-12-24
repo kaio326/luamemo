@@ -13,9 +13,10 @@
 --                                   add_special and parse_special off, of its ids with both on, and of its
 --                                   pre-tokenizer pieces (byte-encoded), as llama_ref and unicode_check print them
 --
--- The two tools are dev builds over libllama, kept outside the repository with the other engine references
--- (~/.claude/projects/-root-projects-luamemo/spike-lua-engine/: build_ref.sh builds llama_ref; unicode_check.cpp says
--- how it is built). They are named here, never searched for.
+-- The two tools are dev builds over libllama: llama_ref is eval/nn/llama_ref.c (eval/nn/llama_ref.sh builds it);
+-- unicode_check is kept outside the repository with the other engine references
+-- (~/.claude/projects/-root-projects-luamemo/spike-lua-engine/unicode_check.cpp says how it is built). They are named
+-- here, never searched for.
 --
 --   luajit eval/nn/gen_bpe_fixture.lua --llama-ref PATH --unicode-check PATH [--check-only]
 --       --check-only: compares what it would write with the committed files; writes nothing in the repository

@@ -1,0 +1,41 @@
+# Using luamemo
+
+The day-to-day reference: where the data is, how memory keeps itself tidy, the `memo`
+commands, settings and the codebase map. The MCP tools an agent calls are in
+[mcp/README.md](mcp/README.md).
+
+## Where your data lives
+
+| Path | What |
+|---|---|
+| `~/.local/share/luamemo/<name>.db` | one database per project (`$XDG_DATA_HOME/luamemo`; the directory is 0700, the files 0600). An org's projects on one machine share one. |
+| `~/.local/share/luamemo/models/` | the models `memo model install` put there, one folder each (`<name>-<the revision's first 7 hex digits>/`, e.g. `potion-base-8M-f16-bf8b056/`, with its licence `NOTICE`) |
+| `~/.local/share/luamemo/backups/` | `memo backup`'s copies, and the daily automatic ones (`<name>-auto-<id>-<date-time>.db`, the newest 7 kept) |
+| `~/.config/luamemo/` | `vault.key` (the vault's key), `keyring.db` / `keyring.key` (this device's identity), `orgs.json` (which database each org uses), `trusted_rc` (settings files you trusted), `clients.json` (the MCP clients that started luamemo: names and versions) — `MEMO_FEDERATION_DIR` moves it |
+| `<project>/.luamemorc` | the project's settings: which database, which embedder (kept out of git) |
+| `~/.luamemorc` | settings for every project |
+
+A database holds the project's memories and their vectors, knowledge-graph facts,
+observations, feedback, learned weights and the vault's encrypted secrets. SQLite's
+write-ahead log lets the MCP server, `memo` and the hooks use it at the same time.
+
+```bash
+memo backup                           # a consistent copy, safe while agents use the database
+memo backup ~/safe/my-app.db
+memo export > my-app.jsonl            # memories + facts as JSON Lines (vectors too, unless --no-vectors)
+memo import my-app.jsonl --db other   # into another database — re-embedded if its embedder differs
+```
+
+Background maintenance also backs each database up on its own, at most once a day
+(`MEMO_BACKUP_INTERVAL_HOURS`, 24; 0 turns it off) and before it changes anything: the
+same copy as `memo backup`, opened again and checked (`PRAGMA integrity_check`) — a copy
+that fails is removed and the run reports it — keeping the newest `MEMO_BACKUP_KEEP` (7)
+of that database (`<name>-auto-<id>-<date-time>.db`; `<id>` tells two databases with one
+file name apart). When a backup holds less than half the memories an earlier one (taken
+since the last kept one) holds, the newest of those that still holds at least half is kept
+besides — whatever the rotation, or a count that grows back, says — until you delete it: a
+database emptied by mistake and noticed a week later still has its last good backup. Once
+a backup is kept, only backups taken after it are measured: emptied again after it grew
+back, the regrown database's newest backup is kept too, and deleting a kept one never makes
+an older, fuller one kept in its place. The session brief, `memo doctor` and `memo
+maintain` run by hand name each one until then (a background run's log line name

@@ -19,6 +19,7 @@
 local ffi = require("luamemo.native.loader").ffi
 local bit = require("bit")
 local floats = require("luamemo.native.floats")
+local kernels = require("luamemo.nn.kernels")   -- (its constants; it requires this module only when asked to load it)
 
 local band, bor, rshift, lshift = bit.band, bit.bor, bit.rshift, bit.lshift
 local floor, huge = math.floor, math.huge
@@ -27,6 +28,7 @@ local M = {}
 
 local QK8_0, QK_K = 32, 256
 local Q8_0_BYTES, Q5_0_BYTES, Q4_K_BYTES, Q6_K_BYTES, Q8_K_BYTES = 34, 22, 144, 210, 292
+local Q5_K_BYTES, Q3_K_BYTES, Q2_K_BYTES, IQ4_XS_BYTES, IQ4_NL_BYTES, Q4_0_BYTES = 176, 110, 84, 136, 18, 18
 
 local u8p, i8p, fp, u32p = ffi.typeof("uint8_t *"), ffi.typeof("int8_t *"), ffi.typeof("float *"),
     ffi.typeof("const uint32_t *")
@@ -105,6 +107,17 @@ end
 function M.nn_quant_bf16(x, rows, n, out)
     local xb, o = ffi.cast(u32p, x), ffi.cast("uint16_t *", out)
     for i = 0, rows * n - 1 do o[i] = M.bits_to_bf16(xb[i]) end
+end
+
+-- F16 / BF16 values kept as floats (a batch of F16 / BF16 weights reads its input so: nnkern.c's quant_f16f / bf16f)
+function M.nn_quant_f16f(x, rows, n, out)
+    local xb, o = ffi.cast(u32p, x), ffi.cast(fp, out)
+    for i = 0, rows * n - 1 do o[i] = canon(f16_to_f32(M.bits_to_f16(xb[i]))) end
+end
+
+function M.nn_quant_bf16f(x, rows, n, out)
+    local xb, o = ffi.cast(u32p, x), ffi.cast(fp, out)
+    for i = 0, rows * n - 1 do o[i] = canon(bf16_to_f32(M.bits_to_bf16(xb[i]))) end
 end
 
 function M.nn_quant_q8_0(x, rows, n, out)
@@ -187,51 +200,38 @@ local function reduce64(s)
     return reduce16(T16)
 end
 
--- ggml_vec_dot_f32 over npad ≥ n values (nnkern.c's dot_f32_pad); xb, wb: x and w as their bits (rdf reads them)
-local function dot_f32_pad(xb, wb, n, npad)
-    local np = npad - npad % 64
+-- ── dots, one input row (at byte xo of x) with one weight row (at byte wo of w), n values ───────────────────────
+-- ggml_vec_dot_f32 (nnkern.c's dot_f32f): 64 lanes over the first n − n % 64 values, reduce64, then the rest in a
+-- float, products rounded and added, the last (rest mod 4) fused
+local function dot_f32(x, xo, w, wo, n)
+    local xb, wb = ffi.cast(u32p, x + xo), ffi.cast(u32p, w + wo)
+    local np = n - n % 64
     local acc = 0
     if np > 0 then
         for j = 0, 63 do LANES[j] = 0 end
-        local lim = math.min(np, n)
-        for i = 0, lim - 1, 64 do
-            for j = 0, math.min(64, lim - i) - 1 do
-                LANES[j] = fmaf(rdf(xb, i + j), rdf(wb, i + j), LANES[j])
-            end
-        end
+        for i = 0, np - 1 do LANES[i % 64] = fmaf(rdf(xb, i), rdf(wb, i), LANES[i % 64]) end
         acc = reduce64(LANES)
     end
-    local fused = npad - (npad - np) % 4
-    for i = np, math.min(n, fused) - 1 do acc = f32(acc + f32(rdf(xb, i) * rdf(wb, i))) end
+    local fused = n - (n - np) % 4
+    for i = np, fused - 1 do acc = f32(acc + f32(rdf(xb, i) * rdf(wb, i))) end
     for i = fused, n - 1 do acc = fmaf(rdf(xb, i), rdf(wb, i), acc) end
     return acc
 end
 
--- ggml_vec_dot_f16 over npad ≥ n values (nnkern.c's dot_f16_pad): halves at byte offsets xo of x, wo of w
-local function dot_f16_pad(x, xo, w, wo, n, npad)
-    local np = npad - npad % 64
+-- ggml_vec_dot_f16 (nnkern.c's dot_f16h): halves; the rest, float products, added in a double
+local function dot_f16(x, xo, w, wo, n)
+    local np = n - n % 64
     local acc = 0
     if np > 0 then
         for j = 0, 63 do LANES[j] = 0 end
-        local lim = math.min(np, n)
-        for i = 0, lim - 1, 64 do
-            for j = 0, math.min(64, lim - i) - 1 do
-                local e = i + j
-                LANES[j] = fmaf(f16_to_f32(rd16(x, xo + 2 * e)), f16_to_f32(rd16(w, wo + 2 * e)), LANES[j])
-            end
+        for i = 0, np - 1 do
+            LANES[i % 64] = fmaf(f16_to_f32(rd16(x, xo + 2 * i)), f16_to_f32(rd16(w, wo + 2 * i)), LANES[i % 64])
         end
         acc = reduce64(LANES)
     end
     for i = np, n - 1 do acc = acc + f32(f16_to_f32(rd16(x, xo + 2 * i)) * f16_to_f32(rd16(w, wo + 2 * i))) end
     return acc   -- (a double, as ggml's sum; the caller stores it to a float)
 end
-
--- ── dots, one input row (at byte xo of x) with one weight row (at byte wo of w), n values ───────────────────────
-local function dot_f32(x, xo, w, wo, n)
-    return dot_f32_pad(ffi.cast(u32p, x + xo), ffi.cast(u32p, w + wo), n, n)
-end
-
-local function dot_f16(x, xo, w, wo, n) return dot_f16_pad(x, xo, w, wo, n, n) end
 
 local function dot_bf16(x, xo, w, wo, n)
     for l = 0, 15 do C1[l] = 0; C2[l] = 0 end
@@ -265,28 +265,64 @@ local function dot_q8_0(x, xo, w, wo, n)
     return hsum8(ACC)
 end
 
-local Q5V = ffi.new("int32_t[32]")
-local function dot_q5_0(x, xo, w, wo, n)
-    local xi = ffi.cast(i8p, x)
-    for l = 0, 7 do ACC[l] = 0 end
-    for _ = 1, n / QK8_0 do
-        local qh = w[wo + 2] + w[wo + 3] * 0x100 + w[wo + 4] * 0x10000 + w[wo + 5] * 0x1000000
-        for j = 0, QK8_0 / 2 - 1 do
-            local q = w[wo + 6 + j]
-            Q5V[j] = bor(band(q, 0x0f), lshift(band(rshift(qh, j), 1), 4)) - 16
-            Q5V[j + 16] = bor(rshift(q, 4), lshift(band(rshift(qh, j + 16), 1), 4)) - 16
+-- tinyBLAS_Q0_AVX's arithmetic (nnkern.c's Q8_TILE / Q8_ROW) for the blocks of 32 a fill(w, wo) unpacks into
+-- Q0V[0 … 31] (wbytes a block, its fp16 d first): per block d = dw·dx; 8 lanes, lane l += d · (values 4l … 4l+3
+-- times the input's) by FMA; hsum8
+local Q0V = ffi.new("int32_t[32]")
+local function q0_dot(fill, wbytes)
+    return function(x, xo, w, wo, n)
+        local xi = ffi.cast(i8p, x)
+        for l = 0, 7 do ACC[l] = 0 end
+        for _ = 1, n / QK8_0 do
+            fill(w, wo)
+            local d = f32(f16_to_f32(rd16(w, wo)) * f16_to_f32(rd16(x, xo)))
+            for l = 0, 7 do
+                local o = 4 * l
+                local q = Q0V[o] * xi[xo + 2 + o] + Q0V[o + 1] * xi[xo + 3 + o] + Q0V[o + 2] * xi[xo + 4 + o]
+                        + Q0V[o + 3] * xi[xo + 5 + o]
+                ACC[l] = fmaf(d, q, ACC[l])
+            end
+            xo, wo = xo + Q8_0_BYTES, wo + wbytes
         end
-        local d = f32(f16_to_f32(rd16(w, wo)) * f16_to_f32(rd16(x, xo)))
-        for l = 0, 7 do
-            local o = 4 * l
-            local q = Q5V[o] * xi[xo + 2 + o] + Q5V[o + 1] * xi[xo + 3 + o] + Q5V[o + 2] * xi[xo + 4 + o]
-                    + Q5V[o + 3] * xi[xo + 5 + o]
-            ACC[l] = fmaf(d, q, ACC[l])
-        end
-        xo, wo = xo + Q8_0_BYTES, wo + Q5_0_BYTES
+        return hsum8(ACC)
     end
-    return hsum8(ACC)
 end
+-- the repacked types of 32-value blocks (nnkern.c's Q0X8_GEMV / Q0X8_BODY): per block acc = FMA(the integer sum of
+-- its 32 products, dw·dx, acc)
+local function q0x8_dot(fill, wbytes)
+    return function(x, xo, w, wo, n)
+        local xi = ffi.cast(i8p, x)
+        local acc = 0
+        for _ = 1, n / QK8_0 do
+            fill(w, wo)
+            local s = 0
+            for e = 0, QK8_0 - 1 do s = s + Q0V[e] * xi[xo + 2 + e] end
+            acc = fmaf(s, f32(f16_to_f32(rd16(w, wo)) * f16_to_f32(rd16(x, xo))), acc)
+            xo, wo = xo + Q8_0_BYTES, wo + wbytes
+        end
+        return acc
+    end
+end
+-- Q5_0's values: j < 16 qs[j]'s low nibble, else qs[j − 16]'s high one, the 5th bit qh's bit j, minus 16
+local function q5_0_fill(w, wo)
+    local qh = w[wo + 2] + w[wo + 3] * 0x100 + w[wo + 4] * 0x10000 + w[wo + 5] * 0x1000000
+    for j = 0, QK8_0 / 2 - 1 do
+        local q = w[wo + 6 + j]
+        Q0V[j] = bor(band(q, 0x0f), lshift(band(rshift(qh, j), 1), 4)) - 16
+        Q0V[j + 16] = bor(rshift(q, 4), lshift(band(rshift(qh, j + 16), 1), 4)) - 16
+    end
+end
+local dot_q5_0 = q0_dot(q5_0_fill, Q5_0_BYTES)
+-- Q4_0's values: j < 16 qs[j]'s low nibble, else qs[j − 16]'s high one, minus 8; one row and a batch the same form
+-- (its vec_dot is Q8_0's), repacked (q4_0x8) the per-block form
+local function q4_0_fill(w, wo)
+    for j = 0, QK8_0 / 2 - 1 do
+        local q = w[wo + 2 + j]
+        Q0V[j], Q0V[j + 16] = band(q, 15) - 8, rshift(q, 4) - 8
+    end
+end
+local dot_q4_0 = q0_dot(q4_0_fill, Q4_0_BYTES)
+local dot_q4_0x8 = q0x8_dot(q4_0_fill, Q4_0_BYTES)
 
 -- Q4_K's 6-bit scale and min of group j (0..7) from its 12 bytes at p[o]
 local function scale_min_k4(j, p, o)
@@ -296,97 +332,112 @@ local function scale_min_k4(j, p, o)
 end
 
 -- Q4_K's value e (0..255) of the block whose quants start at byte q of w
-local function q4k_value(w, q, e)
+local function q4k_nibble(w, q, e)
     local b = w[q + 32 * floor(e / 64) + e % 32]
     return e % 64 < 32 and band(b, 0x0f) or rshift(b, 4)
 end
 
 local function q8k_bsum(x, xo, j) return rdi16(x, xo + 4 + QK_K + 2 * j) end
 
-local SC, MN = ffi.new("int32_t[8]"), ffi.new("int32_t[8]")
-local function dot_q4_k(x, xo, w, wo, n)
+-- The types of 256-value blocks, each entry beside its dot below: fill(w, wo) unpacks the block at byte wo of w into
+-- QV (its 256 values, each less `bias` the number it stands for) and, per group of QK_K / groups values, SC (scales)
+-- and, for the types with mins, MN; the fp16 d is at byte doff, with mins dmin after it; bytes a block. The loops all
+-- types share read those arrays and call nothing of the type: LuaJIT compiles a shared loop for one callee only.
+local KQ = {}
+local QV, SC, MN = ffi.new("int32_t[256]"), ffi.new("int32_t[16]"), ffi.new("int32_t[16]")
+
+-- The unpacked block's exact integers in 8 lanes (LANE): lane l sums scale · (value − bias) · input over the values
+-- 4l … 4l+3 of each run of 32
+local function kq_lanes(groups, bias, x, xo)
+    local xi, quads = ffi.cast(i8p, x), QK_K / groups / 4   -- (runs of 4 values a group)
+    for l = 0, 7 do LANE[l] = 0 end
+    for q = 0, QK_K / 4 - 1 do
+        local o = xo + 4 + 4 * q
+        local s = (QV[4 * q] - bias) * xi[o] + (QV[4 * q + 1] - bias) * xi[o + 1]
+                + (QV[4 * q + 2] - bias) * xi[o + 2] + (QV[4 * q + 3] - bias) * xi[o + 3]
+        LANE[q % 8] = LANE[q % 8] + SC[floor(q / quads)] * s
+    end
+end
+-- … and of its group g of size values: Σ value·input, and the input's sum over the group (Q8_K's sums are of 16)
+local function kq_group(size, x, xo, g)
     local xi = ffi.cast(i8p, x)
+    local dot, sum = 0, 0
+    for e = size * g, size * g + size - 1 do dot = dot + QV[e] * xi[xo + 4 + e] end
+    for j = size / 16 * g, size / 16 * (g + 1) - 1 do sum = sum + q8k_bsum(x, xo, j) end
+    return dot, sum
+end
+
+local function k4_scales(w, wo) for g = 0, 7 do SC[g], MN[g] = scale_min_k4(g, w, wo + 4) end end
+KQ.q4_k = { bias = 0, mins = true, groups = 8, doff = 0, bytes = Q4_K_BYTES, fill = function(w, wo)
+    for e = 0, QK_K - 1 do QV[e] = q4k_nibble(w, wo + 16, e) end
+    k4_scales(w, wo)
+end }
+local function dot_q4_k(x, xo, w, wo, n)
     for l = 0, 7 do ACC[l] = 0 end
     for m = 0, 3 do ACCM[m] = 0 end
     for _ = 1, n / QK_K do
         local dy = rdf32(x, xo)
         local d, dmin = f32(dy * f16_to_f32(rd16(w, wo))), f32(-dy * f16_to_f32(rd16(w, wo + 2)))
-        for g = 0, 7 do SC[g], MN[g] = scale_min_k4(g, w, wo + 4) end
+        KQ.q4_k.fill(w, wo)
         for m = 0, 3 do
             local prod = MN[2 * m] * (q8k_bsum(x, xo, 4 * m) + q8k_bsum(x, xo, 4 * m + 1))
                        + MN[2 * m + 1] * (q8k_bsum(x, xo, 4 * m + 2) + q8k_bsum(x, xo, 4 * m + 3))
             ACCM[m] = fmaf(dmin, prod, ACCM[m])
         end
-        for l = 0, 7 do LANE[l] = 0 end
-        for g = 0, 7 do
-            for l = 0, 7 do
-                local s = 0
-                for k = 0, 3 do
-                    local e = 32 * g + 4 * l + k
-                    s = s + q4k_value(w, wo + 16, e) * xi[xo + 4 + e]
-                end
-                LANE[l] = LANE[l] + SC[g] * s
-            end
-        end
+        kq_lanes(8, 0, x, xo)
         for l = 0, 7 do ACC[l] = fmaf(d, LANE[l], ACC[l]) end
         xo, wo = xo + Q8_K_BYTES, wo + Q4_K_BYTES
     end
     return f32(hsum8(ACC) + f32(f32(ACCM[0] + ACCM[2]) + f32(ACCM[1] + ACCM[3])))
 end
 
--- Q4_K repacked (nnkern.c's q4_kx8_dot): `per` groups of 32 to one FMA — 8 for ggml's gemv, 2 for its gemm
-local function q4_kx8_dot(x, xo, w, wo, n, per)
-    local xi = ffi.cast(i8p, x)
-    local acc, accm = 0, 0
+-- Q5_K's value e (0..31): Q4_K's nibble (its quants at wo + 48) plus 16 where qh[e % 32]'s bit floor(e / 32) is set
+KQ.q5_k = { bias = 0, mins = true, groups = 8, doff = 0, bytes = Q5_K_BYTES, fill = function(w, wo)
+    for e = 0, QK_K - 1 do
+        QV[e] = q4k_nibble(w, wo + 48, e) + band(rshift(w[wo + 16 + e % 32], floor(e / 32)), 1) * 16
+    end
+    k4_scales(w, wo)
+end }
+
+-- nnkern.c's dot_q5_k: 8 integer lanes as Q4_K's; the mins as one float, summs = FMA(dmin, imin, summs)
+local function dot_q5_k(x, xo, w, wo, n)
+    for l = 0, 7 do ACC[l] = 0 end
+    local summs = 0
     for _ = 1, n / QK_K do
         local dy = rdf32(x, xo)
-        local dd, dm = f32(f16_to_f32(rd16(w, wo)) * dy), f32(f16_to_f32(rd16(w, wo + 2)) * dy)
-        for g0 = 0, 7, per do
-            local isum, imin = 0, 0
-            for g = g0, g0 + per - 1 do
-                local sc, m = scale_min_k4(g, w, wo + 4)
-                local dot = 0
-                for e = 32 * g, 32 * g + 31 do dot = dot + q4k_value(w, wo + 16, e) * xi[xo + 4 + e] end
-                isum = isum + sc * dot
-                imin = imin + m * (q8k_bsum(x, xo, 2 * g) + q8k_bsum(x, xo, 2 * g + 1))
-            end
-            acc = fmaf(isum, dd, acc)
-            accm = fmaf(imin, dm, accm)
-        end
-        xo, wo = xo + Q8_K_BYTES, wo + Q4_K_BYTES
+        local d, dmin = f32(dy * f16_to_f32(rd16(w, wo))), f32(-dy * f16_to_f32(rd16(w, wo + 2)))
+        KQ.q5_k.fill(w, wo)
+        local imin = 0
+        for g = 0, 7 do imin = imin + MN[g] * (q8k_bsum(x, xo, 2 * g) + q8k_bsum(x, xo, 2 * g + 1)) end
+        summs = fmaf(dmin, imin, summs)
+        kq_lanes(8, 0, x, xo)
+        for l = 0, 7 do ACC[l] = fmaf(d, LANE[l], ACC[l]) end
+        xo, wo = xo + Q8_K_BYTES, wo + Q5_K_BYTES
     end
-    return f32(acc - accm)
-end
-local function dot_q4_kx8(x, xo, w, wo, n) return q4_kx8_dot(x, xo, w, wo, n, 8) end
-local function dot_q4_kx8_gemm(x, xo, w, wo, n) return q4_kx8_dot(x, xo, w, wo, n, 2) end
-
--- Q6_K's value e (0..255, 0..63) of the block at byte wo of w
-local function q6k_value(w, wo, e)
-    local h, k, l = floor(e / 128), floor(e % 128 / 32), e % 32
-    local b = w[wo + 64 * h + l + 32 * (k % 2)]
-    local lo = k < 2 and band(b, 0x0f) or rshift(b, 4)
-    return bor(lo, lshift(band(rshift(w[wo + 128 + 32 * h + l], 2 * k), 3), 4))
+    return f32(hsum8(ACC) + summs)
 end
 
+-- Q6_K's values (0..63): 4 low bits, and 2 high ones of the 32 bytes after a half's 64
+KQ.q6_k = { bias = 32, groups = 16, doff = 208, bytes = Q6_K_BYTES, fill = function(w, wo)
+    for e = 0, QK_K - 1 do
+        local h, k, l = floor(e / 128), floor(e % 128 / 32), e % 32
+        local b = w[wo + 64 * h + l + 32 * (k % 2)]
+        local lo = k < 2 and band(b, 0x0f) or rshift(b, 4)
+        QV[e] = bor(lo, lshift(band(rshift(w[wo + 128 + 32 * h + l], 2 * k), 3), 4))
+    end
+    for g = 0, 15 do SC[g] = rdi8(w, wo + 192 + g) end
+end }
+
+-- nnkern.c's dot_q6_k: the lanes of the values as stored, 0..63; the bias from the input's sums, lane l those of the
+-- groups 2l and 2l+1
 local function dot_q6_k(x, xo, w, wo, n)
-    local xi = ffi.cast(i8p, x)
     for l = 0, 7 do ACC[l] = 0 end
     for _ = 1, n / QK_K do
         local d = f32(rdf32(x, xo) * f16_to_f32(rd16(w, wo + 208)))
-        for l = 0, 7 do LANE[l] = 0 end
-        for r = 0, 7 do
-            for l = 0, 7 do
-                local s = 0
-                for k = 0, 3 do
-                    local e = 32 * r + 4 * l + k
-                    s = s + q6k_value(w, wo, e) * xi[xo + 4 + e]
-                end
-                LANE[l] = LANE[l] + rdi8(w, wo + 192 + 2 * r + (l >= 4 and 1 or 0)) * s
-            end
-        end
+        KQ.q6_k.fill(w, wo)
+        kq_lanes(16, 0, x, xo)
         for l = 0, 7 do
-            local sub = rdi8(w, wo + 192 + 2 * l) * q8k_bsum(x, xo, 2 * l)
-                      + rdi8(w, wo + 193 + 2 * l) * q8k_bsum(x, xo, 2 * l + 1)
+            local sub = SC[2 * l] * q8k_bsum(x, xo, 2 * l) + SC[2 * l + 1] * q8k_bsum(x, xo, 2 * l + 1)
             ACC[l] = fmaf(d, LANE[l] - 32 * sub, ACC[l])
         end
         xo, wo = xo + Q8_K_BYTES, wo + Q6_K_BYTES
@@ -394,92 +445,240 @@ local function dot_q6_k(x, xo, w, wo, n)
     return hsum8(ACC)
 end
 
--- a batch of 8 rows or more of Q4_K / Q6_K: ggml's tiled matmul (nnkern.c's dot_q4_kt / dot_q6_kt); (float)s1 rounds
--- the integer first, as C's conversion does
-local function dot_q4_kt(x, xo, w, wo, n)
-    local xi = ffi.cast(i8p, x)
+-- Q2_K's values (0..3; its quants at wo + 16), its scales and mins the low and high nibbles before them
+KQ.q2_k = { bias = 0, mins = true, groups = 16, doff = 80, bytes = Q2_K_BYTES, fill = function(w, wo)
+    for e = 0, QK_K - 1 do
+        QV[e] = band(rshift(w[wo + 16 + 32 * floor(e / 128) + e % 32], 2 * floor(e % 128 / 32)), 3)
+    end
+    for g = 0, 15 do SC[g], MN[g] = band(w[wo + g], 15), rshift(w[wo + g], 4) end
+end }
+
+-- nnkern.c's dot_q2_k: per block the lanes take the mins first — FMA(−dy·dmin, min(2l)·sum(2l) +
+-- min(2l+1)·sum(2l+1)) — then FMA(dy·d, the lane's integers, as Q3_K's with the values 0..3 and the low nibbles as
+-- scales); hsum8
+local function dot_q2_k(x, xo, w, wo, n)
+    for l = 0, 7 do ACC[l] = 0 end
+    for _ = 1, n / QK_K do
+        local dy = rdf32(x, xo)
+        local d, dmin = f32(dy * f16_to_f32(rd16(w, wo + 80))), f32(-dy * f16_to_f32(rd16(w, wo + 82)))
+        KQ.q2_k.fill(w, wo)
+        for l = 0, 7 do
+            local prod = MN[2 * l] * q8k_bsum(x, xo, 2 * l) + MN[2 * l + 1] * q8k_bsum(x, xo, 2 * l + 1)
+            ACC[l] = fmaf(dmin, prod, ACC[l])
+        end
+        kq_lanes(16, 0, x, xo)
+        for l = 0, 7 do ACC[l] = fmaf(d, LANE[l], ACC[l]) end
+        xo, wo = xo + Q8_K_BYTES, wo + Q2_K_BYTES
+    end
+    return hsum8(ACC)
+end
+
+-- a batch of 8 rows or more of Q2_K / Q4_K / Q5_K: ggml's tiled matmul, one kernel (nnkern.c's KT_SCMIN_BODY);
+-- (float)s1 rounds the integer first, as C's conversion does
+local function kt_scmin(t, x, xo, w, wo, n)
     local acc = 0
     for _ = 1, n / QK_K do
+        t.fill(w, wo)
         local s1, s2 = 0, 0
-        for g = 0, 7 do
-            local sc, m = scale_min_k4(g, w, wo + 4)
-            local dot = 0
-            for e = 32 * g, 32 * g + 31 do dot = dot + q4k_value(w, wo + 16, e) * xi[xo + 4 + e] end
-            s1 = s1 + sc * dot
-            s2 = s2 + m * (q8k_bsum(x, xo, 2 * g) + q8k_bsum(x, xo, 2 * g + 1))
+        for g = 0, t.groups - 1 do
+            local dot, sum = kq_group(QK_K / t.groups, x, xo, g)
+            s1, s2 = s1 + SC[g] * dot, s2 + MN[g] * sum
         end
-        local r = f32(f32(s1) * f16_to_f32(rd16(w, wo)))
-        r = fmaf(-f16_to_f32(rd16(w, wo + 2)), s2, r)
+        local r = f32(f32(s1) * f16_to_f32(rd16(w, wo + t.doff)))
+        r = fmaf(-f16_to_f32(rd16(w, wo + t.doff + 2)), s2, r)
         acc = fmaf(r, rdf32(x, xo), acc)
-        xo, wo = xo + Q8_K_BYTES, wo + Q4_K_BYTES
+        xo, wo = xo + Q8_K_BYTES, wo + t.bytes
     end
     return acc
 end
-
-local function dot_q6_kt(x, xo, w, wo, n)
-    local xi = ffi.cast(i8p, x)
+-- … and of Q3_K / Q6_K / IQ4_XS, the types without mins (nnkern.c's KT_BIAS_BODY): the bias from the input's sums
+local function kt_bias(t, x, xo, w, wo, n)
     local acc = 0
     for _ = 1, n / QK_K do
+        t.fill(w, wo)
         local s1 = 0
-        for s = 0, 15 do
-            local dot = 0
-            for e = 16 * s, 16 * s + 15 do dot = dot + q6k_value(w, wo, e) * xi[xo + 4 + e] end
-            s1 = s1 + rdi8(w, wo + 192 + s) * (dot - 32 * q8k_bsum(x, xo, s))
+        for g = 0, t.groups - 1 do
+            local dot, sum = kq_group(QK_K / t.groups, x, xo, g)
+            s1 = s1 + SC[g] * (dot - t.bias * sum)
         end
-        local r = f32(f32(s1) * f16_to_f32(rd16(w, wo + 208)))
+        local r = f32(f32(s1) * f16_to_f32(rd16(w, wo + t.doff)))
         acc = fmaf(r, rdf32(x, xo), acc)
-        xo, wo = xo + Q8_K_BYTES, wo + Q6_K_BYTES
+        xo, wo = xo + Q8_K_BYTES, wo + t.bytes
     end
     return acc
 end
+local function dot_q2_kt(x, xo, w, wo, n) return kt_scmin(KQ.q2_k, x, xo, w, wo, n) end
+local function dot_q3_kt(x, xo, w, wo, n) return kt_bias(KQ.q3_k, x, xo, w, wo, n) end
+local function dot_q4_kt(x, xo, w, wo, n) return kt_scmin(KQ.q4_k, x, xo, w, wo, n) end
+local function dot_q5_kt(x, xo, w, wo, n) return kt_scmin(KQ.q5_k, x, xo, w, wo, n) end
+local function dot_q6_kt(x, xo, w, wo, n) return kt_bias(KQ.q6_k, x, xo, w, wo, n) end
+local function dot_iq4_xst(x, xo, w, wo, n) return kt_bias(KQ.iq4_xs, x, xo, w, wo, n) end
 
--- a batch's F32 / F16 / BF16 dot as llamafile's tinyBLAS takes it (nnkern.c's dot16_*): value i fma'd into lane
--- i mod 16, in order, then reduce16; get(p, o, i) reads value i of the row at byte o
+-- Q2_K / Q4_K repacked (nnkern.c's GEMV8_FN and KX8_BODY): `per` groups to one FMA pair, acc = FMA(isum, d·dy, acc),
+-- accm = FMA(imin, dmin·dy, accm), the value acc − accm — ggml's gemv a whole block (Q4_K 8 groups of 32, Q2_K 16 of
+-- 16), its gemm Q4_K 2 groups, Q2_K 8
+local function kx8_dot(t, per, x, xo, w, wo, n)
+    local acc, accm = 0, 0
+    for _ = 1, n / QK_K do
+        local dy = rdf32(x, xo)
+        local dd, dm = f32(f16_to_f32(rd16(w, wo + t.doff)) * dy), f32(f16_to_f32(rd16(w, wo + t.doff + 2)) * dy)
+        t.fill(w, wo)
+        for g0 = 0, t.groups - 1, per do
+            local isum, imin = 0, 0
+            for g = g0, g0 + per - 1 do
+                local dot, sum = kq_group(QK_K / t.groups, x, xo, g)
+                isum, imin = isum + SC[g] * dot, imin + MN[g] * sum
+            end
+            acc = fmaf(isum, dd, acc)
+            accm = fmaf(imin, dm, accm)
+        end
+        xo, wo = xo + Q8_K_BYTES, wo + t.bytes
+    end
+    return f32(acc - accm)
+end
+local function dot_q2_kx8(x, xo, w, wo, n) return kx8_dot(KQ.q2_k, 16, x, xo, w, wo, n) end
+local function dot_q2_kx8_gemm(x, xo, w, wo, n) return kx8_dot(KQ.q2_k, 8, x, xo, w, wo, n) end
+local function dot_q4_kx8(x, xo, w, wo, n) return kx8_dot(KQ.q4_k, 8, x, xo, w, wo, n) end
+local function dot_q4_kx8_gemm(x, xo, w, wo, n) return kx8_dot(KQ.q4_k, 2, x, xo, w, wo, n) end
+
+-- Q3_K's values as stored, 0..7: the 2 bits, and 4 where hmask's bit e / 32 is set. Its scale g (0..15): 6 bits (low 4
+-- byte g % 8's nibble g / 8, high 2 byte 8 + g % 4's bits 2·(g / 4)) − 32.
+KQ.q3_k = { bias = 4, groups = 16, doff = 108, bytes = Q3_K_BYTES, fill = function(w, wo)
+    for e = 0, QK_K - 1 do
+        local h, k, l = floor(e / 128), floor(e % 128 / 32), e % 32
+        QV[e] = band(rshift(w[wo + 32 + 32 * h + l], 2 * k), 3) + band(rshift(w[wo + l], floor(e / 32)), 1) * 4
+    end
+    for g = 0, 15 do
+        local lo = band(rshift(w[wo + 96 + g % 8], 4 * floor(g / 8)), 15)
+        local hi = band(rshift(w[wo + 104 + g % 4], 2 * floor(g / 4)), 3)
+        SC[g] = bor(lo, lshift(hi, 4)) - 32
+    end
+end }
+
+-- IQ4_NL's and IQ4_XS's 16 levels (ggml's kvalues_iq4nl)
+local KVALUES_IQ4 = { [0] = -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 }
+-- IQ4_XS's value e: group e / 32's byte (e % 16), its low nibble's level for e % 32 < 16, else its high one's. Its
+-- scale g (0..7): ls − 32 (ls: scales_l[g / 2]'s nibble g % 2, the high 2 bits scales_h's bits 2g).
+KQ.iq4_xs = { bias = 0, groups = 8, doff = 0, bytes = IQ4_XS_BYTES, fill = function(w, wo)
+    for e = 0, QK_K - 1 do
+        local b = w[wo + 8 + 16 * floor(e / 32) + e % 16]
+        QV[e] = KVALUES_IQ4[e % 32 < 16 and band(b, 15) or rshift(b, 4)]
+    end
+    for g = 0, 7 do
+        local lo = band(rshift(w[wo + 4 + floor(g / 2)], 4 * (g % 2)), 15)
+        local hi = band(rshift(rd16(w, wo + 2), 2 * g), 3)
+        SC[g] = bor(lo, lshift(hi, 4)) - 32
+    end
+end }
+
+-- nnkern.c's dot_q3_k and dot_iq4_xs (ggml's AVX2 vec_dots): the lanes of the numbers the values stand for (Q3_K's
+-- −4 … 3, each its own −4), FMA by d·dy per block, hsum8
+local function kq_lanes_dot(t, x, xo, w, wo, n)
+    for l = 0, 7 do ACC[l] = 0 end
+    for _ = 1, n / QK_K do
+        local d = f32(rdf32(x, xo) * f16_to_f32(rd16(w, wo + t.doff)))
+        t.fill(w, wo)
+        kq_lanes(t.groups, t.bias, x, xo)
+        for l = 0, 7 do ACC[l] = fmaf(d, LANE[l], ACC[l]) end
+        xo, wo = xo + Q8_K_BYTES, wo + t.bytes
+    end
+    return hsum8(ACC)
+end
+local function dot_q3_k(x, xo, w, wo, n) return kq_lanes_dot(KQ.q3_k, x, xo, w, wo, n) end
+local function dot_iq4_xs(x, xo, w, wo, n) return kq_lanes_dot(KQ.iq4_xs, x, xo, w, wo, n) end
+
+-- IQ4_NL's values: qs[j]'s low nibble's level for j < 16, qs[j − 16]'s high one's after. Not repacked (the head, a
+-- row count that is no multiple of 8): a batch through tinyBLAS (q0_dot), one row its vec_dot (dot_iq4_nl_row); the
+-- repacked gemv / gemm (iq4_nlx8: q0x8_dot)
+local function iq4_nl_fill(w, wo)
+    for j = 0, QK8_0 / 2 - 1 do
+        local q = w[wo + 2 + j]
+        Q0V[j], Q0V[j + 16] = KVALUES_IQ4[band(q, 15)], KVALUES_IQ4[rshift(q, 4)]
+    end
+end
+local dot_iq4_nl = q0_dot(iq4_nl_fill, IQ4_NL_BYTES)
+local dot_iq4_nlx8 = q0x8_dot(iq4_nl_fill, IQ4_NL_BYTES)
+-- one input row (nnkern.c's dot_iq4_nl: ggml_vec_dot_iq4_nl_q8_0, as llamafile's tinyBLAS declines one row): blocks
+-- in pairs, the even ones' 8 lanes in ACC, the odd ones' in ACC2 (lane l += d · values 4l … 4l+3 times the input's,
+-- by FMA), hsum8 of their lane sums; an odd last block after them, sum = FMA(its integer, d, sum)
+local ACC2 = ffi.new("float[8]")
+local function dot_iq4_nl_row(x, xo, w, wo, n)
+    local xi = ffi.cast(i8p, x)
+    local nb = n / QK8_0
+    for l = 0, 7 do ACC[l], ACC2[l] = 0, 0 end
+    local b = 0
+    while b < nb do
+        iq4_nl_fill(w, wo)
+        local d = f32(f16_to_f32(rd16(w, wo)) * f16_to_f32(rd16(x, xo)))
+        if b + 1 < nb or b % 2 == 1 then
+            local A = b % 2 == 0 and ACC or ACC2
+            for l = 0, 7 do
+                local o = 4 * l
+                local q = Q0V[o] * xi[xo + 2 + o] + Q0V[o + 1] * xi[xo + 3 + o] + Q0V[o + 2] * xi[xo + 4 + o]
+                        + Q0V[o + 3] * xi[xo + 5 + o]
+                A[l] = fmaf(d, q, A[l])
+            end
+        else
+            local s = 0
+            for e = 0, QK8_0 - 1 do s = s + Q0V[e] * xi[xo + 2 + e] end
+            for l = 0, 7 do ACC[l] = ACC[l] + ACC2[l] end
+            return fmaf(s, d, hsum8(ACC))
+        end
+        b, xo, wo = b + 1, xo + Q8_0_BYTES, wo + IQ4_NL_BYTES
+    end
+    for l = 0, 7 do ACC[l] = ACC[l] + ACC2[l] end
+    return hsum8(ACC)
+end
+
+-- a batch's F32 / F16 / BF16 dot as llamafile's tinyBLAS takes it (nnkern.c's x16 tiles): value i fma'd into lane
+-- i mod 16, in order — the last n mod 16 a partial load, whose lanes up to the next 16 add 0·0 — then reduce16; the
+-- input floats (F16 / BF16 values as k.quant "f16f" / "bf16f" keeps them), get(p, o, i) value i of the weight row at
+-- byte o
 local C16 = ffi.new("float[16]")
+-- lanes n … (n rounded up to 16) − 1 of 16 (or 64) get 0·0 = +0 added: a partial load's zeros (a −0 lane becomes +0)
+local function partial_zeros(L, n, lanes)
+    for j = n, n + (16 - n % 16) % 16 - 1 do L[j % lanes] = L[j % lanes] + 0 end
+end
 local function dot16(get, x, xo, w, wo, n)
+    local xb = ffi.cast(u32p, x + xo)
     for l = 0, 15 do C16[l] = 0 end
-    for i = 0, n - 1 do C16[i % 16] = fmaf(get(w, wo, i), get(x, xo, i), C16[i % 16]) end
+    for i = 0, n - 1 do C16[i % 16] = fmaf(get(w, wo, i), rdf(xb, i), C16[i % 16]) end
+    partial_zeros(C16, n, 16)
     return reduce16(C16)
 end
+local function get_f32(p, o, i) return rdf32(p, o + 4 * i) end
 local function get_f16(p, o, i) return f16_to_f32(rd16(p, o + 2 * i)) end
 local function get_bf16(p, o, i) return bf16_to_f32(rd16(p, o + 2 * i)) end
-local function dot16_f32(x, xo, w, wo, n)
-    local xb, wb = ffi.cast(u32p, x + xo), ffi.cast(u32p, w + wo)
-    for l = 0, 15 do C16[l] = 0 end
-    for i = 0, n - 1 do C16[i % 16] = fmaf(rdf(wb, i), rdf(xb, i), C16[i % 16]) end
-    return reduce16(C16)
-end
+local function dot16_f32(x, xo, w, wo, n) return dot16(get_f32, x, xo, w, wo, n) end
 local function dot16_f16(x, xo, w, wo, n) return dot16(get_f16, x, xo, w, wo, n) end
 local function dot16_bf16(x, xo, w, wo, n) return dot16(get_bf16, x, xo, w, wo, n) end
 
--- input-row and weight-row bytes for n values, and the dot, per weight type; a fourth entry is the dot of the input
--- rows a batch computes four at a time (the first rows − rows % 4; nnkern.c's nn_linear_q4_kx8)
+-- The dot per weight type (its input's type: kernels.VEC); `four`, that of the input rows a batch computes four at a
+-- time (the first rows − rows % 4; nnkern.c's nn_linear_q2_kx8 / nn_linear_q4_kx8); `one`, that of a batch of one row
+-- where llama.cpp computes that otherwise (IQ4_NL's vec_dot)
 local LINEAR = {
-    f32x16  = { function(n) return 4 * n end, function(n) return 4 * n end, dot16_f32 },
-    f16x16  = { function(n) return 2 * n end, function(n) return 2 * n end, dot16_f16 },
-    bf16x16 = { function(n) return 2 * n end, function(n) return 2 * n end, dot16_bf16 },
-    f32  = { function(n) return 4 * n end, function(n) return 4 * n end, dot_f32 },
-    f16  = { function(n) return 2 * n end, function(n) return 2 * n end, dot_f16 },
-    bf16 = { function(n) return 2 * n end, function(n) return 2 * n end, dot_bf16 },
-    q8_0 = { function(n) return n / QK8_0 * Q8_0_BYTES end, function(n) return n / QK8_0 * Q8_0_BYTES end, dot_q8_0 },
-    q5_0 = { function(n) return n / QK8_0 * Q8_0_BYTES end, function(n) return n / QK8_0 * Q5_0_BYTES end, dot_q5_0 },
-    q4_k = { function(n) return n / QK_K * Q8_K_BYTES end, function(n) return n / QK_K * Q4_K_BYTES end, dot_q4_k },
-    q4_kx8 = { function(n) return n / QK_K * Q8_K_BYTES end, function(n) return n / QK_K * Q4_K_BYTES end, dot_q4_kx8,
-               dot_q4_kx8_gemm },
-    q6_k = { function(n) return n / QK_K * Q8_K_BYTES end, function(n) return n / QK_K * Q6_K_BYTES end, dot_q6_k },
-    q4_kt = { function(n) return n / QK_K * Q8_K_BYTES end, function(n) return n / QK_K * Q4_K_BYTES end, dot_q4_kt },
-    q6_kt = { function(n) return n / QK_K * Q8_K_BYTES end, function(n) return n / QK_K * Q6_K_BYTES end, dot_q6_kt },
+    f32 = { dot_f32 }, f16 = { dot_f16 }, bf16 = { dot_bf16 },
+    f32x16 = { dot16_f32 }, f16x16 = { dot16_f16 }, bf16x16 = { dot16_bf16 },
+    q8_0 = { dot_q8_0 }, q5_0 = { dot_q5_0 },
+    q4_0 = { dot_q4_0 }, q4_0x8 = { dot_q4_0x8 },
+    iq4_nl = { dot_iq4_nl, one = dot_iq4_nl_row }, iq4_nlx8 = { dot_iq4_nlx8 },
+    q2_k = { dot_q2_k }, q2_kt = { dot_q2_kt }, q2_kx8 = { dot_q2_kx8, four = dot_q2_kx8_gemm },
+    q3_k = { dot_q3_k }, q3_kt = { dot_q3_kt },
+    q4_k = { dot_q4_k }, q4_kt = { dot_q4_kt }, q4_kx8 = { dot_q4_kx8, four = dot_q4_kx8_gemm },
+    q5_k = { dot_q5_k }, q5_kt = { dot_q5_kt },
+    q6_k = { dot_q6_k }, q6_kt = { dot_q6_kt },
+    iq4_xs = { dot_iq4_xs }, iq4_xst = { dot_iq4_xst },
 }
 
 for name, t in pairs(LINEAR) do
-    local xbytes, wbytes, dot1, dot4 = t[1], t[2], t[3], t[4]
+    local dot1, dot4, one = t[1], t.four, t.one
     M["nn_linear_" .. name] = function(xq, rows, d_in, W, d_out, bias, out)
         local x, w, y = ffi.cast(u8p, xq), ffi.cast(u8p, W), ffi.cast(fp, out)
         local bb = bias ~= nil and ffi.cast(u32p, bias) or nil
-        local xs, ws = xbytes(d_in), wbytes(d_in)
+        local xs, ws = kernels.row_bytes(kernels.VEC[name] or "f32", d_in), kernels.row_bytes(name, d_in)
         local fours = dot4 and rows - rows % 4 or 0
         for r = 0, rows - 1 do
-            local dot = r < fours and dot4 or dot1
+            local dot = rows == 1 and one or r < fours and dot4 or dot1
             for j = 0, d_out - 1 do
                 local s = f32(dot(x, r * xs, w, j * ws, d_in))
                 if bb then s = s + rdf(bb, j) end
@@ -500,98 +699,100 @@ function M.nn_dequant_bf16(src, n, out)
     for i = 0, n - 1 do y[i] = bf16_to_f32(rd16(p, 2 * i)) end
 end
 
-function M.nn_dequant_q8_0(src, n, out)
-    local p, y = ffi.cast(u8p, src), ffi.cast(fp, out)
-    for b = 0, n / QK8_0 - 1 do
-        local o, d = b * Q8_0_BYTES, f16_to_f32(rd16(p, b * Q8_0_BYTES))
-        for j = 0, QK8_0 - 1 do y[b * QK8_0 + j] = canon(rdi8(p, o + 2 + j) * d) end
-    end
-end
-
-function M.nn_dequant_q5_0(src, n, out)
-    local p, y = ffi.cast(u8p, src), ffi.cast(fp, out)
-    for b = 0, n / QK8_0 - 1 do
-        local o, yo = b * Q5_0_BYTES, b * QK8_0
-        local d = f16_to_f32(rd16(p, o))
-        local qh = p[o + 2] + p[o + 3] * 0x100 + p[o + 4] * 0x10000 + p[o + 5] * 0x1000000
-        for j = 0, 15 do
-            local q = p[o + 6 + j]
-            y[yo + j] = canon((bor(band(q, 0x0f), lshift(band(rshift(qh, j), 1), 4)) - 16) * d)
-            y[yo + j + 16] = canon((bor(rshift(q, 4), lshift(band(rshift(qh, j + 16), 1), 4)) - 16) * d)
+-- the types of 32-value blocks: value · d, the values as the type's fill unpacks them into Q0V
+local function q8_0_fill(w, wo) for j = 0, QK8_0 - 1 do Q0V[j] = rdi8(w, wo + 2 + j) end end
+for name, fill in pairs({ q8_0 = q8_0_fill, q5_0 = q5_0_fill, q4_0 = q4_0_fill, iq4_nl = iq4_nl_fill }) do
+    local bytes = kernels.row_bytes(name, QK8_0)
+    M["nn_dequant_" .. name] = function(src, n, out)
+        local p, y = ffi.cast(u8p, src), ffi.cast(fp, out)
+        for b = 0, n / QK8_0 - 1 do
+            local d = f16_to_f32(rd16(p, b * bytes))
+            fill(p, b * bytes)
+            for j = 0, QK8_0 - 1 do y[b * QK8_0 + j] = canon(Q0V[j] * d) end
         end
     end
 end
-
-function M.nn_dequant_q4_k(src, n, out)
-    local p, y = ffi.cast(u8p, src), ffi.cast(fp, out)
-    local yo = 0
-    for b = 0, n / QK_K - 1 do
-        local o = b * Q4_K_BYTES
-        local d, min = f16_to_f32(rd16(p, o)), f16_to_f32(rd16(p, o + 2))
-        for g = 0, 7, 2 do
-            local q = o + 16 + 16 * g
-            local sc, m = scale_min_k4(g, p, o + 4)
-            local d1, m1 = f32(d * sc), f32(min * m)
-            sc, m = scale_min_k4(g + 1, p, o + 4)
-            local d2, m2 = f32(d * sc), f32(min * m)
-            for l = 0, 31 do y[yo + l] = canon(f32(d1 * band(p[q + l], 0x0f)) - m1) end
-            for l = 0, 31 do y[yo + 32 + l] = canon(f32(d2 * rshift(p[q + l], 4)) - m2) end
-            yo = yo + 64
-        end
-    end
-end
-
-function M.nn_dequant_q6_k(src, n, out)
-    local p, y = ffi.cast(u8p, src), ffi.cast(fp, out)
-    local yo = 0
-    for b = 0, n / QK_K - 1 do
-        local o = b * Q6_K_BYTES
-        local d = f16_to_f32(rd16(p, o + 208))
-        for h = 0, 1 do
-            local ql, qh, sc = o + 64 * h, o + 128 + 32 * h, o + 192 + 8 * h
-            for l = 0, 31 do
-                local is = floor(l / 16)
-                local a, c, e = p[ql + l], p[ql + l + 32], p[qh + l]
-                y[yo + l]      = canon(f32(d * rdi8(p, sc + is))     * (bor(band(a, 0x0f), lshift(band(e, 3), 4)) - 32))
-                y[yo + l + 32] = canon(f32(d * rdi8(p, sc + is + 2)) * (bor(band(c, 0x0f), lshift(band(rshift(e, 2), 3), 4)) - 32))
-                y[yo + l + 64] = canon(f32(d * rdi8(p, sc + is + 4)) * (bor(rshift(a, 4), lshift(band(rshift(e, 4), 3), 4)) - 32))
-                y[yo + l + 96] = canon(f32(d * rdi8(p, sc + is + 6)) * (bor(rshift(c, 4), lshift(band(rshift(e, 6), 3), 4)) - 32))
+-- the types of 256-value blocks: per group dl = d·scale and, with mins, ml = dmin·min, then dl·(value − bias) − ml
+for name, t in pairs(KQ) do
+    local size = QK_K / t.groups
+    M["nn_dequant_" .. name] = function(src, n, out)
+        local p, y = ffi.cast(u8p, src), ffi.cast(fp, out)
+        for b = 0, n / QK_K - 1 do
+            local o, yo = b * t.bytes, b * QK_K
+            local d, dmin = f16_to_f32(rd16(p, o + t.doff)), t.mins and f16_to_f32(rd16(p, o + t.doff + 2))
+            t.fill(p, o)
+            for g = 0, t.groups - 1 do
+                local dl, ml = f32(d * SC[g]), dmin and f32(dmin * MN[g]) or 0
+                for e = size * g, size * g + size - 1 do y[yo + e] = canon(f32(dl * (QV[e] - t.bias)) - ml) end
             end
-            yo = yo + 128
         end
     end
 end
 
--- ── the graph's other operations (nnkern.c's section of that name) ──────────────────────────────────────────────
-function M.nn_rms_norm(x, n, eps, w, out)
+-- ── the graph's other operations (nnkern.c's section of that name), rows each computed as one ──────────────────────
+function M.nn_rms_norm(x, rows, n, eps, w, out)
     local xb, wb, y = ffi.cast(u32p, x), ffi.cast(u32p, w), ffi.cast(fp, out)
-    local sum = 0
-    for i = 0, n - 1 do local v = rdf(xb, i); sum = sum + f32(v * v) end
-    local scale = f32(1 / f32(math.sqrt(f32(f32(sum / n) + f32(eps)))))
-    for i = 0, n - 1 do y[i] = canon(f32(f32(rdf(xb, i) * scale) * rdf(wb, i))) end
+    for r = 0, rows - 1 do
+        local o = r * n
+        local sum = 0
+        for i = o, o + n - 1 do local v = rdf(xb, i); sum = sum + f32(v * v) end
+        local scale = f32(1 / f32(math.sqrt(f32(f32(sum / n) + f32(eps)))))
+        for i = 0, n - 1 do y[o + i] = canon(f32(f32(rdf(xb, o + i) * scale) * rdf(wb, i))) end
+    end
 end
 
-function M.nn_rope_cache(pos, freq_base, n_dims, cache)
+function M.nn_rope_cache(pos, rows, freq_base, n_dims, cache)
     local c = ffi.cast(fp, cache)
     local theta_scale = powf(freq_base, f32(-2 / n_dims))
-    local theta = f32(pos)
-    for i = 0, n_dims / 2 - 1 do
-        c[2 * i], c[2 * i + 1] = canon(cosf(theta)), canon(sinf(theta))
-        theta = f32(theta * theta_scale)
+    for r = 0, rows - 1 do
+        local o = r * n_dims
+        local theta = f32(pos + r)
+        for i = 0, n_dims / 2 - 1 do
+            c[o + 2 * i], c[o + 2 * i + 1] = canon(cosf(theta)), canon(sinf(theta))
+            theta = f32(theta * theta_scale)
+        end
     end
 end
 
-function M.nn_rope_norm(x, heads, hd, cache)
+function M.nn_rope_norm(x, rows, heads, hd, cache)
     local xf, xb, cb = ffi.cast(fp, x), ffi.cast(u32p, x), ffi.cast(u32p, cache)
-    for h = 0, heads - 1 do
-        local o = h * hd
-        for i = 0, hd / 2 - 1 do
-            local x0, x1 = rdf(xb, o + 2 * i), rdf(xb, o + 2 * i + 1)
-            local cs, sn = rdf(cb, 2 * i), rdf(cb, 2 * i + 1)
-            xf[o + 2 * i] = canon(fmaf(x0, cs, -f32(x1 * sn)))
-            xf[o + 2 * i + 1] = canon(fmaf(x0, sn, f32(x1 * cs)))
+    for r = 0, rows - 1 do
+        local co = r * hd
+        for h = 0, heads - 1 do
+            local o = (r * heads + h) * hd
+            for i = 0, hd / 2 - 1 do
+                local x0, x1 = rdf(xb, o + 2 * i), rdf(xb, o + 2 * i + 1)
+                local cs, sn = rdf(cb, co + 2 * i), rdf(cb, co + 2 * i + 1)
+                xf[o + 2 * i] = canon(fmaf(x0, cs, -f32(x1 * sn)))
+                xf[o + 2 * i + 1] = canon(fmaf(x0, sn, f32(x1 * cs)))
+            end
         end
     end
+end
+
+function M.nn_fwht(x, rows, width, n)
+    local xf, xb = ffi.cast(fp, x), ffi.cast(u32p, x)
+    local scale = f32(1 / f32(math.sqrt(n)))
+    local v = {}
+    for o = 0, rows * width - 1, n do
+        for i = 0, n - 1 do v[i] = f32(rdf(xb, o + i) * scale) end
+        local len = 1
+        while len < n do
+            for i = 0, n - 1, 2 * len do
+                for j = i, i + len - 1 do
+                    local a, b = v[j], v[j + len]
+                    v[j], v[j + len] = f32(a + b), f32(a - b)
+                end
+            end
+            len = 2 * len
+        end
+        for i = 0, n - 1 do xf[o + i] = canon(v[i]) end
+    end
+end
+
+function M.nn_add(x, y, n)
+    local xf, xb, yb = ffi.cast(fp, x), ffi.cast(u32p, x), ffi.cast(u32p, y)
+    for i = 0, n - 1 do xf[i] = canon(f32(rdf(xb, i) + rdf(yb, i))) end
 end
 
 -- ggml_v_expf (AVX-512), one lane (nnkern.c's v_expf)
@@ -610,13 +811,16 @@ end
 
 local function v_silu(x) return f32(x / f32(1 + v_expf(f32(0 - x)))) end
 
-function M.nn_swiglu(g, u, n, out)
+function M.nn_swiglu(g, u, rows, n, out)
     local gb, ub, y = ffi.cast(u32p, g), ffi.cast(u32p, u), ffi.cast(fp, out)
     local nv = n - n % 16
-    for i = 0, nv - 1 do y[i] = canon(f32(v_silu(rdf(gb, i)) * rdf(ub, i))) end
-    for i = nv, n - 1 do
-        local gv = rdf(gb, i)
-        y[i] = canon(f32(f32(gv / f32(1 + expf(-gv))) * rdf(ub, i)))
+    for r = 0, rows - 1 do
+        local o = r * n
+        for i = o, o + nv - 1 do y[i] = canon(f32(v_silu(rdf(gb, i)) * rdf(ub, i))) end
+        for i = o + nv, o + n - 1 do
+            local gv = rdf(gb, i)
+            y[i] = canon(f32(f32(gv / f32(1 + expf(-gv))) * rdf(ub, i)))
+        end
     end
 end
 
@@ -643,18 +847,6 @@ function M.nn_softmax(s, n, npad, scale)
     end
     local inv = f32(1 / sum)
     for e = 0, n - 1 do sf[e] = canon(f32(sf[e] * inv)) end
-end
-
-function M.nn_dots_f32(x, n, npad, W, stride, nrows, out)
-    local xb, y = ffi.cast(u32p, x), ffi.cast(fp, out)
-    for j = 0, nrows - 1 do
-        y[j] = canon(dot_f32_pad(xb, ffi.cast(u32p, W) + j * stride, n, npad))
-    end
-end
-
-function M.nn_dots_f16(x, n, npad, W, stride, nrows, out)
-    local xp, wp, y = ffi.cast(u8p, x), ffi.cast(u8p, W), ffi.cast(fp, out)
-    for j = 0, nrows - 1 do y[j] = canon(f32(dot_f16_pad(xp, 0, wp, 2 * j * stride, n, npad))) end
 end
 
 local SQ = ffi.new("float[16]")
@@ -701,5 +893,124 @@ function M.nn_gelu(x, n, out)
         else y[i] = canon(f16_to_f32(M.f32_to_f16(gelu_f32(f16_to_f32(M.f32_to_f16(v)))))) end
     end
 end
+
+-- Attention's V·p for one row (nnkern.c's vt_f32 / vt_f16): per output d, ggml's dot over npad positions with those
+-- past n masked — 64 lanes over the positions below lim = min(np, n), np = npad − npad % 64 (position j → lane j mod
+-- 64; the last lim mod 16 a partial load), reduce64, then the positions np … n − 1 as dot_f32 (in a float, the last
+-- (npad − np) mod 4 fused) / dot_f16 (in a double) add their rest. p(j), v(d, j): the floats (V transposed).
+local function vp(f16, p, n, npad, v, hd, y)
+    local np = npad - npad % 64
+    local lim, fused = math.min(np, n), npad - (npad - np) % 4
+    for d = 0, hd - 1 do
+        for l = 0, 63 do LANES[l] = 0 end
+        for j = 0, lim - 1 do LANES[j % 64] = fmaf(p(j), v(d, j), LANES[j % 64]) end
+        partial_zeros(LANES, lim, 64)
+        local acc = reduce64(LANES)
+        if f16 then
+            for j = np, n - 1 do acc = acc + f32(p(j) * v(d, j)) end
+            y[d] = canon(f32(acc))
+        else
+            for j = np, math.min(n, fused) - 1 do acc = f32(acc + f32(p(j) * v(d, j))) end
+            for j = fused, n - 1 do acc = fmaf(p(j), v(d, j), acc) end
+            y[d] = canon(acc)
+        end
+    end
+end
+
+-- Attention's V·p for a batch row (nnkern.c's x16 tiles over V transposed): per output d, 16 lanes over the lim
+-- positions its block's last row sees (position j → lane j mod 16; p 0 past the row's own vis; the last lim mod 16 a
+-- partial load), reduce16
+local L16 = ffi.new("float[16]")
+local function vp16(p, vis, lim, v, hd, y)
+    for d = 0, hd - 1 do
+        for l = 0, 15 do L16[l] = 0 end
+        for j = 0, lim - 1 do L16[j % 16] = fmaf(j < vis and p(j) or 0, v(d, j), L16[j % 16]) end
+        partial_zeros(L16, lim, 16)
+        y[d] = canon(reduce16(L16))
+    end
+end
+
+-- One layer's attention for n rows, every head (nnkern.c's nn_attention): row after row, head after head, each output
+-- the C library's operations in the same order. The cache, of kind kv (kernels.KV's ids): K position by position,
+-- llama.cpp's [ctx][nh / group][hd]; V transposed in blocks of kernels.KV_BLOCK positions (v_index). The rows are the
+-- last n of npos positions, row t seeing npos − n + t + 1 (causal ≠ 0) or all npos (causal = 0: BERT's); a batch row's
+-- V·p runs over the positions the last row of its block of kernels.ATTN_BLOCK sees. The twin is one thread: scratch
+-- slot 0 of S (the scores). q is converted to K's type (F16: halves, nnkern.c's quant_f16f floats, the same numbers;
+-- Q8_0: one dot whatever the rows, as tinyBLAS and vec_dot give the same).
+local function dot16_hh(x, xo, w, wo, n)
+    for l = 0, 15 do C16[l] = 0 end
+    for i = 0, n - 1 do C16[i % 16] = fmaf(get_f16(w, wo, i), get_f16(x, xo, i), C16[i % 16]) end
+    partial_zeros(C16, n, 16)
+    return reduce16(C16)
+end
+-- the element of channel c, position j in a V of width channels (nnkern.h: blocks of kernels.KV_BLOCK positions)
+local KV, KV_BLOCK = kernels.KV, kernels.KV_BLOCK
+local function v_index(width, c, j)
+    return (floor(j / KV_BLOCK) * width + c) * KV_BLOCK + j % KV_BLOCK
+end
+function M.nn_attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, npos, npad, scale, S, kq, kp, A)
+    local block = kernels.ATTN_BLOCK
+    local q, a = ffi.cast(fp, Q), ffi.cast(fp, A)
+    local kb, vb = ffi.cast(u8p, Kc), ffi.cast(u8p, Vc)
+    local f16 = kv ~= KV.f32.id   -- (V as halves)
+    local v16 = n >= 2 and hd % 4 == 0
+    local Si = ffi.cast(fp, S)
+    -- K·q: K's type, the conversion of q to it (none: read in place) and the dot of one score
+    local kt, conv, dot = KV.f32.k, nil, dot_f32
+    if kv == KV.f16.id then
+        kt, conv, dot = KV.f16.k, M.nn_quant_f16, (n >= 2 and npad % 4 == 0) and dot16_hh or dot_f16
+    elseif kv == KV.q8_0.id then
+        kt, conv, dot = KV.q8_0.k, M.nn_quant_q8_0, dot_q8_0
+    end
+    local kh = kernels.row_bytes(kt, hd)            -- (K's bytes of one head at one position)
+    local ks, rstride = nh / group * kh, nh / group * hd
+    local qx = conv and ffi.new("uint16_t[?]", hd)   -- (never more than 2 bytes a value)
+    for c = 0, n * nh - 1 do
+        local t, i = floor(c / nh), c % nh
+        local kvh, vis, lim = floor(i / group), npos, npos
+        if causal ~= 0 then
+            vis = npos - n + t + 1
+            lim = npos - n + math.min(n, (floor(t / block) + 1) * block)   -- (the block's last row's vis)
+        end
+        local K = kb + kvh * kh
+        local Ai = a + c * hd
+        local qb = ffi.cast(u8p, q + c * hd)
+        if conv then conv(q + c * hd, 1, hd, qx); qb = ffi.cast(u8p, qx) end
+        for j = 0, vis - 1 do Si[j] = canon(f32(dot(qb, 0, K, j * ks, hd))) end
+        if kq ~= nil then ffi.copy(ffi.cast(fp, kq) + c * npad, Si, 4 * vis) end
+        M.nn_softmax(Si, vis, npad, scale)
+        if kp ~= nil then ffi.copy(ffi.cast(fp, kp) + c * npad, Si, 4 * vis) end
+        -- p: the floats the softmax stored (read as floats, as they were stored; canon's NaN), for a V of halves made
+        -- F16 values in place (nnkern.c's quant_f16f): once a row, not once an output
+        if f16 then for j = 0, vis - 1 do Si[j] = canon(f16_to_f32(M.f32_to_f16(Si[j]))) end end
+        local pj = function(j) return Si[j] end
+        local ve
+        if f16 then
+            ve = function(d, j) return f16_to_f32(rd16(vb, 2 * v_index(rstride, kvh * hd + d, j))) end
+        else
+            local vbits = ffi.cast(u32p, vb)
+            ve = function(d, j) return rdf(vbits, v_index(rstride, kvh * hd + d, j)) end
+        end
+        if v16 then vp16(pj, vis, lim, ve, hd, Ai) else vp(f16, pj, vis, npad, ve, hd, Ai) end
+    end
+end
+
+-- rows of width floats into V as positions pos … (nnkern.c's nn_store_v): value c of row r as channel c of position
+-- pos + r (v_index), halves or, in a cache of kind "f32", the floats' bits
+function M.nn_store_v(kv, x, rows, width, Vc, pos)
+    local f16 = kv ~= KV.f32.id
+    local xb = ffi.cast(u32p, x)
+    local o = ffi.cast(f16 and "uint16_t *" or "uint32_t *", Vc)
+    for r = 0, rows - 1 do
+        for c = 0, width - 1 do
+            local b = xb[r * width + c]
+            o[v_index(width, c, pos + r)] = f16 and M.bits_to_f16(b) or b
+        end
+    end
+end
+
+-- The thread pool's interface (nnkern.c, plan 7.3): the twin computes on the caller's thread, with no workers.
+function M.nn_threads(_) return 1 end
+function M.nn_threads_state(running, sleeping) running[0], sleeping[0] = 0, 0 end
 
 return M

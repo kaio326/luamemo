@@ -2,53 +2,147 @@
 # Build nnkern.so — the own engine's arithmetic (nnkern.c), loaded through the LuaJIT FFI by luamemo/nn/kernels.lua.
 # Without it the engine runs on the pure-Lua twin (luamemo/nn/kernels_pure.lua): same results, slower.
 #
-#   ./build.sh            build for this machine's CPU (-march=native)
-#   ./build.sh --portable build for any CPU of this architecture (no -march)
-#   ./build.sh --where    print where the library goes, and exit
-#   CC=clang ./build.sh   another compiler (GCC or Clang: the code uses their builtins)
+#   ./build.sh              build for the instruction sets this CPU offers (nnkern/isa_probe.c says which)
+#   ./build.sh --portable   build for any CPU of this architecture (its baseline)
+#   ./build.sh --isa LIST   build for the sets named (comma-separated, nnkern.h's NN_ISA_*: on x86-64 v2, v3, v4,
+#                           vnni512, avxvnni — each needs the ones before it: v3 needs v2, v4 v3, vnni512 v4, avxvnni
+#                           v3; on arm64 dotprod)
+#   ./build.sh --flags [--portable | --isa LIST]
+#                           print the target flags that build would use, and exit
+#   ./build.sh --cflags [--portable | --isa LIST]
+#                           print every compile flag that build would use (-O3, the target flags, the ones below), and
+#                           exit: eval/nn/kern_check.sh, pool_check.sh and arch_check.sh compile nnkern.c with them
+#   ./build.sh --where      print where the library goes, and exit
+#   CC=clang ./build.sh     another compiler (GCC 9+ or Clang: the code uses their builtins)
 #
 # Needs nothing but a C compiler and the system's libm (expf, cosf, sinf, powf, tanhf: llama.cpp calls the same): no
-# llama.cpp.
-# Linux and macOS. The output is named nnkern.so on macOS too.
+# llama.cpp. Linux and macOS. The output is named nnkern.so on macOS too.
 #
 # Output: $XDG_DATA_HOME/luamemo/native/nnkern.so (default ~/.local/share/luamemo/native), where luamemo looks
-# (luamemo.nn.kernels). No root needed. --portable gives the same results as the default, only slower where the CPU
-# has fused multiply-add instructions that the build then does not use (libm's fmaf instead).
+# (luamemo.nn.kernels). No root needed. Every build gives the same results (plan D17); --portable is only slower where
+# the CPU has fused multiply-add instructions that the build then does not use (libm's fmaf instead).
+#
+# Instruction sets (plan 7.5): x86-64's levels as the psABI defines them, each an explicit list of flags (GCC 9 knows
+# them all; -march=x86-64-v3 needs GCC 11), plus -mtune=native — never -march=native, which enables everything this CPU
+# has (GFNI, AVX-512 VBMI, …: the compiler uses them), so a library built here could die of SIGILL on another CPU of the
+# same level. The library records what it was built for (nn_isa_built) and luamemo refuses it on a CPU that lacks any
+# of it (nn_isa_cpu, nnkern/isa.h: the probe's rule). arm64 (plan 7.7): -march=armv8-a, NEON's baseline, plus +dotprod
+# where the CPU has it — explicit there too (on macOS it also turns off what Apple's compiler enables by default; no
+# -mtune: not every compiler takes -mtune=native there). Another architecture: its compiler's baseline.
 #
 # -ffp-contract=off is required, not a tuning choice: nnkern.c writes out each fused multiply-add ggml's code has; one
 # the compiler added would round once where ggml rounds twice (plan Phases 6.6, 6.7, D17).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
+CC="${CC:-cc}"
 DATA="${XDG_DATA_HOME:-${HOME:-.}/.local/share}/luamemo"
 OUT_DIR="$DATA/native"
-MARCH="-march=native"
-case "${1:-}" in
-    --where) echo "$OUT_DIR/nnkern.so"; exit 0 ;;
-    --portable) MARCH="" ;;
-    "") ;;
-    *) echo "build.sh: unknown option $1 (--portable, --where)" >&2; exit 2 ;;
+MODE=build PICK=probe ISA=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --where) echo "$OUT_DIR/nnkern.so"; exit 0 ;;
+        --flags) MODE=flags ;;
+        --cflags) MODE=cflags ;;
+        --portable) PICK=portable ;;
+        --isa) [ $# -ge 2 ] && [ -n "$2" ] || { echo "build.sh: --isa needs a list (v2,v3,v4,vnni512,avxvnni; dotprod)" >&2; exit 2; }
+               PICK=list ISA="$2"; shift ;;
+        *) echo "build.sh: unknown option $1 (--portable, --isa LIST, --flags, --cflags, --where)" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+X86=0 ARM64=0
+case "$(uname -m)" in x86_64|amd64) X86=1 ;; aarch64|arm64) ARM64=1 ;; esac
+
+# the probe: nnkern/isa_probe.c, compiled with no target flags (it must run on this CPU whatever it is)
+if [ "$PICK" = probe ]; then
+    TMP="$(mktemp -d)"
+    trap 'rm -rf "${TMP:?}"' EXIT
+    "$CC" -O1 "$HERE/isa_probe.c" -o "$TMP/isa_probe" || { echo "build.sh: the CPU probe (isa_probe.c) did not build" >&2; exit 1; }
+    ISA="$("$TMP/isa_probe")" || { echo "build.sh: the CPU probe failed" >&2; exit 1; }
+fi
+
+# a set's flags (psABI levels; the compiler's predefined macros for them are what nn_isa_built reads); the
+# architecture a set belongs to (1 x86-64, 2 arm64)
+isa_flags() {
+    case "$1" in
+        v2) echo "-msse3 -mssse3 -msse4.1 -msse4.2 -mpopcnt -mcx16 -msahf" ;;
+        v3) echo "-mavx -mavx2 -mbmi -mbmi2 -mf16c -mfma -mlzcnt -mmovbe -mxsave" ;;
+        v4) echo "-mavx512f -mavx512bw -mavx512cd -mavx512dq -mavx512vl" ;;
+        vnni512) echo "-mavx512vnni" ;;
+        avxvnni) echo "-mavxvnni" ;;
+        dotprod) echo "-march=armv8-a+dotprod" ;;
+        *) return 1 ;;
+    esac
+}
+isa_arch() { case "$1" in dotprod) echo 2 ;; *) echo 1 ;; esac; }
+# the compiler takes the flag (AVX-VNNI: GCC 11, clang 12)
+cc_takes() { "$CC" "$@" -E -x c /dev/null >/dev/null 2>&1; }
+
+TARGET="" have=","
+if [ "$PICK" != portable ] && [ -n "$ISA" ]; then
+    [ "$X86" = 1 ] || [ "$ARM64" = 1 ] || { echo "build.sh: --isa names x86-64 or arm64 instruction sets; this is $(uname -m)" >&2; exit 2; }
+    for s in $(echo "$ISA" | tr ',' ' '); do
+        f="$(isa_flags "$s")" || { echo "build.sh: unknown instruction set $s (x86-64: v2, v3, v4, vnni512, avxvnni; arm64: dotprod)" >&2; exit 2; }
+        if [ "$(isa_arch "$s")" = 1 ] && [ "$X86" = 0 ]; then
+            echo "build.sh: $s is an x86-64 instruction set; this is $(uname -m)" >&2; exit 2
+        fi
+        if [ "$(isa_arch "$s")" = 2 ] && [ "$ARM64" = 0 ]; then
+            echo "build.sh: $s is an arm64 instruction set; this is $(uname -m)" >&2; exit 2
+        fi
+        case "$s" in
+            v3) need=v2 ;;
+            v4|avxvnni) need=v3 ;;
+            vnni512) need=v4 ;;
+            *) need="" ;;
+        esac
+        if [ -n "$need" ] && [ "${have#*,"$need",}" = "$have" ]; then
+            echo "build.sh: $s needs $need in the list" >&2; exit 2
+        fi
+        if ! cc_takes $f; then
+            if [ "$PICK" = list ]; then echo "build.sh: $CC does not know $f ($s)" >&2; exit 2; fi
+            echo "build.sh: $CC does not know $f: built without $s" >&2; continue
+        fi
+        have="$have$s,"
+        TARGET="$TARGET $f"
+    done
+fi
+# (scheduling only: -mtune never adds an instruction)
+[ "$X86" = 1 ] && [ "$PICK" != portable ] && TARGET="-mtune=native$TARGET"
+# (arm64: Armv8.0 unless dotprod named it already)
+[ "$ARM64" = 1 ] && [ -z "$TARGET" ] && TARGET="-march=armv8-a"
+TARGET="${TARGET# }"
+# Every compile of nnkern.c uses these (this build, and eval/nn's checks through --cflags: the build that ships is the
+# one checked). -fno-builtin-sinf / -cosf: cosf and sinf of one angle stay two calls — joined, they become sincosf
+# (__sincosf_stret on macOS), which need not round as they do, and the pure-Lua twin calls cosf and sinf. -Wno-psabi:
+# without AVX (--portable) GCC and clang note that 32-byte vector arguments are passed differently — nnkern.c passes
+# them only to its own static functions.
+CFLAGS="-O3${TARGET:+ $TARGET} -ffp-contract=off -fno-math-errno -fno-builtin-sinf -fno-builtin-cosf -pthread -Wall"
+CFLAGS="$CFLAGS -Wextra -Wno-psabi -Werror"
+case "$MODE" in
+    flags) echo "$TARGET"; exit 0 ;;
+    cflags) echo "$CFLAGS"; exit 0 ;;
 esac
+
 # luamemo never loads a library from a place that depends on the working directory.
 case "$OUT_DIR" in
     /*) ;;
     *) echo "build.sh: HOME is not set, or XDG_DATA_HOME is not an absolute path ($OUT_DIR)" >&2; exit 1 ;;
 esac
-
 # A directory luamemo creates is 0700; one that already exists is left as it is.
 mkdir -p "$(dirname "$DATA")"
 [ -d "$DATA" ] || mkdir -m 700 "$DATA"
 [ -d "$OUT_DIR" ] || mkdir -m 700 "$OUT_DIR"
-
 # On Linux no symbol may be left undefined. The only library symbols it may use are libm's expf, cosf, sinf, powf,
 # tanhf (fmaf, when the CPU has no fused multiply-add), the memset / memcpy / memmove a compiler emits for loops it
-# recognises, and the C runtime's stack check (__stack_chk_fail, where the compiler protects the stack by default, as
-# Ubuntu's does); eval/tests/test_nn_kernels.lua checks the list. -fno-builtin-sinf / -cosf: cosf and sinf of one
-# angle stay two calls — joined, they become sincosf (__sincosf_stret on macOS), which need not round as they do, and
-# the pure-Lua twin calls cosf and sinf.
+# recognises, the C runtime's stack check (__stack_chk_fail, where the compiler protects the stack by default, as
+# Ubuntu's does) and the thread pool's (plan 7.3: pthreads, clock_gettime, sigfillset, and dladdr / dlopen, with which
+# the library pins itself once its workers run — -ldl for a glibc before 2.34); eval/tests/test_nn_kernels.lua checks
+# the list.
 LINK=""
 [ "$(uname -s)" = "Linux" ] && LINK="-Wl,-z,defs"
-# shellcheck disable=SC2086  # MARCH and LINK are flags or nothing
-"${CC:-cc}" -O3 $MARCH -ffp-contract=off -fno-math-errno -fno-builtin-sinf -fno-builtin-cosf -fPIC -shared $LINK \
-    -Wall -Wextra -Werror "$HERE/nnkern.c" -o "$OUT_DIR/nnkern.so.tmp" -lm
+# shellcheck disable=SC2086  # CFLAGS and LINK are flags or nothing
+"$CC" $CFLAGS -fPIC -shared $LINK "$HERE/nnkern.c" -o "$OUT_DIR/nnkern.so.tmp" -lm -ldl
 mv -f "$OUT_DIR/nnkern.so.tmp" "$OUT_DIR/nnkern.so"
-echo "built $OUT_DIR/nnkern.so"
+BUILT="${have#,}"; BUILT="${BUILT%,}"
+echo "built $OUT_DIR/nnkern.so (instruction sets: ${BUILT:-the baseline})"

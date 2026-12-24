@@ -169,8 +169,23 @@ shared helpers, are development tooling.
   `luamemo.chat` is now the one place that knows the chat formats (moved out of `sensing/generate.lua`, unchanged in
   what it writes) and where an answer ends (`chat.stops`, from the file's end tokens). Tests: models written at test
   time against a float64 reference; `eval/nn/kern_check.sh` checks the C kernels against ggml itself (a dev check);
-  and `test_nn_fixture` runs two tiny models against llama.cpp's own answers, pinned in `eval/fixtures/nn/` — CI has
+  and `test_nn_fixture` runs tiny models against llama.cpp's own answers, pinned in `eval/fixtures/nn/` — CI has
   no llama.cpp.
+- **Added (development): the engine is faster and lighter than llama.cpp with flash attention off, still bit for bit
+  the same (plan Phase 7).** Nothing in luamemo uses it yet. It computes on several threads (`kernels.threads`; any
+  count gives the same bits) and a prompt in batches (`Model:prompt`) instead of token by token. It also reads Q5_K,
+  Q3_K, Q2_K, IQ4_XS, IQ4_NL and Q4_0 weights, and can keep the K half of its cache in 8 bits (`kv = "q8_0"`). The
+  cache takes memory only for the positions a run writes, so a larger context limit costs nothing; the limit no longer
+  changes the results either (one that was no multiple of 256 did, in the last bits). `nnkern/build.sh` builds for the
+  instruction sets the CPU has and records them, and a library built for a CPU with more is refused instead of
+  crashing; on arm64 it uses the dot product where the CPU has it. Measured on an i5-11400F against llama.cpp b11829
+  with flash attention off, each engine at its best thread count, SmolLM2 135M and 360M in five weight types: a long
+  prompt 1.3–1.8 times as fast, generation 1.07–1.17 times, 0.5–0.8 of the memory; MiniLM's embeddings 2.1 (short texts)
+  and 1.2 times (long texts). Where it is not ahead: a prompt of a few tokens on one thread can be 3 % slower, long
+  texts embed 0.8 times as fast as llama.cpp with flash attention on, and generation at six threads, its best count,
+  can use up to 1.4 times the CPU time of llama.cpp at four. New dev checks: `eval/nn/speed_bench.lua` (speed, CPU and
+  memory against llama.cpp, or before and after a change), `eval/nn/arch_check.sh` (the same bits on x86-64 and
+  emulated arm64) and `eval/nn/pool_check.sh` (the threads), with two CI jobs, `arch-check` and `speed-arm`.
 - **Added (development): a small classifier on frozen vectors, `luamemo.nn.head`.** Multinomial logistic regression
   trained in pure Lua (soft targets, a temperature fitted on held-out data, nothing allocated per training step); its
   saved weights carry the embedding space they were trained in and are refused in any other. Nothing in luamemo uses it

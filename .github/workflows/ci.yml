@@ -1,7 +1,8 @@
-# The full test suite and the rock's smoke test, and the GGUF shim built from source (Linux and
-# macOS), on every push and pull request.
-# Linux is the reference; macOS runs too but may fail without blocking (it is newer to
-# the suite: the runner and the tests pick GNU or BSD tools — timeout / gtimeout,
+# The full test suite and the rock's smoke test, the own engine's kernels on other architectures, and
+# the GGUF shim built from source (Linux and macOS), on every push and pull request; the own engine's
+# speed against llama.cpp on ARM on main and by hand.
+# Linux x86-64 is the reference; macOS and Linux arm64 run too but may fail without blocking (they
+# are newer to the suite: the runner and the tests pick GNU or BSD tools — timeout / gtimeout,
 # stat -c / -f, script -qec / -q — through eval/tests/_harness.lua).
 name: CI
 
@@ -31,6 +32,11 @@ jobs:
             experimental: false
             cjson: true
           - os: macos-15   # (arm64; GitHub retired macos-14 on 2026-11-02)
+            experimental: true
+            cjson: false
+          # arm64 Linux (GCC, glibc; plan 7.7): nnkern's NEON paths and, where the CPU has it, the dot product, each
+          # against the pure-Lua twin; new to the suite, so it may fail without blocking, like macOS
+          - os: ubuntu-24.04-arm
             experimental: true
             cjson: false
     steps:
@@ -66,6 +72,10 @@ jobs:
 
       - name: Versions
         run: |
+          uname -m
+          # (the CPU, which GitHub does not name for every runner: its model and, on Linux, its feature flags)
+          if [ "$(uname -s)" = Linux ]; then lscpu | grep -E '^(Model name|Flags):' || true
+          else sysctl -n machdep.cpu.brand_string; fi
           luajit -v
           luajit -e 'package.path="./?.lua;./?/init.lua;"..package.path
             print("SQLite", require("luamemo.native.sqlite").version())'
@@ -94,6 +104,41 @@ jobs:
           v=$(luajit -e 'package.path="./?.lua;./?/init.lua;"..package.path io.write(require("luamemo").VERSION)')
           luajit eval/release/rockspec.lua "$v" --check
           bash eval/release/smoke.sh "luamemo-$v-1.rockspec"
+
+  # nnkern on other architectures (plan 7.7). eval/nn/arch_check.sh cross-builds the kernels for arm64 and runs them
+  # under qemu as a Cortex-A72 (no dot product) and a Neoverse-N1 (SDOT): every kernel's bits against this x86-64
+  # runner's own build, the load-time answer (nn_isa_built, nn_isa_cpu) on both CPUs, and the SIGILL that answer
+  # prevents. Then nnkern.c compiled for riscv64, ppc64le and s390x with GCC and clang, so the file stays portable:
+  # compiled only, not supported.
+  arch-check:
+    name: nnkern on arm64 (qemu) and other architectures (compiled)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8   # v5.0.0 (pinned by commit; Node 24)
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user clang \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
+            gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross gcc-s390x-linux-gnu libc6-dev-s390x-cross
+          qemu-aarch64 --version | head -1
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: arm64 against x86-64, bit for bit
+        run: bash eval/nn/arch_check.sh
+
+      - name: riscv64, ppc64le, s390x (compiled only)
+        run: |
+          flags="$(bash nnkern/build.sh --cflags --portable)"   # (the common flags: x86-64's baseline adds none)
+          for t in riscv64-linux-gnu powerpc64le-linux-gnu s390x-linux-gnu; do
+            # shellcheck disable=SC2086  # flags is a list of flags
+            "$t-gcc" $flags -fPIC -c nnkern/nnkern.c -o "$RUNNER_TEMP/nnkern-$t-gcc.o"
+            # shellcheck disable=SC2086
+            clang --target="$t" $flags -fPIC -nostdinc -isystem "$(clang -print-resource-dir)/include" \
+              -isystem "/usr/$t/include" -c nnkern/nnkern.c -o "$RUNNER_TEMP/nnkern-$t-clang.o"
+            echo "$t: compiled by $("$t-gcc" -dumpfullversion) and $(clang -dumpversion)"
+          done
 
   # The GGUF shim built from source, as a user does it (llama.cpp built with the commands
   # `memo calibrate` prints, then gguf/build.sh). Nothing else in CI runs build.sh. Unlike the
@@ -152,3 +197,117 @@ jobs:
 
       - name: Build the shim from source
         run: bash eval/release/source_build.sh "$RUNNER_TEMP/llama.cpp"
+
+  # The own engine's speed against llama.cpp on ARM (plan 7.7, 7.9): eval/nn/speed_bench.lua — the engine and llama.cpp
+  # at luamemo's pinned tag, built here, on the same pinned GGUF files (eval/nn/speed_models.lua), at 1, 2 and 4
+  # threads: tok/s, CPU, peak RSS, each with its spread. Informational: the tables go to the job summary and an
+  # artifact; the job never blocks. llama.cpp's ARM build sums in another order than the x86-64 AVX-512 build the engine
+  # reproduces (D17), so whether the outputs agree is reported, not required. On main and by hand, not on every pull
+  # request: it takes about half an hour a runner. Not when the Release workflow calls this one (a called workflow
+  # sees its caller's name and event: a release would otherwise wait on it).
+  speed-arm:
+    name: speed against llama.cpp (${{ matrix.os }})
+    if: github.workflow == 'CI' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]   # (macos-15 is arm64)
+    env:
+      MODELS: smol135-q8_0 smol135-q4_k_m smol360-q8_0 minilm-q8_0
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8   # v5.0.0 (pinned by commit; Node 24)
+
+      - name: Install (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            luajit libsqlite3-0 libsodium23 lua-socket git build-essential cmake
+
+      - name: Install (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install luajit luarocks sqlite libsodium cmake
+          luarocks --lua-dir="$(brew --prefix luajit)" --lua-version 5.1 install luasocket
+          echo "MEMO_LIB_SODIUM=$(brew --prefix libsodium)/lib/libsodium.dylib" >> "$GITHUB_ENV"
+          echo "MEMO_LIB_SQLITE3=$(brew --prefix sqlite)/lib/libsqlite3.dylib" >> "$GITHUB_ENV"
+          eval "$(luarocks --lua-dir="$(brew --prefix luajit)" --lua-version 5.1 path)"
+          echo "LUA_PATH=$LUA_PATH" >> "$GITHUB_ENV"
+          echo "LUA_CPATH=$LUA_CPATH" >> "$GITHUB_ENV"
+
+      - name: The machine
+        run: |
+          uname -m
+          if [ "$(uname -s)" = Linux ]; then lscpu | grep -E '^(Model name|CPU\(s\)|Flags):' || true
+          else sysctl -n machdep.cpu.brand_string hw.ncpu; fi
+
+      - name: llama.cpp release
+        id: llama
+        run: echo "tag=$(bash eval/release/source_build.sh --tag)" >> "$GITHUB_OUTPUT"
+
+      # (the same cache as the source-build job's, where the runner is the same)
+      - name: Restore llama.cpp
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0 (pinned by commit; Node 24)
+        with:
+          path: ${{ runner.temp }}/llama.cpp
+          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.tag }}-${{ hashFiles('eval/release/source_build.sh') }}
+
+      - name: Build llama.cpp
+        run: bash eval/release/source_build.sh --llama-only "$RUNNER_TEMP/llama.cpp"
+
+      - name: Save llama.cpp
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0 (pinned by commit; Node 24)
+        with:
+          path: ${{ runner.temp }}/llama.cpp
+          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.tag }}-${{ hashFiles('eval/release/source_build.sh') }}
+
+      - name: Build llama_ref and the engine's kernels
+        run: |
+          LLAMA_DIR="$RUNNER_TEMP/llama.cpp" bash eval/nn/llama_ref.sh "$RUNNER_TEMP/ref"
+          bash nnkern/build.sh
+
+      - name: Restore the models
+        id: models
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0 (pinned by commit; Node 24)
+        with:
+          path: ${{ runner.temp }}/models
+          key: speed-models-${{ hashFiles('eval/nn/speed_models.lua') }}
+
+      # (downloaded over HTTPS and kept only when the pinned SHA-256 matches; a restored file is checked again)
+      - name: Fetch and check the models
+        run: |
+          mkdir -p "$RUNNER_TEMP/models"
+          # shellcheck disable=SC2086  # MODELS is a list of names
+          luajit eval/nn/speed_models.lua fetch "$RUNNER_TEMP/models" $MODELS
+
+      - name: Save the models
+        if: steps.models.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0 (pinned by commit; Node 24)
+        with:
+          path: ${{ runner.temp }}/models
+          key: speed-models-${{ hashFiles('eval/nn/speed_models.lua') }}
+
+      - name: Speed
+        run: |
+          set -o pipefail   # (the default shell has no pipefail: a failed benchmark would pass as tee's success)
+          # shellcheck disable=SC2086  # MODELS is a list of names
+          flags="$(luajit eval/nn/speed_models.lua flags "$RUNNER_TEMP/models" $MODELS)"
+          # shellcheck disable=SC2086  # flags is a list of arguments (no white space in the paths)
+          luajit eval/nn/speed_bench.lua $flags --llama-ref "$RUNNER_TEMP/ref/llama_ref" --threads 1,2,4 --force \
+            --out "$RUNNER_TEMP/speed.json" | tee "$RUNNER_TEMP/speed.md" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the numbers
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f   # v6.0.0 (Node 24)
+        with:
+          name: speed-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/speed.json
+            ${{ runner.temp }}/speed.md
+          if-no-files-found: ignore
+          retention-days: 90

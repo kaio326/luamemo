@@ -19,6 +19,10 @@
 --                       to stdout (the last match wins)
 --     --series PATTERN  one run yields several named values: a Lua pattern with TWO captures (label,
 --                       number) applied to every line of stdout; each label is its own row
+--     --same PATTERN    what a run must reproduce: a Lua pattern with ONE capture applied to every line of stdout
+--                       (the last match wins), e.g. a digest of what it computed; a run where it does not match, or a round where it
+--                       differs from the variant's first round, fails the run. Each variant's value is in the result
+--                       (`same`), for the caller to compare across variants
 --     --baseline NAME   the variant the ratio is taken against (default: the first)
 --     --timeout S       kill a child after S seconds (above 0, fractions allowed; needs `timeout`, or
 --                       `gtimeout` on macOS); a child killed this way fails the run
@@ -158,7 +162,7 @@ end
 -- ---------------------------------------------------------------------------
 -- The benchmark
 -- ---------------------------------------------------------------------------
---- opts: variants = { {name, cmd} … }, rounds, cpu, metric, series, baseline, timeout, max_load, force,
+--- opts: variants = { {name, cmd} … }, rounds, cpu, metric, series, same, baseline, timeout, max_load, force,
 --- log (function for progress lines). → result table, or nil, exit code, message.
 function M.run(opts)
     local variants = opts.variants or {}
@@ -202,6 +206,7 @@ function M.run(opts)
 
     local series = {}           -- key -> { variant, label, values = {…} }
     local key_order = {}
+    local same = {}             -- variant -> what its runs reproduce (opts.same)
     local loads = { load0 }
     local spec = { metric = opts.metric, series = opts.series }
     for r = 1, rounds do
@@ -230,6 +235,15 @@ function M.run(opts)
             end
             for key, s in pairs(series) do
                 if s.variant == v.name and #s.values < r then return fail("label '" .. s.label .. "' is missing from stdout") end
+            end
+            if opts.same then
+                local got
+                for line in res.stdout:gmatch("[^\n]+") do got = line:match(opts.same) or got end
+                if not got then return fail("no line of stdout matched --same") end
+                if same[v.name] == nil then same[v.name] = got
+                elseif same[v.name] ~= got then
+                    return fail(("its output changed between rounds (--same): %s, then %s"):format(same[v.name], got))
+                end
             end
             log(("round %d/%d  %-24s %s"):format(r, rounds, v.name, tostring(values[order[1]])))
         end
@@ -263,7 +277,7 @@ function M.run(opts)
     return {
         rounds = rounds, order = "rotated each round", baseline = baseline, metric = opts.series and "series" or (opts.metric or "last"),
         contended = contended, max_load = max_load, load = loads, environment = M.environment(opts.cpu),
-        rows = result_rows,
+        rows = result_rows, same = opts.same and same or nil,
     }
 end
 
@@ -283,6 +297,12 @@ function M.format(result)
         local st = row.stats
         local ratio = row.ratio and ("%.2f (%.2f – %.2f)"):format(row.ratio.median, row.ratio.min, row.ratio.max) or "-"
         out[#out + 1] = (("%-" .. width .. "s %12.4g %11.4g – %-10.4g %6.1f%%   %s")):format(row.name, st.median, st.min, st.max, st.spread * 100, ratio)
+    end
+    if result.same then
+        local names = {}
+        for name in pairs(result.same) do names[#names + 1] = name end
+        table.sort(names)
+        for _, name in ipairs(names) do out[#out + 1] = ("reproduced by %s in every round: %s"):format(name, result.same[name]) end
     end
     return table.concat(out, "\n")
 end
@@ -306,6 +326,8 @@ function M.parse_args(argv)
         elseif a == "--cpu" then o.cpu = value()
         elseif a == "--metric" then o.metric = value()
         elseif a == "--series" then o.series = value()
+        elseif a == "--same" then o.same = value()
+            if not o.same or not o.same:find("%(") then return nil, "--same wants a Lua pattern with one capture" end
         elseif a == "--baseline" then o.baseline = value()
         elseif a == "--timeout" then o.timeout = tonumber(value() or "")
             if not o.timeout or o.timeout <= 0 then return nil, "--timeout wants a number of seconds above 0" end

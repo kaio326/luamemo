@@ -8,11 +8,15 @@
 --
 --   tensor.floats(n)               → float * to n zeroed floats (n ≥ 1)
 --   tensor.bytes(n)                → uint8_t * to n zeroed bytes (n ≥ 1)
+--   tensor.mapped(n)               → uint8_t * to n zeroed bytes from an anonymous mapping (the KV cache): a page
+--                                    takes memory only once it is written, whatever malloc's thresholds — so a
+--                                    cache costs what its positions in use touch (unmapped by the GC)
 --   tensor.weight(g, name, d_in, d_out)
 --                                  → { name, type, d_in, d_out, row_bytes, ptr } | nil, why: a matrix of d_out rows
 --                                    of d_in values (GGUF dims { d_in, d_out }), in a type the kernels compute
---                                    ("f32", "f16", "bf16", "q8_0", "q5_0", "q4_k", "q6_k"); anything else is refused
---                                    by name
+--                                    ("f32", "f16", "bf16", "q8_0", "q5_0", "q4_0", "q2_k" … "q6_k", "iq4_xs",
+--                                    "iq4_nl");
+--                                    anything else is refused by name
 --   tensor.vector(g, name, n)      → float * to a copy of the tensor's n values | nil, why: a norm's weights or a
 --                                    bias (F32, F16 or BF16), read through their bits; a value that is not a finite
 --                                    number is refused (luamemo.native.floats)
@@ -28,7 +32,7 @@
 --       L.rows(name, optional)     → the row count of a matrix that must hold one row or more (nil: absent and
 --                                    optional)
 --       L.weight(name, d_in, d_out, matmul)      tensor.weight; `matmul`: read by matmuls only, so computed as
---                                    llama.cpp computes it (kernels.matmul_type: a repacked Q4_K)
+--                                    llama.cpp computes it (kernels.matmul_type: repacked, where it does that)
 --       L.vector(name, n, optional)              tensor.vector (nil: absent and optional)
 --       L.kernels(opts)            → opts.kernels, else kernels.load()
 
@@ -40,8 +44,15 @@ local M = {}
 
 pcall(ffi.cdef, "void *calloc(size_t nmemb, size_t size);")
 pcall(ffi.cdef, "void free(void *ptr);")
+-- (the same prototypes as luamemo.nn.mapfile's: LuaJIT accepts an identical declaration twice)
+pcall(ffi.cdef, "void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);")
+pcall(ffi.cdef, "int munmap(void *addr, size_t length);")
+local PROT_RW, MAP_PRIVATE = 3, 2
+local MAP_ANON = ffi.os == "OSX" and 0x1000 or 0x20
+local MAP_FAILED = ffi.cast("void *", -1)
 
-M.TYPES = { F32 = "f32", F16 = "f16", BF16 = "bf16", Q8_0 = "q8_0", Q5_0 = "q5_0", Q4_K = "q4_k", Q6_K = "q6_k" }
+M.TYPES = { F32 = "f32", F16 = "f16", BF16 = "bf16", Q8_0 = "q8_0", Q5_0 = "q5_0", Q4_0 = "q4_0", Q2_K = "q2_k",
+            Q3_K = "q3_k", Q4_K = "q4_k", Q5_K = "q5_k", Q6_K = "q6_k", IQ4_XS = "iq4_xs", IQ4_NL = "iq4_nl" }
 local COMPUTED   -- (the names above, for the refusal: "BF16, F16, …, Q6_K and Q8_0")
 do
     local names = {}
@@ -61,6 +72,14 @@ end
 
 function M.floats(n) return alloc("float *", 4, n) end
 function M.bytes(n) return alloc("uint8_t *", 1, n) end
+function M.mapped(n)
+    if type(n) ~= "number" or n < 1 or n ~= math.floor(n) then
+        error(("tensor: a mapping of %s bytes"):format(tostring(n)), 2)
+    end
+    local p = ffi.C.mmap(nil, n, PROT_RW, MAP_PRIVATE + MAP_ANON, -1, 0)
+    if p == MAP_FAILED then error(("tensor: out of memory for %d bytes"):format(n), 2) end
+    return ffi.gc(ffi.cast("uint8_t *", p), function(q) ffi.C.munmap(q, n) end)
+end
 
 local function shape(t) return table.concat(t.dims, "x") end
 

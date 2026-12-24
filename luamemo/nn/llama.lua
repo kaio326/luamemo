@@ -1,36 +1,58 @@
--- luamemo.nn.llama — a Llama-architecture language model from a GGUF file (plan Phase 6.7): the generation path of
--- llama.cpp b11829, one token at a time, with its arithmetic (D17). Lua decides, the kernels compute
--- (luamemo.nn.kernels: native or the pure-Lua twin, the same floats); weights are read in place from the mapped file,
--- never copied.
+-- luamemo.nn.llama — a Llama-architecture language model from a GGUF file (plan Phases 6.7, 7.4): llama.cpp b11829's
+-- graph with its arithmetic (D17) — a prompt as its batch path computes it, generation one token at a time as its
+-- step path does; one graph over rows, a step being one row. Lua decides, the kernels compute (luamemo.nn.kernels:
+-- native or the pure-Lua twin, the same floats); weights are read in place from the mapped file, never copied.
 --
 --   local m, why = llama.load(g, opts)   g: an open luamemo.nn.gguf file (kept open while m is used)
 --       opts.kernels: a luamemo.nn.kernels table (default kernels.load())
---       opts.ctx: the positions the KV cache holds (default: the file's context_length, at most 4096)
---       opts.kv: "f16" (default, llama.cpp's) or "f32" — the KV cache's type
---   m:step(token)  → float * to m.vocab_size logits (the model's own buffer: read it before the next step); a token
---                    outside the vocabulary, or a step past ctx positions, is an error
---   m:reset()      the next step is position 0 (the cache is kept, overwritten)
+--       opts.ctx: the most positions a run may take (default: the file's context_length, at most 4096). A limit, not
+--           a cost: memory goes to the positions a run writes, whatever ctx is, and the results do not depend on it
+--       opts.kv: the KV cache's kind (kernels.KV): "f16" (default, llama.cpp's), "f32", or "q8_0" — K in Q8_0, V in F16
+--           (llama.cpp's --cache-type-k q8_0): about three quarters of f16's memory; for heads of a multiple of 32
+--           values, else refused
+--   m:prompt(ids, opts) → float * to the logits of the last token (m.vocab_size floats), or with opts.logits = "all"
+--                    every token's (#ids rows of m.vocab_size) — the model's own buffer: read it before the next call.
+--                    ids (a list of token ids) are computed together from position m.pos on, as llama.cpp computes a
+--                    prompt: in chunks of M.UBATCH tokens (its n_ubatch), each at once. "all" is for checking against
+--                    llama.cpp's every-row logits; it holds #ids × vocab floats
+--   m:step(token)  → float * to m.vocab_size logits (the same buffer as prompt's "last"): one token, generation's path
+--                    (= m:prompt({ token }))
+--                    A token outside the vocabulary, or more tokens than the context has left, is an error, raised
+--                    before anything is computed: the position and the cache are as they were.
+--   m:reset()      the next token is position 0 (the cache is kept, overwritten)
 --   m.pos, m.ctx, m.vocab_size, m.constants (every number the graph uses, each from the file: a test checks it)
---   m.trace        a debugging hook, nil by default: m.trace(stage, layer, ptr, n, head) is called with each
---                  intermediate result — stage is llama.cpp's tensor name without the layer (embd, attn_norm, Qcur,
---                  Kcur, Vcur, Qcur_rope, Kcur_rope, kq, kq_soft_max, kqv_out, attn_out, ffn_inp, ffn_norm, ffn_gate,
---                  ffn_up, ffn_swiglu, ffn_out, l_out, result_norm, result_output), layer nil outside the layers, ptr
---                  the n floats (valid during the call), head the head of kq / kq_soft_max (their n is the positions)
+--   m.trace        a debugging hook, nil by default: m.trace(stage, layer, ptr, rows, width[, head, row]) is called
+--                  with each intermediate result — stage is llama.cpp's tensor name without the layer (embd, attn_norm,
+--                  Qcur, Kcur, Vcur, Qcur_rope, Kcur_rope, kq, kq_soft_max, kqv_out, attn_out, ffn_inp, ffn_norm,
+--                  ffn_gate, ffn_up, ffn_swiglu, ffn_out, l_out, result_norm, result_output), layer nil outside the
+--                  layers, ptr rows × width floats (valid during the call); kq / kq_soft_max come once per row and
+--                  head: one row of width = the positions that row sees, with the head and the row's index
 --
--- What llama.cpp computes, step by step (ggml-cpu/ops.cpp, vec.h, vec.cpp, llama-graph.cpp), each op a kernel:
---   embedding     the token's row of token_embd, dequantised
+-- What llama.cpp computes (ggml-cpu/ops.cpp, vec.h, vec.cpp, llamafile/sgemm.cpp, llama-graph.cpp,
+-- models/llama.cpp), each op a kernel, rows at once:
+--   embedding     each token's row of token_embd, dequantised
 --   RMS norm      kernels.rms_norm
---   matmul        the input converted once to the weight type's input type (kernels.VEC: Q8_0 for Q8_0 / Q5_0,
---                 Q8_K for Q4_K / Q6_K, F16, BF16), shared by the matmuls that read it, then kernels.linear. A Q4_K
---                 matmul weight with a multiple of 8 rows is computed as llama.cpp's repacked kernel does
---                 ("q4_kx8"); token_embd is never repacked, so a tied head of Q4_K is not either
+--   matmul        the input converted once to the weight type's input type (kernels.VEC), shared by the matmuls that
+--                 read it, then kernels.linear with the arithmetic llama.cpp uses for that many rows
+--                 (kernels.batch_type). A matmul weight of a type llama.cpp repacks, with a multiple of 8 rows, is
+--                 computed as its repacked kernel does (kernels.matmul_type: "…x8"); token_embd's rows
+--                 are read as they are in the file, but a tied head is a matmul weight (llama.cpp duplicates
+--                 token_embd for it), repacked as the others
 --   RoPE          NORM (adjacent pairs: GGUF's q / k are permuted per head, 6.3's layout trap): kernels.rope_cache
---                 for the position, kernels.rope_norm on q and k
---   attention     KV cache of type opts.kv; scores = K·q (q converted to F16 for an F16 cache) by kernels.linear;
---                 kernels.softmax with kq_scale; then V·p with V stored transposed (p converted to F16 for an F16
---                 cache) by kernels.dots: flash attention off. llama.cpp runs the softmax and V·p over n_kv
---                 positions — the positions used, padded to a multiple of 256, at most the cache's ctx — with the
---                 rest masked; the kernels take that length (npad) because it decides their lanes
+--                 for each row's position, kernels.rope_norm on q and k
+--   attention     KV cache of kind opts.kv: K position by position, as llama.cpp's without flash attention; V
+--                 transposed as llama.cpp's, in blocks of kernels.KV_BLOCK positions (so V takes memory as positions
+--                 are used, like K); each layer's from kernels.kv_bytes in mapped buffers (tensor.mapped); for a
+--                 quantised K, q and k first rotated by kernels.fwht where llama.cpp does (kernels.kv_rot); the rows'
+--                 k and v written first (one call each: kernels.quant / a copy for K, kernels.store_v for V), then
+--                 every row and head in one kernels.attention call (shared among the threads): scores = K·q, the
+--                 causal softmax with kq_scale, V·p — flash attention off, each as llama.cpp computes that many
+--                 rows. llama.cpp runs the softmax and V·p over n_kv positions — the
+--                 positions used, padded to a multiple of 256 — with the rest masked; the kernels take that length
+--                 (npad) because it decides their lanes. The cache holds whole multiples of 256 too (m.cells: ctx
+--                 rounded up, as llama.cpp rounds its n_ctx), so npad never depends on ctx
+--   last layer    after attn_out, only the rows whose logits are wanted go on (llama.cpp's out_ids): the residual,
+--                 FFN, final norm and head run on those rows (a prompt's last token: one row, the step's kernels)
 --   FFN           kernels.swiglu: silu(gate)·up
 --   head          output.weight, or token_embd when the file has none (tied)
 -- The per-head layout of q / k (6.3, SmolLM2-135M, every tensor checked against its Hugging Face twin):
@@ -45,6 +67,13 @@ local kernels = require("luamemo.nn.kernels")
 local tensor = require("luamemo.nn.tensor")
 local floats = require("luamemo.native.floats")
 
+-- This module's functions are never compiled by LuaJIT (plan 7.9 (f)): the graph is straight-line Lua around dozens of
+-- kernel calls a layer, with no per-value work, so the interpreter runs it as fast; compiled, a side trace leaving a
+-- kernels.lua wrapper recorded on through the layer until it was too long, was retried and given up — 30–45 ms of
+-- recording in a process's first prompt (the 15-token prompt 1.1–2.6× slower than the next). The kernels' Lua wrappers,
+-- where the FFI calls are, stay compiled. test_nn_llama checks that no trace records this file.
+jit.off(true, true)
+
 local M = {}
 
 local sqrt, floor, ceil, min, max = math.sqrt, math.floor, math.ceil, math.min, math.max
@@ -53,6 +82,7 @@ local f32 = floats.f32   -- (v rounded to a float, as C's float arithmetic round
 
 M.MAX_DEFAULT_CTX = 4096
 M.KV_PAD = 256   -- llama.cpp's n_kv padding (llama-kv-cache.cpp, get_n_kv)
+M.UBATCH = 512   -- llama.cpp's default n_ubatch: a prompt is computed this many tokens at a time
 
 local Model = {}
 Model.__index = Model
@@ -99,16 +129,23 @@ function M.load(g, opts)
     local ctx = opts.ctx or min(c.n_ctx_train, M.MAX_DEFAULT_CTX)
     if type(ctx) ~= "number" or ctx < 1 or ctx ~= floor(ctx) then return nil, "llama: ctx must be a whole number ≥ 1" end
     local kv = opts.kv or "f16"
-    if kv ~= "f16" and kv ~= "f32" then return nil, "llama: kv must be f16 or f32" end
+    if not kernels.KV[kv] then
+        return nil, ("llama: no KV cache of kind %s (%s)"):format(tostring(kv), kernels.kv_names())
+    end
+    -- (heads that are no whole blocks of K's type: llama.cpp aborts on them)
+    local kok, kwhy = kernels.row_bytes(kernels.KV[kv].k, c.hd)
+    if not kok then return nil, ("llama: a %s KV cache does not fit this file's heads: %s"):format(kv, kwhy) end
 
     local vocab = L.rows("token_embd.weight")
     if L.err then return nil, L.err end
-    -- (a weight; `true`: read by matmuls only, so llama.cpp repacks it when it can — Q4_K, rows a multiple of 8)
+    -- (a weight; `true`: read by matmuls only, so llama.cpp repacks it when it can: kernels.matmul_type)
     local W, V = L.weight, L.vector
     local d, nkv = c.n_embd, c.n_head_kv * c.hd
     local m = setmetatable({ g = g, c = c, constants = c, ctx = ctx, kv = kv, vocab_size = vocab, pos = 0 }, Model)
     m.tok = W("token_embd.weight", d, vocab, false)
-    m.out = g:tensor("output.weight") and W("output.weight", d, vocab, true) or m.tok
+    -- (tied: llama.cpp loads token_embd a second time as the head — TENSOR_DUPLICATED, in the output layer's buffer,
+    -- where only the matmul reads it, so it is repacked as any matmul weight; here a second view of the same bytes)
+    m.out = W(g:tensor("output.weight") and "output.weight" or "token_embd.weight", d, vocab, true)
     m.out_norm = V("output_norm.weight", d)
     m.L = {}
     for i = 0, c.n_layer - 1 do
@@ -128,147 +165,212 @@ function M.load(g, opts)
     m.k = L.kernels(opts)
     if L.err then return nil, L.err end
 
-    -- working buffers (native memory: luamemo.nn.tensor)
-    local big = max(d, c.n_ff)
-    m.x, m.h, m.Q, m.Kt, m.Vt = tensor.floats(d), tensor.floats(d), tensor.floats(d), tensor.floats(nkv), tensor.floats(nkv)
-    m.A, m.O, m.G, m.U = tensor.floats(d), tensor.floats(d), tensor.floats(c.n_ff), tensor.floats(c.n_ff)
-    m.S = tensor.floats(ctx)
+    -- working buffers (native memory: luamemo.nn.tensor, calloc'd — pages nobody touches cost nothing): the rows' (m:_rows,
+    -- grown to the most rows a call has computed), the attention's scratch (a slot per thread) and the logits
+    m.cap = 0
+    m:_rows(1)
+    m.cells = ceil(ctx / M.KV_PAD) * M.KV_PAD   -- (the positions the cache is laid out for; ctx is the limit)
+    m.S = tensor.floats(kernels.attn_scratch(m.cells, c.hd))
     m.logits = tensor.floats(vocab)
-    -- the input converted to each input type the weights need (F16 / BF16: 2 bytes a value, Q8_0: 34 per 32, Q8_K:
-    -- 292 per 256 — never more than 4 bytes a value)
-    m.xq = {}
-    for _, t in pairs(kernels.VEC) do if not m.xq[t] then m.xq[t] = tensor.bytes(4 * big) end end
-    m.hq = tensor.bytes(2 * max(ctx, c.hd))   -- q or p converted to F16 for an F16 cache
-    m.rope = tensor.floats(c.n_rot)           -- this position's cos, sin pairs
+    m.one = {}   -- (step's token list)
     return m
 end
 
--- The KV cache, allocated on first use: per layer K [n_head_kv][ctx][hd] and V transposed [n_head_kv][hd][ctx].
+-- Room for `rows` rows in every per-row buffer: x (the residual), h (a norm's output), Q, Kt, Vt (q, k, v), A (the
+-- heads' outputs), O (a block's output), G, U (gate, up), rope (each row's angles) and the input converted to each
+-- input type the weights need (F16 / BF16: 2 bytes a value, Q8_0: 34 per 32, Q8_K: 292 per 256 — never more than 4).
+-- Grown at least by doubling, up to a whole UBATCH: the buffers left behind wait for the GC, which does not see native
+-- memory, so prompts each a little longer than the last must not leave a set each.
+function Model:_rows(rows)
+    if rows <= self.cap then return end
+    rows = max(rows, min(2 * self.cap, M.UBATCH))
+    local c = self.c
+    local d, nkv, ff = c.n_embd, c.n_head_kv * c.hd, c.n_ff
+    local F = tensor.floats
+    self.x, self.h, self.Q, self.A, self.O = F(rows * d), F(rows * d), F(rows * d), F(rows * d), F(rows * d)
+    self.Kt, self.Vt, self.G, self.U = F(rows * nkv), F(rows * nkv), F(rows * ff), F(rows * ff)
+    self.rope = F(rows * c.n_rot)
+    self.xq = {}
+    for _, t in pairs(kernels.VEC) do
+        if not self.xq[t] then self.xq[t] = tensor.bytes(4 * rows * max(d, ff)) end
+    end
+    self.cap = rows
+end
+
+-- The KV cache, allocated on first use: per layer K, position by position, [cells][n_head_kv][hd], and V transposed in
+-- blocks of kernels.KV_BLOCK positions (kernels.store_v), each kernels.kv_bytes, mapped: a page takes memory once a
+-- position written lands on it.
 function Model:_cache()
-    local c, width = self.c, self.kv == "f16" and 2 or 4
-    local n = c.n_head_kv * self.ctx * c.hd * width
+    local c = self.c
+    local kbytes, vbytes = kernels.kv_bytes(self.kv, self.cells, c.n_head_kv, c.hd)
     self.kc, self.vc = {}, {}
-    for i = 0, c.n_layer - 1 do self.kc[i], self.vc[i] = tensor.bytes(n), tensor.bytes(n) end
+    for i = 0, c.n_layer - 1 do self.kc[i], self.vc[i] = tensor.mapped(kbytes), tensor.mapped(vbytes) end
 end
 
 function Model:reset() self.pos = 0 end
 
--- in · W (+ bias), the input converted once per input type: `conv` remembers which types this input already has.
+-- rows of x · W (+ bias), with the arithmetic llama.cpp uses for that many rows; the input converted once per input
+-- type: `conv` remembers which types this input already has.
 local function linear(m, conv, w, x, rows, out, bias)
-    local vt = kernels.VEC[w.type]
+    local wt = kernels.batch_type(w.type, rows, w.d_out)
+    local vt = kernels.VEC[wt]
     if not vt then
-        m.k.linear(w.type, x, rows, w.d_in, w.ptr, w.d_out, bias, out)
+        m.k.linear(wt, x, rows, w.d_in, w.ptr, w.d_out, bias, out)
         return
     end
     local xq = m.xq[vt]
     if not conv[vt] then m.k.quant(vt, x, rows, w.d_in, xq); conv[vt] = true end
-    m.k.linear(w.type, xq, rows, w.d_in, w.ptr, w.d_out, bias, out)
+    m.k.linear(wt, xq, rows, w.d_in, w.ptr, w.d_out, bias, out)
 end
 
--- Layer li's attention at position pos: h (attn_norm's output) → self.O (attn_out). On the way it writes self.Q,
--- self.Kt, self.Vt (this position's q, k, v), position pos of the layer's cache, self.S (one head's scores), self.hq
--- and self.A (every head's output); self.rope holds the position's angles.
-function Model:_attention(l, li, pos, h)
+-- Layer li's attention for n rows at positions pos … pos + n − 1: h (attn_norm's output) → self.O (attn_out). On the
+-- way it writes self.Q, self.Kt, self.Vt (the rows' q, k, v), those positions of the layer's cache, the scratch
+-- self.S and self.A (every head's output); self.rope holds the rows' angles.
+function Model:_attention(l, li, pos, n, h)
     local c, k, tr = self.c, self.k, self.trace
-    local d, hd, nh, nk, ctx = c.n_embd, c.hd, c.n_head, c.n_head_kv, self.ctx
-    local Q, Kt, Vt, S, A, O = self.Q, self.Kt, self.Vt, self.S, self.A, self.O
-    local f16 = self.kv == "f16"
-    local width = f16 and 2 or 4
-    local npos = pos + 1
-    local npad = min(ctx, max(M.KV_PAD, ceil(npos / M.KV_PAD) * M.KV_PAD))
+    local d, hd, nh, nk, cells = c.n_embd, c.hd, c.n_head, c.n_head_kv, self.cells
+    local Q, Kt, Vt, A, O = self.Q, self.Kt, self.Vt, self.A, self.O
+    local npos = pos + n
+    local npad = ceil(npos / M.KV_PAD) * M.KV_PAD   -- (≤ cells: npos ≤ ctx)
     local conv = {}   -- (h converted once per input type, shared by q, k and v)
-    linear(self, conv, l.q, h, 1, Q, l.qb)
-    linear(self, conv, l.k, h, 1, Kt, l.kb)
-    linear(self, conv, l.v, h, 1, Vt, l.vb)
-    if tr then tr("Qcur", li, Q, d); tr("Kcur", li, Kt, nk * hd); tr("Vcur", li, Vt, nk * hd) end
-    k.rope_norm(Q, nh, hd, self.rope)
-    k.rope_norm(Kt, nk, hd, self.rope)
-    if tr then tr("Qcur_rope", li, Q, d); tr("Kcur_rope", li, Kt, nk * hd) end
-    -- into the cache: K at [kvh][pos], V transposed at [kvh][dim][pos]
-    local kc, vc = self.kc[li], self.vc[li]
-    for kvh = 0, nk - 1 do
-        local kdst = kc + ((kvh * ctx + pos) * hd) * width
-        if f16 then k.quant("f16", Kt + kvh * hd, 1, hd, kdst) else ffi.copy(kdst, Kt + kvh * hd, 4 * hd) end
-        for j = 0, hd - 1 do
-            local vdst = vc + ((kvh * hd + j) * ctx + pos) * width
-            if f16 then k.quant("f16", Vt + kvh * hd + j, 1, 1, vdst)
-            else ffi.cast("float *", vdst)[0] = Vt[kvh * hd + j] end
+    linear(self, conv, l.q, h, n, Q, l.qb)
+    linear(self, conv, l.k, h, n, Kt, l.kb)
+    linear(self, conv, l.v, h, n, Vt, l.vb)
+    if tr then tr("Qcur", li, Q, n, d); tr("Kcur", li, Kt, n, nk * hd); tr("Vcur", li, Vt, n, nk * hd) end
+    k.rope_norm(Q, n, nh, hd, self.rope)
+    k.rope_norm(Kt, n, nk, hd, self.rope)
+    if tr then tr("Qcur_rope", li, Q, n, d); tr("Kcur_rope", li, Kt, n, nk * hd) end
+    local rot = kernels.kv_rot(self.kv, hd)   -- (a quantised K: q and k rotated alike, llama.cpp's default)
+    if rot then k.fwht(Q, n, nh * hd, rot); k.fwht(Kt, n, nk * hd, rot) end
+    -- into the cache at positions pos …: the rows' k as they come ([cells][n_head_kv][hd]) in K's type, their v as
+    -- channels of those positions (kernels.store_v: V transposed in blocks)
+    local kc, vc, kt = self.kc[li], self.vc[li], kernels.KV[self.kv].k
+    local kr = kernels.row_bytes(kt, nk * hd)   -- (a position's K)
+    if kt == "f32" then ffi.copy(kc + pos * kr, Kt, n * kr)
+    else k.quant(kt, Kt, n, nk * hd, kc + pos * kr) end
+    k.store_v(self.kv, Vt, n, nk * hd, vc, pos, cells)
+    -- every row and head (head i reads kv head floor(i / group)) in one call: K·q, the softmax, V·p
+    local kq, kp
+    if tr then kq, kp = tensor.floats(n * nh * npad), tensor.floats(n * nh * npad) end
+    k.attention(self.kv, true, Q, n, nh, c.group, hd, kc, vc, cells, npos, npad, c.kq_scale, self.S, kq, kp, A)
+    if tr then
+        for t = 0, n - 1 do
+            local vis = pos + t + 1
+            for i = 0, nh - 1 do
+                local r = (t * nh + i) * npad
+                tr("kq", li, kq + r, 1, vis, i, t); tr("kq_soft_max", li, kp + r, 1, vis, i, t)
+            end
         end
+        tr("kqv_out", li, A, n, d)
     end
-    -- head by head (head i reads kv head floor(i / group))
-    for i = 0, nh - 1 do
-        local kvh = floor(i / c.group)
-        local qh = Q + i * hd
-        local krows, vrows = kc + (kvh * ctx * hd) * width, vc + (kvh * hd * ctx) * width
-        if f16 then
-            k.quant("f16", qh, 1, hd, self.hq)
-            k.linear("f16", self.hq, 1, hd, krows, npos, nil, S)
-        else
-            k.linear("f32", qh, 1, hd, krows, npos, nil, S)
-        end
-        if tr then tr("kq", li, S, npos, i) end
-        k.softmax(S, npos, npad, c.kq_scale)
-        if tr then tr("kq_soft_max", li, S, npos, i) end
-        if f16 then
-            k.quant("f16", S, 1, npos, self.hq)
-            k.dots("f16", self.hq, npos, npad, vrows, ctx, hd, A + i * hd)
-        else
-            k.dots("f32", S, npos, npad, vrows, ctx, hd, A + i * hd)
-        end
-    end
-    if tr then tr("kqv_out", li, A, d) end
-    linear(self, {}, l.o, A, 1, O, l.ob)
-    if tr then tr("attn_out", li, O, d) end
+    linear(self, {}, l.o, A, n, O, l.ob)
+    if tr then tr("attn_out", li, O, n, d) end
 end
 
--- Layer li's feed-forward: h (ffn_norm's output) → self.O (ffn_out), through self.G (gate) and self.U (up, then
--- silu(gate)·up).
-function Model:_ffn(l, li, h)
+-- Layer li's feed-forward for n rows: h (ffn_norm's output) → self.O (ffn_out), through self.G (gate) and self.U (up,
+-- then silu(gate)·up).
+function Model:_ffn(l, li, n, h)
     local c, k, tr = self.c, self.k, self.trace
     local G, U, O = self.G, self.U, self.O
     local conv = {}   -- (h converted once per input type, shared by gate and up)
-    linear(self, conv, l.g, h, 1, G, l.gb)
-    linear(self, conv, l.u, h, 1, U, l.ub)
-    if tr then tr("ffn_gate", li, G, c.n_ff); tr("ffn_up", li, U, c.n_ff) end
-    k.swiglu(G, U, c.n_ff, U)
-    if tr then tr("ffn_swiglu", li, U, c.n_ff) end
-    linear(self, {}, l.dn, U, 1, O, l.db)
-    if tr then tr("ffn_out", li, O, c.n_embd) end
+    linear(self, conv, l.g, h, n, G, l.gb)
+    linear(self, conv, l.u, h, n, U, l.ub)
+    if tr then tr("ffn_gate", li, G, n, c.n_ff); tr("ffn_up", li, U, n, c.n_ff) end
+    k.swiglu(G, U, n, c.n_ff, U)
+    if tr then tr("ffn_swiglu", li, U, n, c.n_ff) end
+    linear(self, {}, l.dn, U, n, O, l.db)
+    if tr then tr("ffn_out", li, O, n, c.n_embd) end
+end
+
+-- The graph for ids[i0 .. i0 + n − 1] at positions self.pos …: out says which rows' logits are wanted — "last" (into
+-- self.logits), "all" (into dst, n rows of vocab floats) or "none" (a prompt's chunk before its last: only the cache
+-- is needed, so the last layer stops after attention).
+function Model:_forward(ids, i0, n, out, dst)
+    local c, k, tr = self.c, self.k, self.trace
+    self:_rows(n)
+    local pos = self.pos
+    local d, x, h, O = c.n_embd, self.x, self.h, self.O
+    for t = 0, n - 1 do tensor.row(k, self.tok, ids[i0 + t], x + t * d) end   -- each token's row
+    k.rope_cache(pos, n, c.freq_base, c.n_rot, self.rope)
+    if tr then tr("embd", nil, x, n, d) end
+    local rows, last = n, c.n_layer - 1
+    for li = 0, last do
+        local l = self.L[li]
+        k.rms_norm(x, n, d, c.eps, l.n1, h)
+        if tr then tr("attn_norm", li, h, n, d) end
+        self:_attention(l, li, pos, n, h)
+        if li == last then
+            -- llama.cpp's out_ids: after attn_out only the rows whose logits are wanted go on
+            if out == "none" then
+                self.pos = pos + n
+                return nil
+            elseif out == "last" and n > 1 then
+                ffi.copy(O, O + (n - 1) * d, 4 * d)
+                ffi.copy(x, x + (n - 1) * d, 4 * d)
+                rows = 1
+            end
+        end
+        k.add(x, O, rows * d)
+        if tr then tr("ffn_inp", li, x, rows, d) end
+        k.rms_norm(x, rows, d, c.eps, l.n2, h)
+        if tr then tr("ffn_norm", li, h, rows, d) end
+        self:_ffn(l, li, rows, h)
+        k.add(x, O, rows * d)
+        if tr then tr("l_out", li, x, rows, d) end
+    end
+    k.rms_norm(x, rows, d, c.eps, self.out_norm, h)
+    if tr then tr("result_norm", nil, h, rows, d) end
+    local logits = out == "all" and dst or self.logits
+    linear(self, {}, self.out, h, rows, logits, nil)
+    if tr then tr("result_output", nil, logits, rows, self.vocab_size) end
+    self.pos = pos + n
+    return logits
+end
+
+-- (an error at the caller's caller unless every id is a token of the vocabulary and they fit the context)
+function Model:_check(ids, n)
+    for i = 1, n do
+        local t = ids[i]
+        if type(t) ~= "number" or t ~= floor(t) or t < 0 or t >= self.vocab_size then
+            error(("llama: token %s is not an id of this vocabulary (0..%d)"):format(tostring(t), self.vocab_size - 1), 3)
+        end
+    end
+    if self.pos + n > self.ctx then
+        error(("llama: the context is full (%d positions): %d used, %d more asked"):format(self.ctx, self.pos, n), 3)
+    end
+    if not self.kc then self:_cache() end
+end
+
+function Model:prompt(ids, opts)
+    local want = opts and opts.logits or "last"
+    if want ~= "last" and want ~= "all" then error("llama: prompt's logits are \"last\" or \"all\"", 2) end
+    if type(ids) ~= "table" or #ids < 1 then error("llama: prompt takes a list of one token id or more", 2) end
+    local n = #ids
+    self:_check(ids, n)
+    local all
+    if want == "all" then
+        local cap = self.all_cap or 0
+        if cap < n then   -- (grown as _rows grows, never past what the context can ask for)
+            cap = max(n, min(2 * cap, self.ctx))
+            self.all, self.all_cap = tensor.floats(cap * self.vocab_size), cap
+        end
+        all = self.all
+    end
+    local i = 1
+    while i <= n do
+        local rows = min(M.UBATCH, n - i + 1)
+        local out = want == "all" and "all" or (i + rows > n and "last" or "none")
+        self:_forward(ids, i, rows, out, all and all + (i - 1) * self.vocab_size)
+        i = i + rows
+    end
+    return all or self.logits
 end
 
 function Model:step(token)
-    local c, k = self.c, self.k
-    if type(token) ~= "number" or token ~= floor(token) or token < 0 or token >= self.vocab_size then
-        error(("llama: token %s is not an id of this vocabulary (0..%d)"):format(tostring(token), self.vocab_size - 1), 2)
-    end
-    local pos = self.pos
-    if pos >= self.ctx then error(("llama: the context is full (%d positions)"):format(self.ctx), 2) end
-    if not self.kc then self:_cache() end
-    local d, x, h, O = c.n_embd, self.x, self.h, self.O
-
-    tensor.row(k, self.tok, token, x)   -- the token's row
-    k.rope_cache(pos, c.freq_base, c.n_rot, self.rope)
-    local tr = self.trace
-    if tr then tr("embd", nil, x, d) end
-    for li = 0, c.n_layer - 1 do
-        local l = self.L[li]
-        k.rms_norm(x, d, c.eps, l.n1, h)
-        if tr then tr("attn_norm", li, h, d) end
-        self:_attention(l, li, pos, h)
-        for i = 0, d - 1 do x[i] = x[i] + O[i] end
-        if tr then tr("ffn_inp", li, x, d) end
-        k.rms_norm(x, d, c.eps, l.n2, h)
-        if tr then tr("ffn_norm", li, h, d) end
-        self:_ffn(l, li, h)
-        for i = 0, d - 1 do x[i] = x[i] + O[i] end
-        if tr then tr("l_out", li, x, d) end
-    end
-    k.rms_norm(x, d, c.eps, self.out_norm, h)
-    if tr then tr("result_norm", nil, h, d) end
-    linear(self, {}, self.out, h, 1, self.logits, nil)
-    if tr then tr("result_output", nil, self.logits, self.vocab_size) end
-    self.pos = pos + 1
-    return self.logits
+    local one = self.one
+    one[1] = token
+    self:_check(one, 1)
+    return self:_forward(one, 1, 1, "last")
 end
 
 return M

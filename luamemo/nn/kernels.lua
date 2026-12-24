@@ -5,50 +5,137 @@
 --
 --   local k, why = kernels.load({ kernels = "auto" | "native" | "pure", path = "/…/nnkern.so" })
 --       auto (the default): the native library when it is there, else the twin. A library that is there but can't be
---       used (it fails to load, was built for another ABI or lacks a kernel) is an error that names it, in auto and
---       native mode (pure never loads it): a stale build is reported, never silently replaced by something forty times
---       slower. The default place is not used when it depends on the working directory (HOME unset, XDG_DATA_HOME
---       relative): auto takes the twin, native says why.
+--       used (it fails to load, was built for another ABI, lacks a kernel, or needs an instruction set this CPU does
+--       not have — kernels.ISA: a library built on another machine, which run here would die of SIGILL) is an error
+--       that names it, in auto and native mode (pure never loads it): a stale build is reported, never silently
+--       replaced by something forty times slower, and never run. The default place is not used when it depends on
+--       the working directory (HOME unset, XDG_DATA_HOME relative): auto takes the twin, native says why.
+--   kernels.ISA, kernels.ISA_ORDER       nnkern.h's NN_ISA_* by nnkern/build.sh's --isa names, and their order
 --   kernels.symbols()                    every function a native library must export (load checks each one)
 --   k.name, k.path                       "native" (and its path) or "pure"
---   k.quant(vtype, x, rows, n, out)      input rows of n floats → rows in vtype ("f16", "bf16", "q8_0", "q8_k")
+--   k.isa_built, k.isa_cpu               native: the instruction sets the library was built for, and those this CPU
+--                                        offers (kernels.isa_names: "v2,v3,…", "" for the baseline)
+--   k.quant(vtype, x, rows, n, out)      input rows of n floats → rows in vtype ("f16", "bf16", "q8_0", "q8_k"; "f16f",
+--                                        "bf16f": each value rounded to F16 / BF16 and kept as a float, the input of a
+--                                        batch of F16 / BF16 — the same numbers, widened once instead of at every load)
 --   k.linear(wtype, xq, rows, d_in, W, d_out, bias, out)
---                                        out[r][j] = dot(input row r, weight row j) (+ bias[j]); xq in VEC[wtype].
---                                        wtype "q4_kx8": Q4_K weights as llama.cpp computes them once repacked
---                                        (kernels.matmul_type; a batch's first rows − rows % 4 rows as its gemm, the
---                                        rest as its gemv); "f32x16", "f16x16", "bf16x16": a batch of F32 / F16 /
---                                        BF16 as llama.cpp computes it (llamafile's tinyBLAS); "q4_kt", "q6_kt": a
---                                        batch of Q4_K / Q6_K (ggml's tiled matmul) — both chosen by
---                                        kernels.batch_type
+--                                        out[r][j] = dot(input row r, weight row j) (+ bias[j]); xq in VEC[wtype],
+--                                        as k.quant writes it (a Q8_0 / Q8_K input never holds −128, which the native
+--                                        integer dots assume, as ggml's do; the weights may hold any byte).
+--                                        wtype "q2_kx8", "q4_kx8": Q2_K / Q4_K weights as llama.cpp computes them
+--                                        once repacked (kernels.matmul_type; a batch's first rows − rows % 4 rows as
+--                                        its gemm, the rest as its gemv); "iq4_nlx8", "q4_0x8": IQ4_NL / Q4_0
+--                                        weights repacked (their gemm and gemv give an output the same bits);
+--                                        "f32x16", "f16x16", "bf16x16": a batch of F32 / F16 / BF16 as llama.cpp
+--                                        computes it (llamafile's tinyBLAS); "q2_kt" …
+--                                        "q6_kt", "iq4_xst": a batch of Q2_K … Q6_K, IQ4_XS (ggml's tiled matmul) —
+--                                        both chosen by kernels.batch_type
 --   k.dequant(wtype, src, n, out)        n values of a weight type → floats
---   k.rms_norm(x, n, eps, w, out)        RMS norm of n floats, times the weight w
---   k.rope_cache(pos, freq_base, n_dims, cache)
---                                        cache[2i], cache[2i+1] = cos, sin of position pos's angle i (n_dims / 2 pairs)
---   k.rope_norm(x, heads, hd, cache)     RoPE NORM (adjacent pairs) in place on heads rows of hd floats
+--   The graph's operations take rows (plan 7.4: a prompt's tokens at once), each row computed as one is:
+--   k.rms_norm(x, rows, n, eps, w, out)  RMS norm of rows of n floats, times the weight w
+--   k.rope_cache(pos, rows, freq_base, n_dims, cache)
+--                                        row r (positions pos + r), n_dims floats: cache[2i], cache[2i+1] = cos, sin of
+--                                        that position's angle i (n_dims / 2 pairs)
+--   k.rope_norm(x, rows, heads, hd, cache)  RoPE NORM (adjacent pairs) in place on rows of heads × hd floats, row r
+--                                        with cache row r
+--   k.fwht(x, rows, width, n)            in place on rows of width floats: each run of n (a power of 2 dividing width)
+--                                        times the n × n Hadamard matrix over √n (kernels.kv_rot says when)
 --   k.softmax(s, n, npad, scale)         attention's softmax in place on n scores, of a row llama.cpp makes npad long
---   k.swiglu(g, u, n, out)               out = silu(g)·u (out may be u)
---   k.dots(vtype, x, n, npad, W, stride, nrows, out)
---                                        out[j] = dot(x, W + j·stride) over n values (vtype "f32" or "f16"), in a loop
---                                        of npad as llama.cpp's V·p
+--   k.swiglu(g, u, rows, n, out)         out = silu(g)·u on rows of n (out may be u)
+--   k.add(x, y, n)                       x = x + y (the residual)
+--   k.attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, ctx, npos, npad, scale, S, kq, kp, A)
+--                                        one layer's attention for n rows, every head (blocks of rows of a head shared
+--                                        among the threads): the rows are the last n of npos positions, already in the
+--                                        cache of ctx positions and kind kv (kernels.KV: K position by position,
+--                                        llama.cpp's [ctx][nh / group][hd], k.quant's rows in the kind's K type; V
+--                                        transposed in blocks of kernels.KV_BLOCK positions, [blocks][nh / group ·
+--                                        hd][KV_BLOCK], k.store_v; kernels.kv_bytes);
+--                                        causal true: row t sees npos − n + t + 1 positions (a language model's
+--                                        mask); false: every row sees all npos (BERT's). Head i of a row of Q
+--                                        (nh heads of hd floats) against kv head i / group: K·q, the softmax as
+--                                        k.softmax with scale in a row of npad, V·p — each as llama.cpp computes that
+--                                        many rows with flash attention off (nnkern.c's nn_attention: one row = the
+--                                        generation step's dots; two or more = llamafile's tinyBLAS where llama.cpp
+--                                        takes it). Scratch S: kernels.attn_scratch(ctx, hd) floats (a slot for each
+--                                        thread). kq, kp: nil, or n·nh rows of npad floats (row t·nh + i) whose first
+--                                        visible ones get the scores before / probabilities after the softmax (a
+--                                        trace). Q and A: n rows of nh·hd floats
+--   k.store_v(kv, x, rows, width, Vc, pos, ctx)  rows of width floats (a position's every kv head) into the V of a
+--                                        cache of ctx positions as positions pos … pos + rows − 1: value c of row r at
+--                                        ((p / KV_BLOCK)·width + c)·KV_BLOCK + p % KV_BLOCK, p = pos + r, as halves
+--                                        (k.quant's "f16" numbers) or floats, as the kind kv holds V
+--   kernels.KV[kv]                       the kinds of cache: "f16" (llama.cpp's default), "f32", "q8_0" (K Q8_0, V
+--                                        F16: llama.cpp's --cache-type-k q8_0, about half of F16's K; heads of a
+--                                        multiple of 32 values only) → { id, k = K's type, v = V's type }
+--   kernels.kv_rot(kv, hd)               → the n of the k.fwht llama.cpp applies to q and k (after RoPE, before the
+--                                        cache) for a cache of kind kv and heads of hd values, or nil: none. A
+--                                        rotation of both leaves q·k as it was and spreads a head's outliers over its
+--                                        values, which a block's one scale then rounds less
+--   kernels.kv_bytes(kv, ctx, nkv, hd)   → the bytes of one layer's K, those of its V, for ctx positions (rounded up
+--                                        to whole blocks) | nil, why; untouched pages of a mapped buffer cost no memory
 --   k.layer_norm(x, n, eps, w, b, out)   BERT's layer norm of n floats, times w, plus b (b may be nil; out may be x)
 --   k.gelu(x, n, out)                    GELU as llama.cpp's table gives it (out may be x)
+--   k.threads([n])                       compute with n threads (the caller's and n − 1 workers, plan 7.3): k.linear,
+--                                        k.attention, k.swiglu, and k.quant, k.store_v and the row operations from
+--                                        16,384 values; no n: ask. → the count in force. Any count gives the same
+--                                        bits (each output is one thread's whole dot). The twin computes on the
+--                                        caller's thread: 1.
+--   k.threads_state()                    → workers running, workers asleep (for the tests)
 --   kernels.VEC[wtype]                   the type a weight type's input is converted to (nil for f32: used as is)
 --   kernels.matmul_type(wtype, d_out)    the type a weight that only matmuls read is computed as: llama.cpp repacks
---                                        a Q4_K weight whose d_out is a multiple of 8 ("q4_kx8"); else wtype
+--                                        a Q2_K, Q4_K, Q4_0 or IQ4_NL weight whose d_out is a multiple of 8 ("…x8":
+--                                        REPACK, below); else wtype
 --   kernels.batch_type(wtype, rows, d_out)  the type to compute rows input rows of a matmul as, the way llama.cpp
 --                                        does (a batch of F32 / F16 / BF16 with d_out % 4 == 0: "…x16"; of eight
---                                        rows or more of Q4_K / Q6_K: "…t")
+--                                        rows or more of Q2_K … Q6_K or IQ4_XS, not repacked: "…t" — TILED, below)
 --   kernels.row_bytes(type, n)           bytes of a row of n values → bytes | nil, why (n not a multiple of the block)
 --   kernels.block(type)                  → values per block, bytes per block | nil (a type the kernels don't know)
 -- Pointers are FFI pointers; the sizes behind them are the caller's to get right (luamemo.nn.tensor, 6.7) — this
 -- checks the types, counts and block multiples, which no pointer carries.
 
 local ffi = require("luamemo.native.loader").ffi
+local bit = require("bit")
 local util = require("luamemo.util")
 
 local M = {}
 
-M.ABI = 4
+M.ABI = 14
+-- the instruction sets a build may need (nnkern.h's NN_ISA_*, by build.sh's --isa names): a library needing one that
+-- nn_isa_cpu() lacks is refused (x86-64's v2 … avxvnni; arm64's dotprod)
+M.ISA = { v2 = 0x01, v3 = 0x02, v4 = 0x04, vnni512 = 0x08, avxvnni = 0x10, dotprod = 0x20 }
+M.ISA_ORDER = { "v2", "v3", "v4", "vnni512", "avxvnni", "dotprod" }
+--- NN_ISA_* bits → their names, comma-separated in ISA_ORDER ("" for none); a bit no name has is named by its value
+function M.isa_names(bits)
+    local out, known = {}, 0
+    for _, name in ipairs(M.ISA_ORDER) do
+        known = bit.bor(known, M.ISA[name])
+        if bit.band(bits, M.ISA[name]) ~= 0 then out[#out + 1] = name end
+    end
+    local rest = bit.band(bits, bit.bnot(known))
+    if rest ~= 0 then out[#out + 1] = ("0x%x"):format(rest) end
+    return table.concat(out, ",")
+end
+M.ATTN_SLOTS = 64   -- (nnkern.h's NN_ATTN_SLOTS: k.attention's scratch slots, one per thread)
+M.ATTN_BLOCK = 16   -- (NN_ATTN_BLOCK: the rows of a head one slot holds)
+M.KV_BLOCK = 256    -- (NN_KV_BLOCK: the positions of a block of the cache's V)
+
+--- k.attention's scratch for a cache of ctx positions and heads of hd values: floats
+function M.attn_scratch(ctx, hd) return M.ATTN_SLOTS * M.ATTN_BLOCK * (ctx + hd) end
+
+-- The kinds of KV cache, the one list: name → { id = nnkern.h's NN_KV_*, k, v = the types K and V are held in }.
+-- "q8_0": K quantised, V as halves — llama.cpp's --cache-type-k q8_0 (it quantises V only with flash attention on)
+M.KV = {
+    f32  = { id = 0, k = "f32", v = "f32" },
+    f16  = { id = 1, k = "f16", v = "f16" },
+    q8_0 = { id = 2, k = "q8_0", v = "f16" },
+}
+--- the kinds' names, for a message
+function M.kv_names()
+    local out = {}
+    for name in pairs(M.KV) do out[#out + 1] = name end
+    table.sort(out)
+    return table.concat(out, ", ")
+end
 
 -- Every type the kernels know, the one list: type → { values per block, bytes per block, linear = a weight type
 -- (nn_linear_<type>), vec = the type its input is converted to (nil: F32 as is), quant = an input type (nn_quant_<type>),
@@ -58,30 +145,58 @@ local TYPE = {
     f16     = { 1, 2, linear = true, vec = "f16", quant = true, dequant = true },
     bf16    = { 1, 2, linear = true, vec = "bf16", quant = true, dequant = true },
     f32x16  = { 1, 4, linear = true },
-    f16x16  = { 1, 2, linear = true, vec = "f16" },
-    bf16x16 = { 1, 2, linear = true, vec = "bf16" },
+    f16x16  = { 1, 2, linear = true, vec = "f16f" },
+    bf16x16 = { 1, 2, linear = true, vec = "bf16f" },
+    f16f    = { 1, 4, quant = true },
+    bf16f   = { 1, 4, quant = true },
     q8_0    = { 32, 34, linear = true, vec = "q8_0", quant = true, dequant = true },
     q5_0    = { 32, 22, linear = true, vec = "q8_0", dequant = true },
+    iq4_nl  = { 32, 18, linear = true, vec = "q8_0", dequant = true },
+    iq4_nlx8 = { 32, 18, linear = true, vec = "q8_0" },
+    q4_0    = { 32, 18, linear = true, vec = "q8_0", dequant = true },
+    q4_0x8  = { 32, 18, linear = true, vec = "q8_0" },
+    q2_k    = { 256, 84, linear = true, vec = "q8_k", dequant = true },
+    q2_kx8  = { 256, 84, linear = true, vec = "q8_k" },
+    q3_k    = { 256, 110, linear = true, vec = "q8_k", dequant = true },
     q4_k    = { 256, 144, linear = true, vec = "q8_k", dequant = true },
     q4_kx8  = { 256, 144, linear = true, vec = "q8_k" },
+    q5_k    = { 256, 176, linear = true, vec = "q8_k", dequant = true },
     q6_k    = { 256, 210, linear = true, vec = "q8_k", dequant = true },
+    q2_kt   = { 256, 84, linear = true, vec = "q8_k" },
+    q3_kt   = { 256, 110, linear = true, vec = "q8_k" },
     q4_kt   = { 256, 144, linear = true, vec = "q8_k" },
+    q5_kt   = { 256, 176, linear = true, vec = "q8_k" },
     q6_kt   = { 256, 210, linear = true, vec = "q8_k" },
+    iq4_xs  = { 256, 136, linear = true, vec = "q8_k", dequant = true },
+    iq4_xst = { 256, 136, linear = true, vec = "q8_k" },
     q8_k    = { 256, 292, quant = true },
 }
+-- llama-kv-cache.cpp's rule: K quantised and hd a multiple of 64 → the largest power of 2 from 64 up dividing hd
+function M.kv_rot(kv, hd)
+    if TYPE[M.KV[kv].k][1] == 1 or hd % 64 ~= 0 then return nil end
+    local n = 64
+    while hd % (2 * n) == 0 do n = 2 * n end
+    return n
+end
 M.VEC = {}
 for t, d in pairs(TYPE) do M.VEC[t] = d.vec end
 -- The weight type llama.cpp's arithmetic for `rows` input rows of a matmul with d_out outputs is: a batch (two rows
 -- or more) of F32 / F16 / BF16 with d_out a multiple of 4 goes through llamafile's tinyBLAS ("…x16"); a batch of
--- eight rows or more of Q4_K (not repacked) or Q6_K through ggml's tiled matmul ("…t", ggml-cpu/tiled, on unless
--- GGML_CPU_TILED_MM=0); anything else is computed row by row as it is.
+-- eight rows or more of Q2_K … Q6_K or IQ4_XS (not repacked) through ggml's tiled matmul ("…t", ggml-cpu/tiled, on
+-- unless GGML_CPU_TILED_MM=0); anything else is computed row by row as it is.
 local BATCH = { f32 = "f32x16", f16 = "f16x16", bf16 = "bf16x16" }
-local TILED = { q4_k = "q4_kt", q6_k = "q6_kt" }
--- llama.cpp's CPU backend repacks a weight that only matmuls read when its type and row count allow it; on x86 with
--- AVX2 or better that is Q4_K with d_out a multiple of 8 (ggml repack.cpp's optimal repack type). A tensor some other
--- op reads (token_embd, read by get_rows) stays as it is in the file, so a tied head is not repacked.
+local TILED = { q2_k = "q2_kt", q3_k = "q3_kt", q4_k = "q4_kt", q5_k = "q5_kt", q6_k = "q6_kt", iq4_xs = "iq4_xst" }
+-- llama.cpp's CPU backend repacks a weight that only matmuls read when its type and row count allow it; on x86 that
+-- is, with d_out a multiple of 8, Q4_0, Q4_K and IQ4_NL (AVX2 or better) and Q2_K (AVX-512 — D17's build; this
+-- file's bits do not depend on the CPU) (ggml repack.cpp's optimal repack type). A tensor some other
+-- op reads (token_embd, read by get_rows) stays as it is in the file; a tied head is not that tensor but llama.cpp's
+-- duplicate of it in the output layer's buffer, read by the matmul only, so it is repacked (plan 7.10, seen on the
+-- fixture's tied Q4_K head).
+local REPACK = { q4_0 = "q4_0x8", q2_k = "q2_kx8", q4_k = "q4_kx8", iq4_nl = "iq4_nlx8" }
+local REPACKED = {}
+for _, r in pairs(REPACK) do REPACKED[r] = true end
 function M.matmul_type(wt, d_out)
-    if wt == "q4_k" and d_out % 8 == 0 then return "q4_kx8" end
+    if REPACK[wt] and d_out % 8 == 0 then return REPACK[wt] end
     return wt
 end
 function M.batch_type(wt, rows, d_out)
@@ -102,11 +217,27 @@ function M.row_bytes(t, n)
     end
     return n / b[1] * b[2]
 end
+--- The bytes of one layer's K, and of its V, in a cache of kind kv for ctx positions (whole blocks of KV_BLOCK) of nkv
+--- heads of hd values → K's, V's | nil, why (a kind there is not; heads that are no whole blocks of K's type)
+function M.kv_bytes(kv, ctx, nkv, hd)
+    local t = M.KV[kv]
+    if not t then return nil, ("kernels: no cache of kind %s (%s)"):format(tostring(kv), M.kv_names()) end
+    local kh, why = M.row_bytes(t.k, hd)
+    if not kh then return nil, why end
+    local heads = math.ceil(ctx / M.KV_BLOCK) * M.KV_BLOCK * nkv
+    return heads * kh, heads * M.row_bytes(t.v, hd)
+end
 
 local CDEF = [[
     int  nn_abi(void);
+    unsigned nn_isa_built(void);
+    unsigned nn_isa_cpu(void);
+    int  nn_threads(int n);
+    void nn_threads_state(int *running, int *sleeping);
     void nn_quant_f16(const float *x, int rows, int n, void *out);
     void nn_quant_bf16(const float *x, int rows, int n, void *out);
+    void nn_quant_f16f(const float *x, int rows, int n, void *out);
+    void nn_quant_bf16f(const float *x, int rows, int n, void *out);
     void nn_quant_q8_0(const float *x, int rows, int n, void *out);
     void nn_quant_q8_k(const float *x, int rows, int n, void *out);
     void nn_linear_f32(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
@@ -114,29 +245,51 @@ local CDEF = [[
     void nn_linear_bf16(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_q8_0(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_q5_0(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_iq4_nl(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_iq4_nlx8(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_q4_0(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_q4_0x8(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_q4_k(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_q4_kx8(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_f32x16(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_f16x16(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_bf16x16(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_q2_k(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_q2_kx8(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_q2_kt(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_q3_k(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_q5_k(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_q6_k(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_q3_kt(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_q4_kt(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_q5_kt(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_linear_q6_kt(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
-    void nn_rms_norm(const float *x, int n, float eps, const float *w, float *out);
-    void nn_rope_cache(int pos, float freq_base, int n_dims, float *cache);
-    void nn_rope_norm(float *x, int heads, int hd, const float *cache);
+    void nn_linear_iq4_xs(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_linear_iq4_xst(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
+    void nn_rms_norm(const float *x, int rows, int n, float eps, const float *w, float *out);
+    void nn_rope_cache(int pos, int rows, float freq_base, int n_dims, float *cache);
+    void nn_rope_norm(float *x, int rows, int heads, int hd, const float *cache);
+    void nn_fwht(float *x, int rows, int width, int n);
     void nn_softmax(float *s, int n, int npad, float scale);
-    void nn_swiglu(const float *g, const float *u, int n, float *out);
-    void nn_dots_f32(const void *x, int n, int npad, const void *W, int stride, int nrows, float *out);
-    void nn_dots_f16(const void *x, int n, int npad, const void *W, int stride, int nrows, float *out);
+    void nn_swiglu(const float *g, const float *u, int rows, int n, float *out);
+    void nn_add(float *x, const float *y, int n);
+    void nn_attention(int kv, int causal, const float *Q, int n, int nh, int group, int hd, const void *Kc,
+                      const void *Vc, int npos, int npad, float scale, float *S, float *kq, float *kp, float *A);
+    void nn_store_v(int kv, const float *x, int rows, int width, void *Vc, int pos);
     void nn_layer_norm(const float *x, int n, float eps, const float *w, const float *b, float *out);
     void nn_gelu(const float *x, int n, float *out);
     void nn_dequant_f16(const void *src, int n, float *out);
     void nn_dequant_bf16(const void *src, int n, float *out);
     void nn_dequant_q8_0(const void *src, int n, float *out);
     void nn_dequant_q5_0(const void *src, int n, float *out);
+    void nn_dequant_iq4_nl(const void *src, int n, float *out);
+    void nn_dequant_q4_0(const void *src, int n, float *out);
+    void nn_dequant_q2_k(const void *src, int n, float *out);
+    void nn_dequant_q3_k(const void *src, int n, float *out);
     void nn_dequant_q4_k(const void *src, int n, float *out);
+    void nn_dequant_q5_k(const void *src, int n, float *out);
     void nn_dequant_q6_k(const void *src, int n, float *out);
+    void nn_dequant_iq4_xs(const void *src, int n, float *out);
 ]]
 local declared = false
 
@@ -180,29 +333,36 @@ local function wrap(fns, name, path)
         if not (count(rows) and count(d_out)) or xq == nil or W == nil or out == nil then
             error("kernels.linear: bad count or pointer", 2)
         end
-        if wt == "q4_kx8" and d_out % 8 ~= 0 then
-            error(("kernels.linear: q4_kx8 needs a multiple of 8 weight rows, not %d"):format(d_out), 2)
+        if REPACKED[wt] and d_out % 8 ~= 0 then
+            error(("kernels.linear: %s needs a multiple of 8 weight rows, not %d"):format(wt, d_out), 2)
         end
         f(xq, rows, d_in, W, d_out, bias, out)
     end
-    function k.rms_norm(x, n, eps, w, out)
-        if not positive(n) or not finite(eps) or eps < 0 or x == nil or w == nil or out == nil then
+    function k.rms_norm(x, rows, n, eps, w, out)
+        if not count(rows) or not positive(n) or not finite(eps) or eps < 0 or x == nil or w == nil or out == nil then
             error("kernels.rms_norm: bad count, epsilon or pointer", 2)
         end
-        fns.nn_rms_norm(x, n, eps, w, out)
+        fns.nn_rms_norm(x, rows, n, eps, w, out)
     end
-    function k.rope_cache(pos, freq_base, n_dims, cache)
-        if not count(pos) or not finite(freq_base) or freq_base <= 0 or not positive(n_dims) or n_dims % 2 ~= 0
-            or cache == nil then
-            error("kernels.rope_cache: bad position, base, dimensions or pointer", 2)
+    function k.rope_cache(pos, rows, freq_base, n_dims, cache)
+        if not count(pos) or not count(rows) or pos + rows >= 2 ^ 31 or not finite(freq_base) or freq_base <= 0
+            or not positive(n_dims) or n_dims % 2 ~= 0 or cache == nil then
+            error("kernels.rope_cache: bad position, rows, base, dimensions or pointer", 2)
         end
-        fns.nn_rope_cache(pos, freq_base, n_dims, cache)
+        fns.nn_rope_cache(pos, rows, freq_base, n_dims, cache)
     end
-    function k.rope_norm(x, heads, hd, cache)
-        if not count(heads) or not positive(hd) or hd % 2 ~= 0 or x == nil or cache == nil then
+    function k.rope_norm(x, rows, heads, hd, cache)
+        if not count(rows) or not count(heads) or not positive(hd) or hd % 2 ~= 0 or x == nil or cache == nil then
             error("kernels.rope_norm: bad count or pointer", 2)
         end
-        fns.nn_rope_norm(x, heads, hd, cache)
+        fns.nn_rope_norm(x, rows, heads, hd, cache)
+    end
+    function k.fwht(x, rows, width, n)
+        if not (count(rows) and count(width) and positive(n)) or bit.band(n, n - 1) ~= 0 or width % n ~= 0
+            or rows * width >= 2 ^ 53 or x == nil then
+            error("kernels.fwht: bad count, size (a power of 2 dividing the width) or pointer", 2)
+        end
+        fns.nn_fwht(x, rows, width, n)
     end
     function k.softmax(s, n, npad, scale)
         if not positive(n) or not count(npad) or npad < n or not finite(scale) or s == nil then
@@ -210,18 +370,40 @@ local function wrap(fns, name, path)
         end
         fns.nn_softmax(s, n, npad, scale)
     end
-    function k.swiglu(g, u, n, out)
-        if not count(n) or g == nil or u == nil or out == nil then error("kernels.swiglu: bad count or pointer", 2) end
-        fns.nn_swiglu(g, u, n, out)
-    end
-    function k.dots(vt, x, n, npad, W, stride, nrows, out)
-        local f = (vt == "f32" or vt == "f16") and fns["nn_dots_" .. vt]
-        if not f then error("kernels.dots: no dots of " .. tostring(vt), 2) end
-        if not (count(n) and count(npad) and npad >= n and count(stride) and stride >= n and count(nrows))
-            or x == nil or W == nil or out == nil then
-            error("kernels.dots: bad count or pointer", 2)
+    function k.swiglu(g, u, rows, n, out)
+        if not (count(rows) and count(n)) or g == nil or u == nil or out == nil then
+            error("kernels.swiglu: bad count or pointer", 2)
         end
-        f(x, n, npad, W, stride, nrows, out)
+        fns.nn_swiglu(g, u, rows, n, out)
+    end
+    function k.add(x, y, n)
+        if not count(n) or x == nil or y == nil then error("kernels.add: bad count or pointer", 2) end
+        fns.nn_add(x, y, n)
+    end
+    function k.attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, ctx, npos, npad, scale, S, kq, kp, A)
+        local t = M.KV[kv]
+        if not t then error(("kernels.attention: no cache of kind %s (%s)"):format(tostring(kv), M.kv_names()), 2) end
+        if type(causal) ~= "boolean" then error("kernels.attention: causal is true or false, not " .. tostring(causal), 2) end
+        if not (positive(n) and positive(nh) and positive(group) and nh % group == 0 and positive(hd)
+                and positive(npos) and npos >= n and count(npad) and npad >= npos and positive(ctx) and npad <= ctx
+                and n * nh < 2 ^ 31 and nh * hd < 2 ^ 31 and ctx * nh * hd < 2 ^ 53 and finite(scale))
+            or Q == nil or Kc == nil or Vc == nil or S == nil or A == nil then
+            error("kernels.attention: bad count, scale or pointer", 2)
+        end
+        if hd % TYPE[t.k][1] ~= 0 then
+            error(("kernels.attention: a K of %s holds heads of a multiple of %d values, not %d")
+                :format(t.k, TYPE[t.k][1], hd), 2)
+        end
+        fns.nn_attention(t.id, causal and 1 or 0, Q, n, nh, group, hd, Kc, Vc, npos, npad, scale, S, kq, kp, A)
+    end
+    function k.store_v(kv, x, rows, width, Vc, pos, ctx)
+        local t = M.KV[kv]
+        if not t then error(("kernels.store_v: no cache of kind %s (%s)"):format(tostring(kv), M.kv_names()), 2) end
+        if not (count(rows) and count(width) and count(pos) and positive(ctx) and pos + rows <= ctx
+                and ctx < 2 ^ 31 and width * ctx < 2 ^ 53) or x == nil or Vc == nil then
+            error("kernels.store_v: bad count, position or pointer", 2)
+        end
+        fns.nn_store_v(t.id, x, rows, width, Vc, pos)
     end
     function k.layer_norm(x, n, eps, w, b, out)
         if not positive(n) or not finite(eps) or eps < 0 or x == nil or w == nil or out == nil then
@@ -239,6 +421,15 @@ local function wrap(fns, name, path)
         if why then error(why, 2) end
         if src == nil or out == nil then error("kernels.dequant: bad pointer", 2) end
         fns["nn_dequant_" .. wt](src, n, out)
+    end
+    function k.threads(n)
+        if n ~= nil and not (positive(n) and n <= 64) then error("kernels.threads: 1 … 64 threads, not " .. tostring(n), 2) end
+        return tonumber(fns.nn_threads(n or 0))
+    end
+    local state = ffi.new("int[2]")
+    function k.threads_state()
+        fns.nn_threads_state(state, state + 1)
+        return state[0], state[1]
     end
     return k
 end
@@ -262,7 +453,16 @@ local function load_native(path)
             return nil, ("kernels: %s has no %s — rebuild it: nnkern/build.sh"):format(path, fn)
         end
     end
-    return wrap(lib, "native", path)
+    -- (nn_abi, nn_isa_built and nn_isa_cpu are compiled for the baseline: nothing else runs before this answer)
+    local built, cpu = tonumber(lib.nn_isa_built()), tonumber(lib.nn_isa_cpu())
+    local missing = M.isa_names(bit.band(built, bit.bnot(cpu)))
+    if missing ~= "" then
+        return nil, ("kernels: %s is built for instruction sets this CPU does not have (%s): run, it would crash the "
+            .. "process — rebuild it on this machine: nnkern/build.sh"):format(path, missing)
+    end
+    local k = wrap(lib, "native", path)
+    k.isa_built, k.isa_cpu = M.isa_names(built), M.isa_names(cpu)
+    return k
 end
 
 --- → kernels | nil, why (see the header).
