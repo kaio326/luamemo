@@ -289,7 +289,7 @@ section("the code map's background refresh computes with MEMO_MAINTAIN_THREADS, 
     local home, proj, state = base .. "/home-map", base .. "/proj-map", base .. "/state-map.txt"
     os.execute(("mkdir -p %q %q"):format(home, proj))
     local env = "env -u MEMO_GGUF_THREADS -u MEMO_MAINTAIN_THREADS " .. H.memo_env(home, proj)
-        .. (" MEMO_DB=%q MEMO_EMBEDDER=gguf_ffi MEMO_EMBEDDER_MODEL=%q MEMO_EMBED_DIM=384 MEMO_GGUF_SHIM=%q STUB_STATE_FILE=%q"
+        .. (" MEMO_DB=%q MEMO_EMBEDDER=gguf_ffi MEMO_GGUF_MODEL=%q MEMO_EMBED_DIM=384 MEMO_GGUF_SHIM=%q STUB_STATE_FILE=%q"
         .. " MEMO_NO_MAINTENANCE=1"):format(base .. "/map.db", model, own_shim(shims.full), state)
     local out, code = H.memo_in(env, proj, ("index ingest --scope codeindex:threads --root %q"):format(proj))
     check("(control) a map", code == 0, out)
