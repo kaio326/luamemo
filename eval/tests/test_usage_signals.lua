@@ -186,7 +186,8 @@ section("memo usage: the nudge (MEMO_SENSE_NUDGE) — how often it fired, and wh
         assert(record(db, scope, "s1", fired, why, at))
     end
     local function mem(name, at, set)
-        local m = assert(luamemo.write({ scope = S, kind = "decision", title = name,
+        -- (append: the texts are alike, and by the time in them two could count as the same memory)
+        local m = assert(luamemo.write({ scope = S, kind = "decision", title = name, dedup_strategy = "append",
             body = name .. " was decided on its own terms, number " .. at }))
         assert(db.run("UPDATE lm_memories SET created_at = ?" .. (set or "") .. " WHERE id = ?", at, m.id))
         return tonumber(m.id)

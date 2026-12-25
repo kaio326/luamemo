@@ -274,20 +274,49 @@ end
 local RECORDED = { "project", "extensions", "exclude_patterns", "respect_gitignore", "max_file_bytes", "symbols",
                    "file_row_embeddings", "use_ctags" }
 
--- → { root, needs_git, the options } | nil
-local function _recorded_run(scope)
+-- The directory a map was made from, and how → { root, needs_git, the options } | { root, mixed = true } (by no one run:
+-- _record_run) | nil
+local function _record(scope)
     local rec = _meta(scope, "run")
     return type(rec) == "table" and type(rec.root) == "string" and rec or nil
 end
 
+-- The run a refresh goes by → { root, needs_git, the options } | nil
+local function _recorded_run(scope)
+    local rec = _record(scope)
+    return rec and not rec.mixed and rec or nil
+end
+
+-- May this run change the map? Not when it was made from another directory that is still there: an update would drop that
+-- project's files, an ingest mix the two (two projects can share a MEMO_SCOPE, and so a map's name). A directory that is
+-- gone has moved, and so has one that is a link to this one by now. A map of an earlier luamemo has no record: nothing to
+-- go by. → true | nil, err
+local function _own_map(scope, root)
+    local rec, util = _record(scope), require("luamemo.util")
+    -- ("/": nil unless it is a directory)
+    local there = rec and util.canonical(rec.root .. "/")
+    local here = there and util.canonical(root .. "/")
+    if not here or here == there then return true end
+    -- (into a command to copy: only a name the shell reads as it is, and not the one refused here)
+    local name = here:match("/([%w._-]+)$")
+    if not name or "codeindex:" .. name == scope then name = "NAME" end
+    return nil, ("%s is the map of %s, not of %s. For a map of its own: --scope codeindex:%s; to make this map from here "
+        .. "instead: memo index update --replace --scope %s"):format(scope, there, here, name,
+        scope:find("^[%w:._-]+$") and scope or util.shell_quote(scope))
+end
+
 -- whole: false when the map holds files this run did not list. It is then recorded only over a record that says the same
--- (an ingest once more, of a tree some files are gone from); any other record goes: no one run describes that map.
+-- (an ingest once more, of a tree some files are gone from); otherwise no one run describes the map, and only its directory
+-- is kept (_own_map). A map without a record gets none then: its other files can be another directory's.
 -- → true | nil, err
 local function _record_run(scope, root, opts, by_git, whole)
     local rec = { root = require("luamemo.util").canonical(root), needs_git = by_git or nil }
     if not rec.root then return nil, "no such directory: " .. tostring(root) end
     for _, k in ipairs(RECORDED) do rec[k] = opts[k] end
-    if not whole and not require("luamemo.util").same_value(rec, _recorded_run(scope)) then return _forget_meta(scope, "run") end
+    if not whole and not require("luamemo.util").same_value(rec, _recorded_run(scope)) then
+        if not _record(scope) then return true end
+        rec = { root = rec.root, mixed = true }
+    end
     return _set_meta(scope, "run", rec)
 end
 
@@ -318,16 +347,26 @@ end
 --     parser handles the extension.
 --   embed_file_rows: true → file rows get a vector too (default: found by their words only).
 --   use_ctags: false → no universal-ctags for the code languages without a native parser (without ctags: a silent no-op).
+--   form: what these make of a file's rows, as text (nil: the defaults). It is kept in the file row: under another form an
+--     unchanged file is gone over all the same.
 local function _run_of(root, opts)
     local scope = _scope(opts)
-    return {
+    local default_project = scope:match("^codeindex:(.+)$") or "default"
+    local run = {
         scope           = scope,
-        project         = opts.project or scope:match("^codeindex:(.+)$") or "default",
+        project         = opts.project or default_project,
         root            = root,
         want_symbols    = opts.symbols ~= false,
         embed_file_rows = opts.file_row_embeddings == true,
         use_ctags       = opts.use_ctags ~= false,
     }
+    local form = {}
+    if not run.want_symbols then form[#form + 1] = "no-symbols" end
+    if run.embed_file_rows then form[#form + 1] = "embed-file-rows" end
+    if not run.use_ctags then form[#form + 1] = "no-ctags" end
+    if run.project ~= default_project then form[#form + 1] = "project " .. run.project end
+    run.form = #form > 0 and table.concat(form, ", ") or nil
+    return run
 end
 
 -- Make a file's rows and KG facts say what the file holds now. A row whose text is still right keeps its vector (code
@@ -420,6 +459,7 @@ local function _ingest_file(file_entry, run, preloaded)
             checksum     = cksum,
             stamp        = file_entry.stamp,   -- (the walker's: the next update skips the file while it holds)
             map          = MAP_VERSION,
+            form         = run.form,
             lines        = lines_count,
             last_indexed = os.time(),
         },
@@ -512,6 +552,8 @@ end
 local function _ingest(root, opts)
     local run  = _run_of(root, opts)
     local scope = run.scope
+    local own, oerr = _own_map(scope, root)
+    if not own then return nil, "ingest: " .. oerr end
 
     local files, werr, info = _walk(root, opts)
     if not files then return nil, "ingest: walker failed: " .. tostring(werr) end
@@ -582,11 +624,13 @@ local function _out_of_time(run) return run.deadline ~= nil and _now() >= run.de
 
 -- What a map holds of its files → { files = { [path] = { id, cksum } } the file rows, known = { [path] = stamp | false }
 -- every path it has rows for, paths = the same as a list, older = are there rows of another MAP_VERSION } | nil, err
--- cksum and stamp: only what still spares a file from being gone over (not of another MAP_VERSION).
-local function _stored_files(scope)
+-- cksum and stamp: only what still spares a file from being gone over (not of another MAP_VERSION, nor of another form than
+-- this run's, _run_of).
+local function _stored_files(scope, form)
     local rows, err = require("luamemo.db").query("SELECT id, json_extract(metadata, '$.path') AS path, "
         .. "json_extract(metadata, '$.checksum') AS cksum, json_extract(metadata, '$.stamp') AS stamp, "
-        .. "json_extract(metadata, '$.map') AS map FROM lm_memories WHERE scope = ? AND kind = 'file'", scope)
+        .. "json_extract(metadata, '$.map') AS map, json_extract(metadata, '$.form') AS form "
+        .. "FROM lm_memories WHERE scope = ? AND kind = 'file'", scope)
     if not rows then return nil, err end
     local mapped, merr = _mapped_paths(scope)
     if not mapped then return nil, merr end
@@ -594,10 +638,10 @@ local function _stored_files(scope)
     for i, row in ipairs(mapped) do stored.paths[i], stored.known[row.path] = row.path, false end
     for _, row in ipairs(rows) do
         if row.path then
-            local current_map = row.map == MAP_VERSION
-            stored.older = stored.older or not current_map
-            stored.files[row.path] = { id = row.id, cksum = current_map and row.cksum or nil }
-            stored.known[row.path] = current_map and row.cksum and row.stamp or false
+            stored.older = stored.older or row.map ~= MAP_VERSION
+            local as_now = row.map == MAP_VERSION and row.form == form
+            stored.files[row.path] = { id = row.id, cksum = as_now and row.cksum or nil }
+            stored.known[row.path] = as_now and row.cksum and row.stamp or false
         end
     end
     return stored
@@ -715,10 +759,13 @@ end
 -- An UNCHANGED file — the stamp (size and times, see walker.walk) its row holds — is not opened. A file with another
 -- stamp, or none, is read and its checksum compared; the same content (a `touch`, a checkout, a row from before the
 -- stamps) only gets its new stamp written. Of a changed file, only the rows whose text changed are embedded (_ingest_file).
--- Also gone over: files that import a new or deleted file, and files whose rows are of another MAP_VERSION.
+-- Also gone over: files that import a new or deleted file, and files whose rows are of another MAP_VERSION or were made with
+-- other options (_run_of's form).
 -- DELETED files (in store but not on disk) have all rows and KG facts removed. No files at all is an error, not an empty
 -- project: an unmounted directory, or a mistyped --extensions, would clear the map (M.invalidate does that).
--- Same opts as ingest(), and M.refresh's:
+-- Same opts as ingest(), and:
+--   replace  = true         also when the map was made from another directory (_own_map)
+-- and M.refresh's:
 --   recorded = true         root and opts are the map's own record (_recorded_run)
 --   budget_s = number       stop after this long, counted from the end of the walk
 --   first    = "rel/path"   the file to begin with
@@ -727,7 +774,10 @@ end
 local function _update(root, opts)
     local run  = _run_of(root, opts)
     local scope = run.scope
-    local stored, serr = _stored_files(scope)
+    local own, oerr = opts.replace, nil
+    if not own then own, oerr = _own_map(scope, root) end
+    if not own then return nil, "update: " .. oerr end
+    local stored, serr = _stored_files(scope, run.form)
     -- (without them every file would look new)
     if not stored then return nil, "update: could not read the stored files: " .. tostring(serr) end
     local binaries = _meta(scope, "binaries") or {}

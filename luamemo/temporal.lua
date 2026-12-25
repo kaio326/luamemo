@@ -12,7 +12,8 @@
 --     during 2026) is `running`: it ends at now and ranks its newest memories first (until_ =
 --     focus = now, reach = now - since). Before 2026-11 a running period was also ranked around
 --     its middle, so from the 16th "this month" put a memory from the 15th above today's.
---     `now_epoch` defaults to os.time() (tests pass a fixed one).
+--     `now_epoch` defaults to now (tests pass a fixed one) by util.now_us, the clock that dates the memories: os.time()
+--     turns to the next second up to some ms later, and a memory written in those would be after now.
 --
 --   temporal.closeness(epoch, window) → 0..1   (1 at the focus, 0 at `reach` or more away, and 0
 --     after now in a running period) — the one rule the temporal leg and proximity_boost share
@@ -21,6 +22,8 @@
 --     → multiplier   (1 + alpha*(closeness - 0.5), default alpha = 0.2)
 --
 -- Zero external dependencies.  Pure Lua 5.1.
+
+local util = require("luamemo.util")
 
 local M = {}
 
@@ -276,7 +279,7 @@ end)
 function M.parse(query, now_epoch)
     if type(query) ~= "string" or query == "" then return nil end
     local q = query:lower()
-    local t = now_epoch or os.time()
+    local t = now_epoch or math.floor(util.now_us() / 1000000)
     for _, r in ipairs(RULES) do
         -- Collect captures from the pattern.
         local caps = { q:match(r.pat) }

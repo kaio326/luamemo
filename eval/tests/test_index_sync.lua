@@ -47,10 +47,11 @@ local function embedding(fn, ...)
 end
 local function update() return index.update(root, { scope = SCOPE }) end
 
--- A scope's rows and facts as sorted lines, without what differs between two maps of one tree: ids, times, stamps.
+-- A scope's rows and facts as sorted lines, without what differs between two maps of one tree: ids, times, stamps, and the
+-- form (it says that the second map's project is not its scope's).
 local function map_of(scope)
     local out = {}
-    for _, r in ipairs(assert(db.query("SELECT kind, title, body, tags, json_remove(metadata, '$.last_indexed', '$.stamp') "
+    for _, r in ipairs(assert(db.query("SELECT kind, title, body, tags, json_remove(metadata, '$.last_indexed', '$.stamp', '$.form') "
         .. "AS m, importance, tier, was_truncated, hex(embedding) AS vec FROM lm_memories WHERE scope = ?", scope))) do
         local keys = {}
         local m = type(r.m) == "table" and r.m or require("luamemo.json").decode(r.m)

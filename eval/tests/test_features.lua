@@ -741,6 +741,21 @@ do
         same[1] and same[1].body)
     db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", NEW_SCOPE)
 
+    -- os.time() turns to the next second some ms after the clock that dates the memories: one written in those ms is
+    -- in the period too
+    local util, os_time = require("luamemo.util"), os.time
+    local now_us = util.now_us
+    util.now_us = function() return T * 1000000 + 2000 end
+    os.time = function(d) return d and os_time(d) or T - 1 end   -- luacheck: ignore
+    local ran, turned = pcall(function()
+        assert(memory.write({ scope = NEW_SCOPE, body = notes[1], dedup_strategy = "append" }))
+        return memory.store._search_temporal({ scope = NEW_SCOPE }, temporal.parse("what did we ship today"), 10, true)
+    end)
+    util.now_us, os.time = now_us, os_time   -- luacheck: ignore
+    check("temporal leg: a memory written as the second turns, os.time() still in the one before, is in 'today'",
+        ran and #turned == 1 and turned[1].temporal_score == 1, ran and #turned or turned)
+    db.run("DELETE FROM " .. tbl .. " WHERE scope = ?", NEW_SCOPE)
+
     -- one closeness rule for both legs: in a running period the current second is "now" and anything after it is
     -- outside the period (so a row dated tomorrow is not boosted like today's); a past period is symmetric
     local wt = temporal.parse("what did we plan this month", T)

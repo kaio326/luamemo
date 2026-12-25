@@ -45,7 +45,9 @@ shared helpers, are development tooling.
   When nothing changed this adds about 17 ms (440 files). A big change is indexed for about 2 seconds
   (`MEMO_INDEX_REFRESH_BUDGET_MS`), the rest in the background, and the answer says how many files may still be out of
   date. A map remembers the directory and options it was made with, and is refreshed only by them (an `ingest` with other
-  options over it only adds files, and the map then waits for a `memo index update`).
+  options over it only adds files, and the map then waits for a `memo index update`). From another directory, `ingest`
+  and `update` stop with an error while the first still exists, so that two projects with one `MEMO_SCOPE` do not
+  overwrite each other's map: `--scope codeindex:NAME` makes a second map, `memo index update --replace` takes this one.
   A refresh never empties a map: a directory that is gone or empty, or a git that stops answering, leaves it as it is,
   and the answer says so. `MEMO_INDEX_REFRESH=false` turns it off. **Do once per project:** run `memo index update` in
   the directory of a map you already have, with the options it was made with (`--extensions`, `--exclude`, …), if any;
@@ -71,7 +73,8 @@ shared helpers, are development tooling.
   was left out without a word until its file changed again; now the error is printed and the next update makes up for
   it. A project directory that is missing, or a file listing cut short, is an error; it could have deleted the whole map.
   Two updates at once wait for each other. `memo index update --dry-run` writes nothing (it ignored the flag and
-  updated the map), and a `memo index invalidate` that fails says so and removes nothing.
+  updated the map), an update with other options (`--no-symbols`, `--embed-file-rows`, …) goes over every file and no
+  longer only over the changed ones, and a `memo index invalidate` that fails says so and removes nothing.
 
 - **Fixed (security): git-ignored files stay out of the code map when git fails.** In a git project where git could not
   list the files (not installed, another user's repository, a damaged index), the map took in what git ignores: build
@@ -302,6 +305,10 @@ shared helpers, are development tooling.
   place (12 down, whose answer is in the first session; 10 up, in a later one), R@1 83.01 → 82.89 %, MRR 0.8923 →
   0.8917. ConvoMem's entries in `eval/baselines.json` and eval/README's table were re-measured with all four embedders
   (`memo eval run convomem`): R@1 moved by 0.1–0.2 points; R@5, R@10 and the miss rate did not move.
+- **Fixed: a memory written as a second turns is no longer missing from "today".** The period of such a question ended
+  at the system's coarse clock, which turns to the next second some milliseconds after the clock that dates the
+  memories (up to 5 ms measured): for those milliseconds the newest memories counted as written after now, and "today" or
+  "this month" ranked them without their date. Both now go by one clock. It showed as a rare failure of `test_recall_bench`.
 - **Fixed: `memo config unset` says what it did and what applies afterwards.** For a key the file did not hold it
   printed only "MEMO_X is not set in .luamemorc", which read like a result of the command; after a removal it could
   name the wrong value ("the default applies") when the environment, or the other file under an older name, set it.

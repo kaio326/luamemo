@@ -208,11 +208,19 @@ for a repository of 440 files), and only code whose text changed is embedded aga
 - **The map remembers how it was made:** its directory and options. To change them (other
   `--extensions`, a project that moved), run `memo index update` in the project's directory
   with every option you want: files the new options leave out go from the map. An `ingest`
-  only adds: over a map that holds other files (other options, another directory) it
-  leaves them in, and the map no longer refreshes itself until you run `memo index update`.
+  only adds: over a map made with other options it leaves the other files in, and the map
+  no longer refreshes itself until you run `memo index update`.
+- **A map belongs to one directory.** From another one, `ingest` and `update` stop with an
+  error while the first still exists: two projects that share a `MEMO_SCOPE` would
+  otherwise overwrite each other's map. Give the second its own with
+  `--scope codeindex:NAME`, or make the map from the new directory instead with
+  `memo index update --replace`. The name is not remembered: give it to every later
+  command too (`memo index search … --scope codeindex:NAME`), and to an agent's `index_*`
+  tools (`scope`), or they read the map of `MEMO_SCOPE`.
 - **A map made by an earlier luamemo** needs `memo index update` once, in the project's
   directory, with the options it was made with (`--extensions`, `--exclude`, …), if any;
-  without them it grows to the whole repository. Until then its answers say so.
+  without them it grows to the whole repository. Until then its answers say so, and it
+  does not know its directory: an update from another one is not stopped.
 - **If git can't list a git project** (git is not installed, or `git status` fails there),
   the map stays as it is and the answer says so: without git, the files it ignores would
   come in. `--no-gitignore` indexes them all.

@@ -117,6 +117,7 @@ local function cmd_scan(name, argv)
         scope   = flags.scope,
         project = flags.project,
         dry_run = dry_run,
+        replace = flags.replace and true or nil,   -- (update's)
         on_wait = on_wait,
         progress_fn = function(rel, syms, done, total)
             io.write(("[%d/%d] %s → %d symbols\n"):format(done, total, rel, syms))

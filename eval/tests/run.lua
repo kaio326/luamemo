@@ -130,6 +130,8 @@ local real_home = os.getenv("HOME") or ""
 local tmp = (sh(("mktemp -d %s"):format(q(((os.getenv("TMPDIR") or ""):gsub("/+$", "")) ~= "" and
     ((os.getenv("TMPDIR"):gsub("/+$", "")) .. "/luamemo-tests.XXXXXX") or "/tmp/luamemo-tests.XXXXXX"))))
 if tmp == "" or not tmp:match("^/") then die("mktemp failed") end
+tmp = sh(("cd %s && pwd -P"):format(q(tmp)))   -- (luamemo answers with real paths; macOS's TMPDIR is behind a link)
+if not tmp:match("^/") then die("the temporary directory can't be entered") end
 for _, d in ipairs({ "home", "xdg-config", "xdg-data", "xdg-cache", "project", "db" }) do
     os.execute("mkdir -p " .. q(tmp .. "/" .. d))
 end

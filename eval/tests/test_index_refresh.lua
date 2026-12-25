@@ -249,13 +249,54 @@ section("D. refreshed as it was made, or not at all", function()
     check("the last update's options are the ones that count", refresh() == nil and rows("AND title = 'e.py'") == 1
         and rows("AND title = 'skip/c.lua'") == 1)
 
-    local first = root
-    assert(index.ingest(other, { scope = SCOPE }))
+    -- Two projects that share a MEMO_SCOPE: the second one's update would drop the first one's files.
     local before = rows()
+    for _, what in ipairs({ "ingest", "update" }) do
+        local out, code = memo(("%s --root %q"):format(what, other))
+        check("memo index " .. what .. " from another directory is refused, with the two ways out", code == 1
+            and has(out, "is the map of " .. root .. ", not of " .. other) and has(out, "--scope codeindex:refresh-elsewhere")
+            and has(out, "memo index update --replace --scope " .. SCOPE) and rows() == before and refresh() == nil, out)
+    end
+    for _, dir in ipairs({ "clone/fresh", "with space", "semi;colon" }) do   -- (SCOPE is codeindex:fresh)
+        local twin = H.project("refresh-" .. dir, { ["foreign.lua"] = fn_file("foreign") })
+        local _, why = index.update(twin, { scope = SCOPE })
+        check("… no name that was refused, nor one a shell would take apart: " .. dir, has(why, "--scope codeindex:NAME;"), why)
+    end
+    check("… under a name of its own it is made, and the first is as it was", index.update(other, { scope = "codeindex:other" })
+        and H.count("SELECT count(*) FROM lm_memories WHERE scope = 'codeindex:other' AND title = 'foreign.lua'") == 1
+        and rows() == before)
+    index.invalidate("codeindex:other")
+    local link = H.tmp_path("refresh-link")
+    os.execute(("ln -s %q %q"):format(root, link))
+    check("(the same directory by another path is the same one)", index.update(link, { scope = SCOPE }))
+    local out, code = memo(("update --replace --root %q"):format(other))
+    check("--replace: the map is the other directory's now", code == 0 and rows("AND title = 'foreign.lua'") == 1
+        and rows("AND kind = 'file'") == 1 and refresh() == nil and rows("AND kind = 'file'") == 1, out)
+    os.execute(("mv %q %q"):format(other, other .. "-gone"))
+    check("a project that moved: its old directory is gone, so an update from the new one is not refused",
+        index.update(root, { scope = SCOPE }) and rows("AND kind = 'file'") == 5 and rows("AND title = 'foreign.lua'") == 0, rows())
+    os.execute(("mv %q %q; ln -s %q %q"):format(root, root .. "-moved", root .. "-moved", root))
+    put("linked.lua", fn_file("linked"))
+    check("one that moved and left a link behind: still refreshed", refresh() == nil and rows("AND title = 'linked.linked'") == 1)
+    check("… and updated from the new path", index.update(root .. "-moved", { scope = SCOPE }))
+    os.execute(("rm %q; mv %q %q; mv %q %q"):format(root, root .. "-moved", root, other .. "-gone", other))
+    os.remove(root .. "/linked.lua")
+    assert(index.update(root, { scope = SCOPE }))
+    before = rows()
+
+    assert(index.ingest(root, { scope = SCOPE, extensions = { py = true } }))
     local note = refresh()
-    check("a map of two directories has no one to be refreshed from: said, and nothing lost",
+    check("a map of two ingests with other options has no one to be refreshed by: said, and nothing lost",
         has(note, "memo index update") and rows() == before and rows("AND title = 'a.lua'") == 1, note)
-    root = first
+    local taken, why = index.update(other, { scope = SCOPE })
+    check("… and still belongs to its directory", taken == nil and has(why, "is the map of " .. root) and rows() == before, why)
+
+    -- a map of an earlier luamemo: whose it is, is not known, and an ingest does not make it its own directory's
+    assert(db.run("DELETE FROM lm_meta WHERE key = ?", "index_run:" .. SCOPE))
+    assert(index.ingest(other, { scope = SCOPE }))
+    local own, refused = index.update(root, { scope = SCOPE })
+    check("a map without a record, after an ingest from another directory: its own project's update is not refused",
+        own and rows("AND title = 'foreign.lua'") == 0 and rows("AND title = 'a.lua'") == 1, refused)
 
     index.invalidate(SCOPE)
     assert(index.ingest(root, { scope = SCOPE }))
@@ -315,6 +356,11 @@ section("D. refreshed as it was made, or not at all", function()
         local plain = kinds()
         check("a refresh goes by the map's " .. name, said == nil and refreshed == fresh
             and (fresh ~= plain or (name == "use_ctags" and not index.ctags.available())), refreshed .. "\n--\n" .. fresh)
+        assert(index.update(root, opts))
+        local updated, again = kinds(), index.update(root, opts)
+        assert(index.update(root, { scope = SCOPE }))
+        check("… an update with it changes the files that did not change too, once, and one without it changes them back",
+            updated == fresh and again.skipped == again.files and kinds() == plain, updated .. "\n--\n" .. kinds())
     end
 
     index.invalidate(SCOPE)
