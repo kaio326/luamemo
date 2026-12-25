@@ -185,12 +185,13 @@ grepping or reading whole files. The map is separate from memories: it lives in
    response, instead of reading the entire file.
 4. **Before refactoring** — call `index_explore` with a symbol to see its blast
    radius: what depends on it (callers) and what it depends on (callees).
-5. **After you change code** — suggest the user run `memo index update` so the
-   map reflects the edit.
+5. **After you change code** — nothing to do: the `index_*` tools bring the map up
+   to date before they answer. A line starting `(code map: …` says when it may be
+   behind; if it names a `memo index` command, tell the user.
 
 **Ground-truth rule:** the map tells you *where* code is and *what* is there — it
-does not replace reading the current file before you edit it. The map can lag
-recent edits; always read the actual file region on disk before modifying it.
+does not replace reading the current file before you edit it. Always read the
+actual file region on disk before modifying it.
 
 The map costs nothing until you query it, and each query is far cheaper than a
 grep-and-read loop — prefer it whenever you need to find or orient in code.

@@ -103,7 +103,8 @@ end
 
 local function remove_scratch(dir, db_path)
     pcall(function() require("luamemo.db").reset() end)                 -- close the connection before the file goes
-    for _, f in ipairs({ db_path, db_path .. "-wal", db_path .. "-shm", db_path .. ".maintenance.lock", db_path .. ".maintenance.log" }) do
+    for _, f in ipairs({ db_path, db_path .. "-wal", db_path .. "-shm", db_path .. ".maintenance.lock", db_path .. ".maintenance.log",
+        db_path .. ".index.lock" }) do
         os.remove(f)
     end
     os.remove(dir)

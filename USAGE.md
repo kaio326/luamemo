@@ -134,7 +134,7 @@ the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
 | `memo embed TEXT [--compare-to TEXT]` | The embedder's view of a text |
 | `memo tune-weights --scope S` | Measure the best search blend; prints the `memo config set` that applies it |
 | `memo reembed --scope S / --all` | Re-embed after switching embedders |
-| `memo index ingest / update / search / explore / status / invalidate / diff` | The codebase map (below) |
+| `memo index ingest / update / refresh / search / outline / explore / status / invalidate / diff` | The codebase map (below) |
 | `memo backup` / `export` / `import` | Copies and transfers (above) |
 | `memo config list / get / set / unset / check / trust` | Settings ([SETTINGS.md](SETTINGS.md)) |
 | `memo secret-store / secret-list / secret-delete / secret-execute` | The vault ([SECRETS.md](SECRETS.md)) |
@@ -188,17 +188,42 @@ queried.
 
 ```bash
 memo index ingest                         # the whole repository (scope codeindex:<project>: MEMO_SCOPE without its repo:)
-memo index update                         # only changed / new / deleted files
-memo index ingest --extensions lua,py     # narrow the walk
-memo index ingest --exclude dist/,fixtures/   # skip more (added to .git, vendor/, node_modules/)
+memo index ingest --extensions lua,py     # instead: only these files
+memo index ingest --exclude dist/,fixtures/   # instead: skip more (added to .git, vendor/, node_modules/)
 memo index search "where is dedup handled"
+memo index outline lib/store.lua          # everything one file defines
 memo index explore "store.write"          # callers and callees
+memo index status                         # its size, and whether it is up to date
 memo index diff --commit HEAD             # a commit's hunks, attributed to symbols
 ```
 
+**The map keeps itself current.** Before every search, outline, explore and status, from
+`memo` or an agent, luamemo compares the files with the map and indexes what changed: your
+edits, the agent's, a `git checkout`. Files that did not change are not opened (about 15 ms
+for a repository of 440 files), and only code whose text changed is embedded again.
+
+- **A big change** (a branch switch, a rename across the project) is indexed for about 2
+  seconds (`MEMO_INDEX_REFRESH_BUDGET_MS`); the rest goes on in the background, and the
+  answer says how many files may still be out of date.
+- **The map remembers how it was made:** its directory and options. To change them (other
+  `--extensions`, a project that moved), run `memo index update` in the project's directory
+  with every option you want: files the new options leave out go from the map. An `ingest`
+  only adds: over a map that holds other files (other options, another directory) it
+  leaves them in, and the map no longer refreshes itself until you run `memo index update`.
+- **A map made by an earlier luamemo** needs `memo index update` once, in the project's
+  directory, with the options it was made with (`--extensions`, `--exclude`, …), if any;
+  without them it grows to the whole repository. Until then its answers say so.
+- **If git can't list a git project** (git is not installed, or `git status` fails there),
+  the map stays as it is and the answer says so: without git, the files it ignores would
+  come in. `--no-gitignore` indexes them all.
+- **By hand:** `memo index refresh` brings the map up to date from any directory and waits
+  until it is done. `MEMO_INDEX_REFRESH=false` turns the automatic refresh off; then only
+  `memo index update` or `memo index refresh` changes the map.
+
 **Rows:** `file` (one per file, kept out of vector search to bound embedding cost),
 `symbol` (functions, classes, methods — `path`, `line`, type, exported), `dependency`
-(import / require edges, also in the knowledge graph for `explore`) and `diff` (commit
+(import / require edges, found by their words only, like `file` rows; also in the
+knowledge graph for `explore`) and `diff` (commit
 hunks).
 
 **Languages:** pure-Lua parsers for Lua, Python and JavaScript/TypeScript; for any other
@@ -211,9 +236,9 @@ this off) and, whatever the flags, credential files — `.env` / `.env.*` (templ
 `*.pfx` / `*.jks` / `*.keystore`, SSH private keys, and anything under `.ssh/`, `.aws/`
 or `.gnupg/`. The map is served to agents and file rows keep each file's first line, so
 a credential must never land there; a map that holds such a file is purged by the next
-`memo index update`.
+refresh or `memo index update`.
 
-**For agents:** `index_status` (is there a map?), `index_search` (find code — compact
+**For agents:** `index_status` (is there a map, and is it up to date?), `index_search` (find code — compact
 `path:line — name (type) — doc` lines, not file contents), `index_outline` (everything a
 file defines, before editing it), `index_explore` (blast radius before refactoring). The
 map locates; the file on disk stays the truth to read before editing.

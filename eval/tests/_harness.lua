@@ -97,12 +97,7 @@ function H.with_trigger(name, body, fn, shared, ...)
 end
 
 --- Are two values equal, tables by content (key order does not matter)? For metadata read back from the database.
-function H.same(a, b)
-    if type(a) ~= "table" or type(b) ~= "table" then return a == b end
-    for k, v in pairs(a) do if not H.same(v, b[k]) then return false end end
-    for k in pairs(b) do if a[k] == nil then return false end end
-    return true
-end
+function H.same(a, b) return require("luamemo.util").same_value(a, b) end
 
 --- How many times `needle` occurs in `s`, taken literally (a chat marker's `|`, `.` or `-` is no pattern).
 function H.count_of(s, needle)
@@ -181,6 +176,37 @@ function H.write_file(path, text)
     local f = assert(io.open(path, "w"))
     f:write(text); f:close()
     return true
+end
+
+--- Write root/rel, making its directories.
+function H.put(root, rel, text)
+    local path = root .. "/" .. rel
+    os.execute(("mkdir -p %q"):format(path:match("^(.*)/")))
+    return H.write_file(path, text)
+end
+
+--- A project directory of the run holding just `files` ({ [rel] = text }) → its path.
+function H.project(name, files)
+    local root = H.tmp_path(name)
+    os.execute(("rm -rf %q; mkdir -p %q"):format(root, root))
+    for rel, text in pairs(files or {}) do H.put(root, rel, text) end
+    return root
+end
+
+--- Run fn(...) with luamemo's clock moved on by `ahead` seconds (a file changed under 2 s ago has no stamp in the code map
+--- yet), noting the files under `dir` it opens → their relative paths (sorted, each once; not `.git`, which the walker only
+--- looks for), fn's results.
+function H.opened_under(dir, ahead, fn, ...)
+    local util, args = require("luamemo.util"), packed(true, ...)
+    local opened, real_now, real_open = {}, util.now_us, io.open
+    local res = packed(true, H.with(util, "now_us", function() return real_now() + ahead * 1000000 end, H.with, io, "open",
+        function(p, ...)
+            local rel = type(p) == "string" and p:sub(1, #dir + 1) == dir .. "/" and p:sub(#dir + 2)
+            if rel and rel ~= ".git/." and not opened[rel] then opened[#opened + 1], opened[rel] = rel, true end
+            return real_open(p, ...)
+        end, fn, unpack(args, 1, args.n)))
+    table.sort(opened)
+    return opened, unpacked(res)
 end
 
 --- Little-endian u64 of a Lua number (or of a uint64_t cdata) as 8 bytes: a safetensors file's header length.
@@ -388,14 +414,23 @@ end
 --- (plain text) is on the screen. Answers piped in from the start sit in the terminal's input before the command
 --- asks — anything it starts first that reads stdin can take them (seen on macOS: calibrate's offer then read
 --- the next answer, not the "y" meant for it). Waits at most `wait_s` seconds (default 120) for the prompt; without
---- it the answers are typed anyway (the test then sees what the command did). → output, exit code (as H.sh)
+--- it the answers are typed anyway (the test then sees what the command did). prompt nil: typed at once.
+--- The input stays open until the command has ended (at most 120 s): macOS's script queues what it reads but writes
+--- the end of its input straight to the terminal, so a pipe closed right after the answers could put ^D before the
+--- "y" (seen in CI, 2026-12-24). Every test that answers a terminal goes through here. → output, the command's exit code
 function H.pty_answer(cmd, prompt, answers, wait_s)
     local q = require("luamemo.util").shell_quote
-    local screen = os.tmpname()
-    local typist = ("n=0; until grep -qF -- %s %s 2>/dev/null; do n=$((n+1)); [ $n -gt %d ] && break; sleep 0.2; done; "
-        .. "printf %%s %s"):format(q(prompt), q(screen), math.floor((wait_s or 120) * 5), q(answers))
-    local out, code = H.sh(("{ %s; } | %s | tee %s"):format(typist, H.pty(cmd), q(screen)))
-    os.remove(screen)
+    local screen, ended = os.tmpname(), os.tmpname()
+    local function wait(test, seconds)
+        return ("n=0; until %s; do n=$((n+1)); [ $n -gt %d ] && break; sleep 0.2; done; ")
+            :format(test, math.floor(seconds * 5))
+    end
+    local typist = (prompt and wait(("grep -qF -- %s %s 2>/dev/null"):format(q(prompt), q(screen)), wait_s or 120) or "")
+        .. ("printf %%s %s; "):format(q(answers)) .. wait(("[ -s %s ]"):format(q(ended)), 120)
+    local child = ("( %s\n); c=$?; echo $c > %s; exit $c"):format(cmd, q(ended))
+    local out, code = H.sh(("{ %s } | %s | tee %s"):format(typist, H.pty(child), q(screen)))
+    code = tonumber(H.slurp(ended)) or code   -- (the pipeline's own code is tee's)
+    os.remove(screen); os.remove(ended)
     return out, code
 end
 
@@ -685,7 +720,8 @@ end
 --- An MCP server session over stdio, one request at a time — a client's back and forth
 --- (a later call can use what an earlier one returned):
 ---   local s = H.mcp_session(env); local r = s.call("memory_delete", { … }); s.close()
---- call → the tool's decoded result, or { error = text }; close → the server's stderr.
+--- call → the tool's decoded result, or { error = text }; text → its text as sent (the index_* tools answer in prose),
+--- or nil, error; close → the server's stderr.
 --- opts.cwd: where it starts; opts.cmd: the command that starts it (shell words; default
 --- luajit mcp/server.lua) — e.g. `memo mcp`.
 function H.mcp_session(env, opts)
@@ -714,11 +750,16 @@ function H.mcp_session(env, opts)
     end
     send("initialize", {})
     local S = {}
-    function S.call(name, args)
+    function S.text(name, args)
         local msg = send("tools/call", { name = name, arguments = args or {} })
-        if msg.error then return { error = tostring(msg.error.message) } end
-        if msg.result.isError then return { error = msg.result.content[1].text } end
-        return json.decode(msg.result.content[1].text) or {}
+        if msg.error then return nil, tostring(msg.error.message) end
+        if msg.result.isError then return nil, msg.result.content[1].text end
+        return msg.result.content[1].text
+    end
+    function S.call(name, args)
+        local text, err = S.text(name, args)
+        if not text then return { error = err } end
+        return json.decode(text) or {}
     end
     function S.close()
         w:close()

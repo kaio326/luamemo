@@ -46,7 +46,8 @@
 
 local db       = require("luamemo.db")
 local util     = require("luamemo.util")
-local policy   = require("luamemo.federation.policy")
+local filelock = require("luamemo.filelock")
+local policy  = require("luamemo.federation.policy")
 local settings = require("luamemo.settings")
 local fold     = require("luamemo.fold")
 local feedback = require("luamemo.feedback")
@@ -156,9 +157,12 @@ M.NICE = 10   -- the background run's niceness: below the agent's work, which ke
 --- Start `memo maintain` for a scope, detached → true | false. Nothing it prints reaches this process.
 function M.spawn(scope, what)
     if M.spawner then return M.spawner(scope, what) end
-    if (os.getenv("MEMO_NO_MAINTENANCE") or "") ~= "" then return true end   -- (benchmarks, tests: no real process)
+    if M.no_process() then return true end
     return util.exec_ok(os.execute(M.spawn_command(scope, what)))
 end
+
+--- MEMO_NO_MAINTENANCE: no background process is started (benchmarks, tests).
+function M.no_process() return (os.getenv("MEMO_NO_MAINTENANCE") or "") ~= "" end
 
 --- The shell command M.spawn runs: `memo maintain` for the scope, in its own session, at niceness M.NICE.
 function M.spawn_command(scope, what)
@@ -220,62 +224,34 @@ function M.lock_path()
     return db.sibling(".maintenance.lock")
 end
 
--- The lock is an flock(2) on that file, held on a descriptor of the running process: the kernel releases it when the
--- process ends, however it ends, so there is no stale lock to take over, no timestamp to judge, and no way for two
--- runs to hold it (unlike a lock directory, which a crashed run leaves behind).
-local lock_ffi
-do
-    local ok, ffi = pcall(require, "ffi")
-    if ok and pcall(ffi.cdef, "int open(const char *path, int flags, ...); int close(int fd); int flock(int fd, int operation);"
-        .. " int fcntl(int fd, int cmd, ...);") then lock_ffi = ffi end
-end
-local O_RDWR, LOCK_EX_NB, F_SETFD, FD_CLOEXEC = 2, 2 + 4, 2, 1   -- (the same numbers on Linux and macOS)
-local held   -- the descriptor that holds this process's lock
-
--- Keep a descriptor from the processes this one starts (fcntl is variadic: the flag goes in as an int) → true | false
-local function set_cloexec(fd)
-    return lock_ffi.C.fcntl(fd, F_SETFD, lock_ffi.cast("int", FD_CLOEXEC)) == 0
-end
+local held   -- this process's lock (luamemo.filelock)
 
 --- Keep a luasocket socket from the processes this one starts: luasocket opens its sockets without close-on-exec, and
 --- a `memo maintain` that inherited one would hold a listening port, or a connection the peer is waiting to see closed,
 --- for as long as it lives (spawn closes the low descriptors itself; a busy server's are higher) → true | false
 function M.cloexec(sock)
-    if not lock_ffi or not sock then return false end
-    local fd = sock:getfd()
-    return fd >= 0 and set_cloexec(fd)
+    return sock ~= nil and filelock.cloexec(sock:getfd())
 end
 
 --- Take the lock → true | false (another run holds it) | false, why (the lock file cannot be made or opened: no run
 --- is at work, and none can start until that is fixed — not a busy lock to wait out).
 function M.lock()
     if held then return false end   -- (this process has it: a second take is "another run")
-    if not lock_ffi then return true end   -- (no FFI: nothing to lock with — luamemo's database needs it anyway)
     local path = M.lock_path()
-    local function create()   -- private, like the database; just to be there to open
-        local f = util.with_umask("077", io.open, path, "a")
-        if f then f:close() end
-        return f ~= nil
-    end
-    local function cannot() return false, "the lock file " .. path .. " cannot be created or opened" end
-    if not create() then
+    local lock, why = filelock.take(path)
+    if why and util.is_dir(path) then
         -- a lock DIRECTORY from the first 0.5.2 builds sits at that name: it is not a lock any more
-        if not util.is_dir(path) then return cannot() end
         os.execute("rm -rf " .. util.shell_quote(path))
-        if not create() then return cannot() end
+        lock, why = filelock.take(path)
     end
-    local fd = lock_ffi.C.open(path, O_RDWR)
-    if fd < 0 then return cannot() end
-    -- (not inherited: a child this run starts must not keep the lock alive after the run is gone)
-    set_cloexec(fd)
-    if lock_ffi.C.flock(fd, LOCK_EX_NB) ~= 0 then lock_ffi.C.close(fd); return false end
-    held = fd
-    return true
+    held = lock
+    if lock then return true end
+    return false, why
 end
 
 --- Let go of the lock (closing the descriptor releases it; so does the process ending).
 function M.unlock()
-    if held then lock_ffi.C.close(held); held = nil end
+    if held then filelock.release(held); held = nil end
 end
 
 -- ── the work ─────────────────────────────────────────────────────────────────

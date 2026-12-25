@@ -142,6 +142,11 @@ memory's id, scope, kind, title and tier, not the text the agent just sent, and 
 
 ### Code, secrets
 
+The four `index_*` tools bring the code map up to date with the files before they
+answer. When the map may still be behind (more changed than about 2 seconds of work,
+or another process is updating it), the answer carries one line that says so
+([USAGE](../USAGE.md#codebase-index)).
+
 (The knowledge graph has no tool of its own: its facts come with `memory_search`,
 and people record and query them with `memo kg`.)
 
@@ -150,7 +155,7 @@ and people record and query them with `memo kg`.)
 | `index_search` | `query`, `kind`, `limit`, `scope`, `project` | Where code lives: `path:line — name (type) — doc` lines |
 | `index_outline` | `path`, `scope`, `project` | Everything one file defines |
 | `index_explore` | `query`, `limit`, `scope`, `project` | A symbol's callers and callees |
-| `index_status` | `scope`, `project` | Whether a code map exists, and its size |
+| `index_status` | `scope`, `project` | Whether a code map exists, its size, and whether it is up to date |
 | `secret_list` | — | Names and metadata only |
 | `secret_execute` | `name`, `url`, `method`, `headers`, `body`, `multipart`, `timeout_ms`, `max_bytes` | An HTTP request with `{secret}` filled in server-side; only the response body comes back, the value masked in it, at most `max_bytes` (default 64 KB; `truncated` says it was cut). Uploads: regular files inside the project only, never hidden or credential files |
 | `secret_delete` | `name`, `confirm` | Two calls: the first shows which secret and returns a `confirm` token (5 minutes); the second, with it, deletes |

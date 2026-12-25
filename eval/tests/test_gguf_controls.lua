@@ -285,4 +285,23 @@ section("memo maintain --max-seconds stops a summary in progress, and writes not
     check("… with MEMO_MAINTAIN_THREADS=3", (H.slurp(state) or ""):find("gen_threads=3", 1, true) ~= nil, H.slurp(state))
 end)
 
+section("the code map's background refresh computes with MEMO_MAINTAIN_THREADS, one by hand with MEMO_GGUF_THREADS", function()
+    local home, proj, state = base .. "/home-map", base .. "/proj-map", base .. "/state-map.txt"
+    os.execute(("mkdir -p %q %q"):format(home, proj))
+    local env = "env -u MEMO_GGUF_THREADS -u MEMO_MAINTAIN_THREADS " .. H.memo_env(home, proj)
+        .. (" MEMO_DB=%q MEMO_EMBEDDER=gguf_ffi MEMO_EMBEDDER_MODEL=%q MEMO_EMBED_DIM=384 MEMO_GGUF_SHIM=%q STUB_STATE_FILE=%q"
+        .. " MEMO_NO_MAINTENANCE=1"):format(base .. "/map.db", model, own_shim(shims.full), state)
+    local out, code = H.memo_in(env, proj, ("index ingest --scope codeindex:threads --root %q"):format(proj))
+    check("(control) a map", code == 0, out)
+    for i, case in ipairs({ { "--quiet", "", 2 }, { "--quiet", " MEMO_MAINTAIN_THREADS=3", 3 }, { "", "", 8 } }) do
+        H.put(proj, "f" .. i .. ".lua", ("local M = {}\nfunction M.f%d() end\nreturn M\n"):format(i))
+        os.remove(state)
+        out, code = H.memo_in(env .. " MEMO_GGUF_THREADS=8" .. case[2], proj, "index refresh --scope codeindex:threads " .. case[1])
+        local used = {}
+        for n in (H.slurp(state) or ""):gmatch("embed_threads=(%d+)") do used[#used + 1] = n end
+        check(("memo index refresh %s%s: %d threads"):format(case[1], case[2], case[3]),
+            code == 0 and table.concat(used, " ") == tostring(case[3]), table.concat(used, " ") .. " " .. out)
+    end
+end)
+
 finish()

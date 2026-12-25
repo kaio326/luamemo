@@ -25,6 +25,12 @@ local function meta(row)
     return (type(row.metadata) == "table") and row.metadata or {}
 end
 
+-- location(row) → "path:line", "path" for a row without a line | nil without a path
+function M.location(row)
+    local m = meta(row)
+    return m.path and (m.path .. (m.line and (":" .. num(m.line)) or ""))
+end
+
 -- One-line docstring for a symbol: the body with the trailing generated
 -- signature ("… — <type> <qualified>(<n> args)") removed, newlines flattened,
 -- clipped. Returns "" when the symbol has no docstring.
@@ -53,7 +59,7 @@ end
 -- Falls back gracefully when fields are missing.
 function M.symbol_line(row)
     local m    = meta(row)
-    local loc  = m.path and (m.path .. (m.line and (":" .. num(m.line)) or "")) or "?"
+    local loc  = M.location(row) or "?"
     local name = row.title or m.source_name or "?"
     local typ  = m.symbol_type and (" (" .. m.symbol_type .. ")") or ""
     local doc  = _doc_of(row)
@@ -70,8 +76,15 @@ function M.file_line(row)
     return loc .. n
 end
 
+-- import_line(row) → "path:line  requires <module>"
+function M.import_line(row)
+    local loc, module = M.location(row), meta(row).to_module
+    if not (loc and module) then return row.title or "?" end
+    return loc .. "  requires " .. module
+end
+
 -- Render a mixed list of search-result rows. Symbol rows get symbol_line;
--- file rows get file_line; anything else falls back to title.
+-- file rows get file_line; import rows import_line; anything else falls back to title.
 function M.results(rows, opts)
     opts = opts or {}
     rows = rows or {}
@@ -82,6 +95,8 @@ function M.results(rows, opts)
             out[#out + 1] = M.symbol_line(r)
         elseif r.kind == "file" then
             out[#out + 1] = M.file_line(r)
+        elseif r.kind == "dependency" then
+            out[#out + 1] = M.import_line(r)
         else
             local m = meta(r)
             local loc = m.path and (" " .. m.path) or ""

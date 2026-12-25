@@ -227,7 +227,12 @@ S{ env = "MEMO_BACKUP_INTERVAL_HOURS", key = "backup_interval_hours", type = "in
 S{ env = "MEMO_BACKUP_KEEP", key = "backup_keep", type = "integer", default = 7, min = 1, group = "maintenance",
    doc = "How many of those automatic backups of a database are kept: the newest; an older one is removed when a new one is taken — except, once the database holds less than half the memories an earlier backup holds, the newest backup that still holds at least half, kept until you delete it (the session brief names it). Backups made with memo backup are never removed." }
 S{ env = "MEMO_MAINTAIN_THREADS", key = "maintain_threads", type = "integer", default = 2, min = 1, group = "maintenance",
-   doc = "CPU threads the in-process GGUF models compute with inside memo maintain (a summary, the digest's embeddings) — the background run a write starts, and one run by hand; the background run also has a lower priority (nice 10), so it never competes with the agent at full speed." }
+   doc = "CPU threads the in-process GGUF models compute with inside memo maintain (a summary, the digest's embeddings) — the background run a write starts, and one run by hand; the background run also has a lower priority (nice 10), so it never competes with the agent at full speed. The code map's background refresh is run the same way." }
+S{ env = "MEMO_INDEX_REFRESH", key = "index_refresh", type = "boolean", default = true, group = "maintenance",
+   doc = "The code map is brought up to date before it is read (index_search, index_outline, index_explore, index_status; memo index search, …): only the files that changed are read, and only the code whose text changed is embedded. false: only by memo index update or memo index refresh, run by hand." }
+S{ env = "MEMO_INDEX_REFRESH_BUDGET_MS", key = "index_refresh_budget_ms", type = "integer", default = 2000, min = 0,
+   group = "maintenance",
+   doc = "How long a read of the code map waits for the changed files to be indexed (ms). What is left then goes on in the background (memo index refresh; with MEMO_MAINTENANCE_BACKGROUND=false, at the next read), and the answer says how many files are still out of date." }
 S{ env = "MEMO_FOLD_GRACE_DAYS", key = "fold_grace_days", type = "integer", default = 30, min = 0,
    group = "maintenance",
    doc = "Days a memory folded into a summary or an observation is kept, hidden, before it is reviewed. Review: delete it if it was not shown useful or its facts are in the summary; correct the summary (and wait again) if not, or if the summary drops a negation the original holds (useful or not); a decision, or a memory of importance 3 or more, on a language model's summary is held instead of deleted (kept hidden, held again at each review until its summary is marked wrong or gone); restore it if what it was folded into is gone (raw conversation folded by the digest excepted: deleted unless it was ever useful). A deletion is recorded in the maintenance log first, and not made if that cannot be written." }
@@ -350,7 +355,8 @@ M.OTHER_VARS = {
     MEMO_INDEX_NO_CTAGS = "1: memo index never uses universal-ctags.",
     MEMO_PROJECTION_W = "The projected embedder's weights file (default luamemo/projection_W.json, relative to the "
         .. "working directory).",
-    MEMO_NO_MAINTENANCE = "1: luamemo never starts its background maintenance process (memo maintain) — "
+    MEMO_NO_MAINTENANCE = "1: luamemo never starts a background process of its own (memo maintain, the code map's memo "
+        .. "index refresh) — "
         .. "`memo eval` and the test runner set it, so a scratch database does not grow a process of its own; set it "
         .. "yourself when you run a benchmark runner directly.",
     MEMO_TEST_TMP = true, MEMO_API_CMD = true,

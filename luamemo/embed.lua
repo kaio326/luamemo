@@ -76,8 +76,13 @@ M._halve = halve
 -- there instead of halving again.
 function M._reset_known_fit() _known_fit = nil end
 
--- One request to the HTTP embedder → vec | nil, err, too_long
-local function http_embed(text, wait_fn)
+-- One request to the HTTP embedder → vec | nil, err, too_long. deadline: epoch seconds the caller stops waiting at.
+local function http_embed(text, wait_fn, deadline)
+    local timeout_ms = cfg.embed_timeout_ms or DEFAULT_EMBED_TIMEOUT_MS
+    if deadline then
+        timeout_ms = math.min(timeout_ms, math.ceil((deadline - util.now_us() / 1e6) * 1000))
+        if timeout_ms <= 0 then return nil, "embed: out of time" end
+    end
     local req_body, body_err = impl.build_request(text, cfg)
     if not req_body then return nil, "embed: " .. (body_err or "build_request failed") end
 
@@ -92,7 +97,7 @@ local function http_embed(text, wait_fn)
         method     = "POST",
         body       = req_body,
         headers    = headers,
-        timeout_ms = cfg.embed_timeout_ms or DEFAULT_EMBED_TIMEOUT_MS,
+        timeout_ms = timeout_ms,
     }
     local status, body, err
     if wait_fn then
@@ -171,7 +176,7 @@ function M.prompts(c)
     return nil
 end
 
-local function embed_impl(text, wait_fn, purpose)
+local function embed_impl(text, wait_fn, purpose, deadline)
     if not cfg then return nil, "embed: not configured (call setup() first)" end
     if type(text) ~= "string" or #text == 0 then
         return nil, "embed: text must be a non-empty string"
@@ -200,7 +205,7 @@ local function embed_impl(text, wait_fn, purpose)
         end
         local tries = 0
         while true do
-            vec, err, flag = http_embed(text, wait_fn)
+            vec, err, flag = http_embed(text, wait_fn, deadline)
             if vec or not flag then break end
             -- rejected as too long: shorten and retry, within bounds
             if tries >= MAX_SHORTEN or #text <= SHORTEN_FLOOR then
@@ -245,9 +250,10 @@ end
 -- falls back for HTTPS URLs). Returns the same values as embed().
 -- @param text    string
 -- @param wait_fn function  async.wait from luamemo.async
-function M.embed_async(text, wait_fn, purpose)
+-- @param deadline number|nil  epoch seconds after which no request is started or waited for (HTTP(S) embedders)
+function M.embed_async(text, wait_fn, purpose, deadline)
     if impl_is_local then return M.embed(text, purpose) end
-    return embed_impl(text, wait_fn, purpose)
+    return embed_impl(text, wait_fn, purpose, deadline)
 end
 
 --- What the configured embedder makes of `text` (memo embed / memory_embed) →

@@ -1039,6 +1039,9 @@ Tools.memory_diary_read = {
 -- the `project` arg, else MEMO_SCOPE's project (luamemo.index.scope_for: memo index's rule).
 local function index_scope(args) return require("luamemo.index").scope_for(args) end
 
+-- Text about the map, after the line that says the map may be behind (luamemo.index.refresh's note), if any.
+local function with_note(note, text) return note and (note .. "\n" .. text) or text end
+
 -- The index_* tools' project / scope parameters.
 local INDEX_PROJECT = { type = "string", description = "Default: this project." }
 local INDEX_SCOPE   = { type = "string", description = "codeindex:<project>, instead of project." }
@@ -1060,13 +1063,15 @@ Tools.index_search = {
     handler = function(args)
         ensure_setup()
         local index = require("luamemo.index")
+        local scope = index_scope(args)
+        local note = index.refresh({ scope = scope })
         local rows, err = index.search(args.query, {
-            scope = index_scope(args),
+            scope = scope,
             kind  = args.kind,
             limit = math.max(1, math.min(math.floor(tonumber(args.limit) or 15), 50)),
         })
         if not rows then return nil, err end
-        return index.format.results(rows)   -- prose, sent as it is (no JSON escapes)
+        return with_note(note, index.format.results(rows))   -- prose, sent as it is (no JSON escapes)
     end,
 }
 
@@ -1085,9 +1090,11 @@ Tools.index_outline = {
     handler = function(args)
         ensure_setup()
         local index = require("luamemo.index")
-        local res, err = index.outline(args.path, { scope = index_scope(args) })
+        local scope = index_scope(args)
+        local note = index.refresh({ scope = scope, first = args.path })
+        local res, err = index.outline(args.path, { scope = scope })
         if not res then return nil, err end
-        return index.format.outline(res.file, res.symbols)
+        return with_note(note, index.format.outline(res.file, res.symbols))
     end,
 }
 
@@ -1106,12 +1113,14 @@ Tools.index_explore = {
     handler = function(args)
         ensure_setup()
         local index = require("luamemo.index")
+        local scope = index_scope(args)
+        local note = index.refresh({ scope = scope })
         local res, err = index.explore(args.query, {
-            scope = index_scope(args),
+            scope = scope,
             limit = math.max(1, math.min(math.floor(tonumber(args.limit) or 10), 30)),
         })
         if not res then return nil, err end
-        return index.format.explore(res)
+        return with_note(note, index.format.explore(res))
     end,
 }
 
@@ -1128,6 +1137,7 @@ Tools.index_status = {
         ensure_setup()
         local index = require("luamemo.index")
         local scope = index_scope(args)
+        local fresh = index.freshness({ scope = scope })
         local counts, err = index.status({ scope = scope })
         if not counts then return nil, err end
         local total = (counts.file or 0) + (counts.symbol or 0)
@@ -1139,6 +1149,7 @@ Tools.index_status = {
             text = ("codebase map %s — files=%d symbols=%d dependencies=%d diffs=%d"):format(
                 scope, counts.file or 0, counts.symbol or 0,
                 counts.dependency or 0, counts.diff or 0)
+            if fresh then text = text .. "\n" .. fresh end
         end
         return text   -- the counts are in it (they were sent twice)
     end,

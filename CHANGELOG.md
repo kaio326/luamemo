@@ -2,7 +2,8 @@
 
 ## [Unreleased]
 
-For people using luamemo: two changes to search (importance breaks near-ties; a period still running ranks the
+For people using luamemo: a code map that keeps itself current (run `memo index update` once per mapped project), two
+changes to search (importance breaks near-ties; a period still running ranks the
 newest first), the README as a short landing page, a clearer `memo config unset`, settings files kept away from
 memo's internal variables (a security fix), a linked `~/.luamemorc` kept on every macOS; and, from plan Phase 3, the
 same-memory threshold measured per embedder (0.90 for hash), a clearer `memo usage`, background maintenance that
@@ -37,6 +38,46 @@ shared helpers, are development tooling.
   turned such a value into 0); now such a vector is not reused and the memory is embedded here. Federation was
   safe: vectors travel as JSON numbers. Numbers stored in SQLite are safe too: it returns a stored NaN as NULL (now
   tested). A search costs no more (measured over 20,000 vectors of 768 values).
+
+- **Added: the code map keeps itself current.** Nothing used to update it but `memo index update`, so an agent was sent
+  to lines a function had left and never shown new code. Now `index_search`, `index_outline`, `index_explore` and
+  `index_status`, and the same `memo index` commands, first compare the files with the map and index what changed.
+  When nothing changed this adds about 17 ms (440 files). A big change is indexed for about 2 seconds
+  (`MEMO_INDEX_REFRESH_BUDGET_MS`), the rest in the background, and the answer says how many files may still be out of
+  date. A map remembers the directory and options it was made with, and is refreshed only by them (an `ingest` with other
+  options over it only adds files, and the map then waits for a `memo index update`).
+  A refresh never empties a map: a directory that is gone or empty, or a git that stops answering, leaves it as it is,
+  and the answer says so. `MEMO_INDEX_REFRESH=false` turns it off. **Do once per project:** run `memo index update` in
+  the directory of a map you already have, with the options it was made with (`--extensions`, `--exclude`, …), if any;
+  until then its answers say it can't refresh itself. New commands:
+  `memo index refresh` (from any directory, until it is done) and `memo index outline <path>`. The session brief says
+  whether the map keeps itself current.
+
+- **Changed: updating the code map costs only what changed.** `memo index update` read every file on every run and
+  embedded every symbol of a changed file again. Now a file whose size and times are the same is not opened, and only
+  code whose text changed is embedded: one line added at the top of a 176-symbol file took 17 s and takes 56 ms (with
+  embeddinggemma-2 on a CPU); with nothing changed, 233 ms became 13 ms. A second `ingest` embeds nothing either.
+  LuaFileSystem is no longer used, installed or not: the files are always listed with `find` and `stat`. Excluded
+  directories such as `node_modules/` are not entered at any depth, a binary file is opened once, and universal-ctags
+  gets the changed files 20 at a time (200 Go files: about 1 s of process starts before).
+
+- **Fixed: the code map kept import rows for ever.** They were never deleted, so each update of a file added its
+  imports once more (8,263 rows here where 2,120 were right). The next `memo index update` removes them. Import rows
+  are now found by their words alone, without a vector, and questions such as "which files require X" find the right
+  ones first. A new or deleted file updates the imports that name it, and the imports of `pkg.lua` and
+  `pkg/init.lua` no longer erase each other in the knowledge graph.
+
+- **Fixed: `memo index update` no longer hides failures or deletes a map by mistake.** A symbol whose embedding failed
+  was left out without a word until its file changed again; now the error is printed and the next update makes up for
+  it. A project directory that is missing, or a file listing cut short, is an error; it could have deleted the whole map.
+  Two updates at once wait for each other. `memo index update --dry-run` writes nothing (it ignored the flag and
+  updated the map), and a `memo index invalidate` that fails says so and removes nothing.
+
+- **Fixed (security): git-ignored files stay out of the code map when git fails.** In a git project where git could not
+  list the files (not installed, another user's repository, a damaged index), the map took in what git ignores: build
+  output, local dumps, settings with secrets. Now `memo index ingest`, `memo index update` and `memo org directives`
+  (given a directory) stop with an error that says why; `memo index … --no-gitignore` still takes them all in. A folder
+  name holding a line break can no longer bring a line of a file outside the project into the map.
 
 - **Added: a reminder to save, when a prompt settles something (`MEMO_SENSE_NUDGE`, off by default).** The agent
   is the one that judges what is worth keeping, but it forgets to write. With the setting on, the Claude Code

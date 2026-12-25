@@ -461,14 +461,6 @@ local function by_key(path, key)
     return t
 end
 
--- Two values are the same (tables compared field by field, both ways); `skip` names a top-level field to leave out
-local function same_value(a, b, skip)
-    if type(a) ~= "table" or type(b) ~= "table" then return a == b end
-    for k, v in pairs(a) do if k ~= skip and not same_value(v, b[k]) then return false end end
-    for k in pairs(b) do if k ~= skip and a[k] == nil then return false end end
-    return true
-end
-
 --- Answers prepared by someone else on the same blind screen → proposed file. `check(answer, item)` returns the
 --- stored proposal or nil, why. opts (optional):
 ---   signature(item) → text     stamped on each proposal as `sig`: what the item looked like when it was answered
@@ -505,7 +497,7 @@ function M.import_proposals(answers_path, items, key, proposed_path, check, opts
             local first = firsts[rec[key]]
             if first then
                 paired = paired + 1
-                if same_value(rec, first, "sig") then copied = copied + 1 end
+                if util.same_value(rec, first, "sig") then copied = copied + 1 end
             end
         end
         if copied * 2 > paired then

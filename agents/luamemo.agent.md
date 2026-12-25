@@ -167,10 +167,12 @@ reading files — it is the cheaper path to the same information:
 - **Before editing a file**: `index_outline <path>` lists what the file defines
   so you know its shape without reading it whole.
 - **Before refactoring**: `index_explore <symbol>` shows callers and callees.
-- **After changing code**: suggest `memo index update` to refresh the map.
+- **After changing code**: nothing to do; the tools bring the map up to date before
+  they answer. A line starting `(code map: …` says when it may be behind; if it
+  names a `memo index` command, tell the user.
 
 The map locates and orients; it does not replace reading the current file on disk
-before you edit it (it can lag recent edits). If `index_status` reports no map,
+before you edit it. If `index_status` reports no map,
 just work with normal file tools.
 
 ### Secrets

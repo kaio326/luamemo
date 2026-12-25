@@ -337,6 +337,96 @@ else
 end
 
 -- ---------------------------------------------------------------------------
+-- Test 5: Stamps — an unchanged file is not opened, its row not written.
+-- ---------------------------------------------------------------------------
+io.write("\n--- Test 5: stamps ---\n")
+
+local H = require("eval.tests._harness")
+
+-- update() with the clock moved on by `ahead` seconds → its result, its error, the project's files it opened.
+local function update(ahead, root)
+    local opened, res, err = H.opened_under(tmp_root, ahead, luamemo.index.update, root or tmp_root, { scope = scope })
+    return res, err, table.concat(opened, " ")
+end
+-- Every row of the scope as one string: ids, text, metadata, when last written.
+local function rows_now()
+    return db.value("SELECT group_concat(id || kind || title || body || metadata || updated_at, char(10)) FROM "
+        .. "(SELECT * FROM lm_memories WHERE scope = ? ORDER BY id)", scope)
+end
+local function stamp_of(path)
+    return db.value("SELECT json_extract(metadata, '$.stamp') FROM lm_memories WHERE scope = ? AND kind = 'file' "
+        .. "AND json_extract(metadata, '$.path') = ?", scope, path)
+end
+local function symbol_ids()
+    return db.value("SELECT group_concat(id) FROM (SELECT id FROM lm_memories WHERE scope = ? AND kind = 'symbol' "
+        .. "ORDER BY id)", scope)
+end
+
+write_file(file_c, src_c:gsub("true", "null"))
+local u = update(0)
+assert_eq(u.files - u.skipped, 1, "a file written a moment ago is indexed")
+assert_eq(stamp_of("module_c.lua"), nil, "… without a stamp: it may still change within the same clock tick")
+
+local ids = symbol_ids()
+local opened
+u, _, opened = update(10)
+assert_eq(opened, "module_a.lua module_c.lua", "rows without a stamp: the files are read")
+assert_eq(u.skipped, u.files, "… their content is the same: nothing indexed")
+assert_eq(stamp_of("module_a.lua") ~= nil and stamp_of("module_c.lua") ~= nil, true, "… and they have stamps now")
+assert_eq(symbol_ids(), ids, "… the symbol rows are the same rows")
+
+local before = rows_now()
+u, _, opened = update(10)
+assert_eq(opened, "", "an unchanged tree: no file is opened")
+assert_eq(u.skipped, u.files, "… every file is skipped")
+assert_eq(rows_now() == before, true, "… and no row is written")
+
+local old_stamp = stamp_of("module_a.lua")
+os.execute(('touch -t 200101010101 "%s"'):format(file_a))
+u, _, opened = update(10)
+assert_eq(opened, "module_a.lua", "a touched file is read, and only that one")
+assert_eq(u.skipped, u.files, "… its content is the same: nothing indexed")
+assert_eq(stamp_of("module_a.lua") ~= old_stamp and symbol_ids() == ids, true, "… only its stamp is written")
+
+-- A same-size edit whose modification time is set back.
+write_file(file_a, (src_a_v2:gsub("M%.multiply", "M.multipli")))
+os.execute(('touch -t 200101010101 "%s"'):format(file_a))
+u = update(10)
+assert_eq(u.files - u.skipped, 1, "a same-size edit with its old modification time is indexed")
+assert_eq(count_sym("multipli", "module_a.lua") == 1 and count_sym("multiply", "module_a.lua") == 0, true,
+    "… the renamed symbol replaced the old one")
+_, _, opened = update(10)
+assert_eq(opened, "", "… and it was indexed with its stamp: the next update opens nothing")
+
+-- The row was rewritten by another process while this one compared the file: its stamp stays that process's.
+os.execute(('touch -t 200202020202 "%s"'):format(file_a))
+local checksum = require("luamemo.index.checksum")
+local real_source = checksum.source
+checksum.source = function(s)
+    checksum.source = real_source
+    assert(db.run("UPDATE lm_memories SET metadata = json_set(metadata, '$.checksum', 'theirs', '$.stamp', 'theirs') "
+        .. "WHERE scope = ? AND kind = 'file' AND json_extract(metadata, '$.path') = 'module_a.lua'", scope))
+    return real_source(s)
+end
+update(10)
+checksum.source = real_source
+assert_eq(stamp_of("module_a.lua"), "theirs", "a row another process has rewritten keeps its stamp")
+update(10)
+assert_eq(stamp_of("module_a.lua") ~= "theirs" and count_sym("multipli", "module_a.lua") == 1, true,
+    "… and the next update compares the file again")
+
+-- What can't be read is an error: never "every file is gone", never "every file is new".
+before = rows_now()
+local res, err = update(10, tmp_root .. "/no_such_dir")
+assert_eq(res == nil and err ~= nil and rows_now() == before, true, "a missing root is an error, the map is kept")
+local real_query = db.query
+db.query = function() return nil, "database is locked" end
+res, err = update(10)
+db.query = real_query
+assert_eq(res == nil and tostring(err):find("locked", 1, true) ~= nil and rows_now() == before, true,
+    "stored files that can't be read are an error, nothing is indexed again")
+
+-- ---------------------------------------------------------------------------
 -- Cleanup
 -- ---------------------------------------------------------------------------
 st.delete_where({ scope = scope })

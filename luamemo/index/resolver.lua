@@ -51,6 +51,20 @@ function M.path_to_module(rel_path)
     return base
 end
 
+-- same_module(rel_path) → every path that path_to_module gives rel_path's module name, rel_path among them:
+-- "pkg.lua" and "pkg/init.lua" (and the other package entries) are all `pkg`.
+function M.same_module(rel_path)
+    local base, ext = rel_path:match("^(.-)(%.[%w_]+)$")
+    if not base then return { rel_path } end
+    for _, entry in ipairs(PACKAGE_ENTRY) do
+        local dir = base:match("^(.+)/" .. entry .. "$")
+        if dir then base = dir; break end
+    end
+    local out = { base .. ext }
+    for _, entry in ipairs(PACKAGE_ENTRY) do out[#out + 1] = base .. "/" .. entry .. ext end
+    return out
+end
+
 -- resolve(module_name, root) → rel_path string, or nil (external dependency).
 -- Lua-only for now: converts dots to path separators, then probes root for
 -- <name>.lua and <name>/init.lua. Returns the first that exists, or nil.

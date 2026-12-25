@@ -480,11 +480,12 @@ local CENV = ("env -u MEMO_DB HOME=%q XDG_CONFIG_HOME=%q XDG_DATA_HOME=%q MEMO_P
     LUA_ABS, REPO_PATH)
 local cmd = ("cd %q && %s %q calibrate --no-plugin --no-git --no-comments --allow-hash"):format(proj, CENV, MEMO)
 local before = H.slurp(home .. "/.cursor/mcp.json")
-local dry = sh(("printf 'y\\ny\\ny\\ny\\ny\\ny\\ny\\ny\\n' | %s"):format(H.pty(cmd .. " --dry-run")))
+local yes = ("y\n"):rep(8)
+local dry = H.pty_answer(cmd .. " --dry-run", nil, yes)
 check("--dry-run: no client config written (the entry is printed)", H.slurp(home .. "/.cursor/mcp.json") == before
     and H.slurp(proj .. "/.vscode/mcp.json") == nil and dry:find("[dry-run] No client config", 1, true) ~= nil,
     dry:sub(-1200))
-local out = sh(("printf 'y\\ny\\ny\\ny\\ny\\ny\\ny\\ny\\n' | %s"):format(H.pty(cmd)))
+local out = H.pty_answer(cmd, nil, yes)
 local cur = json.decode(H.slurp(home .. "/.cursor/mcp.json") or "") or {}
 local cs = cur.mcpServers or {}
 check("Cursor: the old-style entry → one generic luamemo entry (memo mcp, the workspace), other servers kept",
@@ -506,13 +507,13 @@ check("… and which clients have started luamemo (none yet: open one, then memo
 local all = (H.slurp(home .. "/.cursor/mcp.json") or "") .. (H.slurp(proj .. "/.vscode/mcp.json") or "")
 check("no MEMO_* setting in any client config luamemo wrote", not all:find("MEMO_", 1, true), all)
 -- Again: nothing to do.
-local out2 = sh(("printf 'y\\ny\\ny\\ny\\ny\\ny\\ny\\ny\\n' | %s"):format(H.pty(cmd)))
+local out2 = H.pty_answer(cmd, nil, yes)
 check("calibrate again: the entries are up to date", select(2, out2:gsub("luamemo entry up to date", "")) == 2,
     out2:match("MCP client configuration.-Most clients") or out2:sub(-1200))
 -- Claude Desktop, no entry yet: one for this project, its folder pinned (Desktop has no workspace).
 local empty = assert(io.open(CLAUDE_CFG, "w"))
 empty:write('{"mcpServers": {}}'); empty:close()   -- (an empty Lua table may encode as [])
-sh(("printf 'y\\ny\\ny\\ny\\ny\\ny\\ny\\ny\\n' | %s"):format(H.pty(cmd)))
+H.pty_answer(cmd, nil, yes)
 cd = (json.decode(H.slurp(CLAUDE_CFG) or "") or {}).mcpServers or {}
 local real = (sh(("cd %q && pwd"):format(proj))):gsub("%s+$", "")
 check("Claude Desktop: luamemo-<scope> → memo mcp --project <this project>",

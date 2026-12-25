@@ -1,5 +1,5 @@
 -- luamemo.cli.index
--- `memo index` subcommands: ingest, update, search, status, invalidate, diff, explore
+-- `memo index` subcommands: ingest, update, refresh, search, outline, explore, status, invalidate, diff
 -- Called via: cmd_local_lua index <subcommand> [flags]
 
 local M = {}
@@ -9,10 +9,12 @@ local M = {}
 -- Config construction is shared with the other CLI entrypoints via _common.
 -- ---------------------------------------------------------------------------
 local common = require("luamemo.cli._common")
--- Integral numbers as plain integers.
-local fmt_num = require("luamemo.index.format").num
+local location = require("luamemo.index.format").location
 
-local function setup() return common.setup_or_die(common.die_for("index"), { prefix = "setup failed: " }) end
+-- no_embed: without the embedder's probe (its model loads when something needs it)
+local function setup(no_embed)
+    return common.setup_or_die(common.die_for("index"), { prefix = "setup failed: ", no_embed = no_embed })
+end
 
 -- ---------------------------------------------------------------------------
 -- Argument parser
@@ -76,40 +78,17 @@ local function apply_scan_opts(opts, flags)
     return opts
 end
 
--- ---------------------------------------------------------------------------
--- Subcommand: ingest
--- Indexes EVERY text file by default (whole-repo). Narrow with
--- `--extensions lua,py` or store file rows only with `--no-symbols` to limit
--- embedding volume / cost on large repos.
--- ---------------------------------------------------------------------------
-local function cmd_ingest(argv)
-    local flags, _ = parse_args(argv)
-    local luamemo = setup()
-    local root    = flags.root or "."
-    local scope   = flags.scope
-    local project = flags.project
-    local dry_run = flags.dry_run and true or false
+-- Said once when another process is changing a code map (the lock of luamemo.index).
+local function on_wait() io.stderr:write("memo index: another process is updating the code map — waiting for it\n") end
 
-    io.write(("[memo index ingest] root=%s scope=%s dry_run=%s\n"):format(
-        root, scope or "(auto)", tostring(dry_run)))
-    io.flush()
+-- Bring the map up to date before it is read, as the MCP tools do; what may be behind is said on stderr.
+local function refresh(index, opts)
+    local note = index.refresh(opts)
+    if note then io.stderr:write(note .. "\n") end
+end
 
-    local opts = apply_scan_opts({
-        scope   = scope,
-        project = project,
-        dry_run = dry_run,
-        progress_fn = function(rel, syms, done, total)
-            io.write(("[%d/%d] %s → %d symbols\n"):format(done, total, rel, syms))
-            io.flush()
-        end,
-    }, flags)
-
-    local result, err = luamemo.index.ingest(root, opts)
-    if not result then
-        io.stderr:write("memo index ingest: " .. tostring(err) .. "\n")
-        os.exit(1)
-    end
-
+-- What an ingest or an update did, and what went wrong.
+local function report(result)
     io.write(("\n[done] files=%d symbols=%d dependencies=%d errors=%d scope=%s\n"):format(
         result.files, result.symbols, result.requires, #result.errors, result.scope))
     if #result.errors > 0 then
@@ -119,35 +98,64 @@ local function cmd_ingest(argv)
 end
 
 -- ---------------------------------------------------------------------------
--- Subcommand: update
+-- Subcommands: ingest, update (name: which, a function of luamemo.index)
+-- They index EVERY text file by default (whole-repo). Narrow with
+-- `--extensions lua,py` or store file rows only with `--no-symbols` to limit
+-- embedding volume / cost on large repos.
 -- ---------------------------------------------------------------------------
-local function cmd_update(argv)
+local function cmd_scan(name, argv)
     local flags, _ = parse_args(argv)
     local luamemo = setup()
     local root    = flags.root or "."
-    local scope   = flags.scope
-    local project = flags.project
+    local dry_run = flags.dry_run and true or false
 
-    io.write(("[memo index update] root=%s scope=%s\n"):format(root, scope or "(auto)"))
+    io.write(("[memo index %s] root=%s scope=%s dry_run=%s\n"):format(
+        name, root, flags.scope or "(auto)", tostring(dry_run)))
     io.flush()
 
-    local opts = apply_scan_opts({
-        scope   = scope,
-        project = project,
+    local result, err = luamemo.index[name](root, apply_scan_opts({
+        scope   = flags.scope,
+        project = flags.project,
+        dry_run = dry_run,
+        on_wait = on_wait,
         progress_fn = function(rel, syms, done, total)
             io.write(("[%d/%d] %s → %d symbols\n"):format(done, total, rel, syms))
             io.flush()
         end,
-    }, flags)
-
-    local result, err = luamemo.index.update(root, opts)
+    }, flags))
     if not result then
-        io.stderr:write("memo index update: " .. tostring(err) .. "\n")
+        io.stderr:write(("memo index %s: %s\n"):format(name, tostring(err)))
         os.exit(1)
     end
 
-    io.write(("\n[done] files=%d symbols=%d dependencies=%d errors=%d scope=%s\n"):format(
-        result.files, result.symbols, result.requires, #result.errors, result.scope))
+    report(result)
+end
+
+-- ---------------------------------------------------------------------------
+-- Subcommand: refresh
+-- An update from the directory and with the options the map was made with, from anywhere and with no time budget. What a
+-- read of the map starts in the background when more changed than it waits for (--quiet: prints nothing, exits 0; a
+-- failure is in the maintenance log). While another process is updating a map of this database it waits for its turn.
+-- ---------------------------------------------------------------------------
+local function cmd_refresh(argv)
+    local flags, _ = parse_args(argv)
+    -- In the background it computes with as few threads as memo maintain; a model takes its threads when it is loaded.
+    local luamemo = setup(flags.quiet)
+    if flags.quiet then luamemo.config.gguf_threads = luamemo.config.maintain_threads end
+    local opts = { scope = flags.scope, project = flags.project, whole = true, on_wait = not flags.quiet and on_wait or nil }
+    local note, result = luamemo.index.refresh(opts)
+    if flags.quiet then
+        if note then
+            require("luamemo.fold").log({ run = "index refresh", scope = luamemo.index.scope_for(opts), error = note })
+        end
+        return
+    end
+    if result then report(result) end
+    if note then io.stderr:write(note .. "\n"); os.exit(1) end
+    if not result then
+        io.stderr:write("memo index refresh: no code map for " .. luamemo.index.scope_for(opts) .. " (memo index ingest)\n")
+        os.exit(1)
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -168,6 +176,7 @@ local function cmd_search(argv)
         limit  = tonumber(flags.limit) or 20,
     }
 
+    refresh(luamemo.index, { scope = flags.scope })
     local rows, err = luamemo.index.search(query, opts)
     if not rows then
         io.stderr:write("memo index search: " .. tostring(err) .. "\n")
@@ -180,10 +189,8 @@ local function cmd_search(argv)
     end
 
     for i, r in ipairs(rows) do
-        local meta = r.metadata or {}
-        local loc = meta.path and (meta.path .. (meta.line and (":" .. fmt_num(meta.line)) or "")) or ""
         io.write(("[%d] %s  [%s]  %s\n  %s\n"):format(
-            i, r.title or "", r.kind or "", loc,
+            i, r.title or "", r.kind or "", location(r) or "",
             require("luamemo.util").cut_utf8(r.body or "", 120)))
     end
 end
@@ -196,6 +203,7 @@ local function cmd_status(argv)
     local luamemo = setup()
     local opts = { scope = flags.scope, project = flags.project }
 
+    local fresh = luamemo.index.freshness(opts)
     local counts, err = luamemo.index.status(opts)
     if not counts then
         io.stderr:write("memo index status: " .. tostring(err) .. "\n")
@@ -207,6 +215,27 @@ local function cmd_status(argv)
     for kind, n in pairs(counts) do
         io.write(("  %-12s %d\n"):format(kind, n))
     end
+    if fresh then io.write(fresh .. "\n") end
+end
+
+-- ---------------------------------------------------------------------------
+-- Subcommand: outline
+-- ---------------------------------------------------------------------------
+local function cmd_outline(argv)
+    local flags, positional = parse_args(argv)
+    local path = positional[1]
+    if not path or path == "" then
+        io.stderr:write("usage: memo index outline <path> [--scope S]\n")
+        os.exit(2)
+    end
+    local index = setup().index
+    refresh(index, { scope = flags.scope, first = path })
+    local res, err = index.outline(path, { scope = flags.scope })
+    if not res then
+        io.stderr:write("memo index outline: " .. tostring(err) .. "\n")
+        os.exit(1)
+    end
+    io.write(index.format.outline(res.file, res.symbols), "\n")
 end
 
 -- ---------------------------------------------------------------------------
@@ -220,7 +249,7 @@ local function cmd_invalidate(argv)
         os.exit(2)
     end
     local luamemo = setup()
-    local opts = { scope = flags.scope, project = flags.project }
+    local opts = { scope = flags.scope, project = flags.project, on_wait = on_wait }
 
     local n, err = luamemo.index.invalidate(target, opts)
     if not n and err then
@@ -324,6 +353,7 @@ local function cmd_explore(argv)
         limit = tonumber(flags.limit) or 20,
     }
 
+    refresh(luamemo.index, { scope = flags.scope })
     local res, err = luamemo.index.explore(query, opts)
     if not res then
         io.stderr:write("memo index explore: " .. tostring(err) .. "\n")
@@ -333,9 +363,7 @@ local function cmd_explore(argv)
     local function _print_group(label, rows)
         io.write(("\n%s (%d):\n"):format(label, #rows))
         for _, r in ipairs(rows) do
-            local meta = r.metadata or {}
-            local loc = meta.path and (meta.path .. (meta.line and (":" .. fmt_num(meta.line)) or "")) or ""
-            io.write(("  %-40s %s\n"):format(r.title or "", loc))
+            io.write(("  %-40s %s\n"):format(r.title or "", location(r) or ""))
         end
     end
 
@@ -348,16 +376,19 @@ end
 -- ---------------------------------------------------------------------------
 -- Entry point
 -- ---------------------------------------------------------------------------
+local USAGE = "usage: memo index <ingest|update|refresh|search|outline|explore|status|invalidate|diff> [opts]\n"
+
 function M.run(argv)
     argv = argv or {}
     local subcmd = table.remove(argv, 1)
     if not subcmd then
-        io.stderr:write("usage: memo index <ingest|update|search|status|invalidate|diff|explore> [opts]\n")
+        io.stderr:write(USAGE)
         os.exit(2)
     end
 
-    if     subcmd == "ingest"     then cmd_ingest(argv)
-    elseif subcmd == "update"     then cmd_update(argv)
+    if     subcmd == "ingest" or subcmd == "update" then cmd_scan(subcmd, argv)
+    elseif subcmd == "refresh"    then cmd_refresh(argv)
+    elseif subcmd == "outline"    then cmd_outline(argv)
     elseif subcmd == "search"     then cmd_search(argv)
     elseif subcmd == "status"     then cmd_status(argv)
     elseif subcmd == "invalidate" then cmd_invalidate(argv)
@@ -365,7 +396,7 @@ function M.run(argv)
     elseif subcmd == "explore"    then cmd_explore(argv)
     else
         io.stderr:write("memo index: unknown subcommand: " .. subcmd .. "\n")
-        io.stderr:write("usage: memo index <ingest|update|search|status|invalidate|diff|explore>\n")
+        io.stderr:write(USAGE)
         os.exit(2)
     end
 end

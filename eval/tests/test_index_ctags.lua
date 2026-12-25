@@ -136,6 +136,46 @@ ok(sym_count("sample.go") == 0, "opt-out: .go has 0 symbols")
 ok(sym_count("sample.rs") == 0, "opt-out: .rs has 0 symbols")
 ok(sym_count("helper.lua") >= 1, "opt-out: native helper.lua still extracted (unchanged)")
 
+-- Test 5: an update gives ctags its changed files 20 at a time, not one process each
+if have_ctags then
+    io.write("\n--- Test 5: update runs ctags in batches ---\n")
+    local H = require("eval.tests._harness")
+    index.invalidate(scope)
+    local root = H.project("ctags-update", { ["a.lua"] = "return 1\n" })
+    assert(index.ingest(root, { scope = scope }))
+    for i = 1, 45 do H.put(root, ("f%02d.go"):format(i), ("package a\nfunc F%d() {}\n"):format(i)) end
+    H.put(root, "b.lua", "local M = {}\nfunction M.b() end\nreturn M\n")
+    local popen, runs = io.popen, 0
+    local shown = {}
+    local res = H.with(io, "popen", function(c, ...)
+        if c:find("^ctags ") then runs = runs + 1 end
+        return popen(c, ...)
+    end, index.update, root, { scope = scope, progress_fn = function(rel, _, n, total) shown[#shown + 1] = rel; shown.last = n .. "/" .. total end })
+    ok(runs == 3 and res.symbols == 46 and sym_count("f45.go") == 1 and sym_count("b.lua") == 1,
+        ("45 new .go files: 3 runs of ctags, every symbol there (got %d runs, %d symbols)"):format(runs, res.symbols))
+    ok(#shown == 47 and shown.last == "47/47", "... and each file is reported once (" .. tostring(shown.last) .. ")")
+
+    -- The file a read asks about does not wait for its batch: here the budget ends before 20 files are compared.
+    for i = 1, 45 do H.put(root, ("f%02d.go"):format(i), ("package a\nfunc G%d() {}\nfunc H%d() {}\n"):format(i, i)) end
+    local checksum = require("luamemo.index.checksum")
+    local source = checksum.source
+    luamemo.config.index_refresh_budget_ms = 500
+    local _, part = H.with(checksum, "source", function(s) require("socket").sleep(0.05); return source(s) end,
+        index.refresh, { scope = scope, first = "f17.go" })
+    ok(part and part.left > 25 and sym_count("f17.go") == 2,
+        "the .go file asked about is indexed within the budget (left: " .. tostring(part and part.left) .. ")")
+
+    -- With the budget gone, ctags is not run for files that are left for later anyway.
+    luamemo.config.index_refresh_budget_ms = 100
+    runs = 0
+    _, part = H.with(checksum, "source", function(s) require("socket").sleep(0.05); return source(s) end,
+        H.with, io, "popen", function(c, ...)
+            if c:find("^ctags ") then runs = runs + 1 end
+            return popen(c, ...)
+        end, index.refresh, { scope = scope })
+    ok(part and part.left > 25 and runs == 0, ("past the budget ctags is not run (got %d runs)"):format(runs))
+end
+
 index.invalidate(scope)
 info("cleaned up scope")
 

@@ -60,8 +60,9 @@ function M.text(scope, opts)
         local counts = index.status({ scope = map_scope })
         local mapped = counts and ((counts.file or 0) + (counts.symbol or 0)) > 0
         if mapped then
-            lines[#lines + 1] = ("map:    %s — %d files / %d symbols indexed"):format(
-                map_scope, counts.file or 0, counts.symbol or 0)
+            local currency = index.currency({ scope = map_scope })
+            lines[#lines + 1] = ("map:    %s — %d files / %d symbols indexed%s"):format(
+                map_scope, counts.file or 0, counts.symbol or 0, currency and (", " .. currency) or "")
             lines[#lines + 1] = "tools:  memory_search (decisions/facts) · "
                 .. "index_search (find code) · index_outline <file> before editing"
         else

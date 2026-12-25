@@ -160,7 +160,10 @@
 #                          (--exclude adds to .git,vendor/,node_modules/;
 #                          gitignored + credential files are skipped)
 #                   update [--root .] [--scope codeindex:proj]  (same scan flags as ingest)
+#                   refresh [--scope codeindex:proj]  (update as the map was made, from anywhere;
+#                          search, outline, explore and status do it first — MEMO_INDEX_REFRESH)
 #                   search  <query>  [--scope codeindex:proj] [--kind symbol] [--limit N]
+#                   outline <path>   [--scope codeindex:proj]
 #                   explore <query>  [--scope codeindex:proj] [--limit N]
 #                   status           [--scope codeindex:proj]
 #                   invalidate <file|scope>

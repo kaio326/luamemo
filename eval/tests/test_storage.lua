@@ -308,10 +308,13 @@ section("a stored vector holding a hostile NaN: searched past, never read as a n
     db.run("DELETE FROM lm_meta WHERE key = 'embed_dim'")
 end)
 
+local runner_xdg = os.getenv("XDG_DATA_HOME")
 section("database files", function()
     io.write("\n--- database files ---\n")
-    local xdg = os.getenv("XDG_DATA_HOME")
-    if not xdg or xdg == "" then io.write("[SKIP] XDG_DATA_HOME not set (the runner sets it)\n"); return end
+    -- (a data directory of its own: the runner's is shared, and a file before this one may have made it)
+    local xdg = H.tmp_path("storage-xdg")
+    os.execute(("rm -rf %q"):format(xdg))
+    H.setenv("XDG_DATA_HOME", xdg)
     local p = db.resolve("storage_test")
     check("a name lives in the data directory", p == xdg .. "/luamemo/storage_test.db", p)
     check("a value with a '/' is a path", db.resolve("/tmp/x.db") == "/tmp/x.db")
@@ -332,8 +335,8 @@ section("database files", function()
     check("… one luamemo creates for the file is 0700, its new parents 0755",
         H.mode(shared .. "/made/by") == "700" and H.mode(shared .. "/made") == "755",
         H.mode(shared .. "/made") .. " " .. H.mode(shared .. "/made/by"))
-    os.execute(("rm -rf %q"):format(shared))
-end)
+    os.execute(("rm -rf %q %q"):format(shared, xdg))
+end, function() if runner_xdg then H.setenv("XDG_DATA_HOME", runner_xdg) else H.unsetenv("XDG_DATA_HOME") end end)
 
 section("the vault", function()
     io.write("\n--- the vault ---\n")

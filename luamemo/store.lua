@@ -524,11 +524,15 @@ end
 -- opts:
 --   batch_size       — rows per insert transaction (default 100)
 --   dedup_strategy   — "append" (default), "skip", or "update"
+--   deadline         — when embedding stops (epoch seconds, util.now_us() / 1e6): a row without its vector by then is not
+--                      written, its error is M.OUT_OF_TIME; the others are
 -- Per row, besides write()'s fields: created_at / updated_at (epoch seconds or ISO
 -- 8601 — a backdated row; created_us / updated_us take exact µs), no_embed (FTS-only), and
 -- for memo import a vector the row already has: embedding (+ was_truncated) — used
 -- instead of calling the embedder.
 -- ---------------------------------------------------------------------------
+M.OUT_OF_TIME = "out of time"   -- the error of a row opts.deadline came before (write_many, sync_where)
+
 function M.write_many(rows_in, opts)
     assert(type(rows_in) == "table", "write_many(rows, opts) requires a table of rows")
     opts = opts or {}
@@ -607,18 +611,22 @@ function M.write_many(rows_in, opts)
             pending[#pending + 1] = j
         end
     end
-    if #pending > 1 then
+    local deadline = tonumber(opts.deadline)
+    local function time_left() return deadline and deadline - util.now_us() / 1e6 or math.huge end
+    if #pending > 1 or deadline then   -- (with a deadline a single row too: only this way can a request be cut)
         local async = require("luamemo.async")
         local tasks = {}
         for t, j in ipairs(pending) do
             local text = embed_queue[j].text
             tasks[t] = function()
-                local vec, eerr, vtrunc, why = embed.embed_async(text, async.wait)
+                -- (an in-process embedder, or https, works through the rows one by one: here is where it stops)
+                if time_left() <= 0 then return { err = M.OUT_OF_TIME } end
+                local vec, eerr, vtrunc, why = embed.embed_async(text, async.wait, nil, deadline)
                 return { vec = vec, err = eerr, truncated = vtrunc, why = why }
             end
         end
         local timeout_per = tonumber(cfg.embed_timeout_ms) or DEFAULT_EMBED_TIMEOUT_MS
-        local async_results = async.run_all(tasks, timeout_per * #pending + 5000)
+        local async_results = async.run_all(tasks, math.min(timeout_per * #pending + 5000, math.max(0, time_left() * 1000)))
         for t, ar in ipairs(async_results) do
             local j = pending[t]
             local r = ar.result
@@ -629,7 +637,8 @@ function M.write_many(rows_in, opts)
                 embed_queue[j].warning = "stored without a vector (found by its words only): " .. tostring(r.err)
                 noembed_rows[#noembed_rows + 1] = embed_queue[j]
             else
-                local errmsg = (r and r.err) or (not ar.ok and tostring(ar.result)) or "embed failed"
+                local errmsg = (time_left() <= 0 and M.OUT_OF_TIME) or (r and r.err)
+                    or (not ar.ok and tostring(ar.result)) or "embed failed"
                 results[embed_queue[j].i] = { row = nil, action = nil, error = errmsg }
             end
         end
@@ -1245,6 +1254,93 @@ function M.delete_where(args)
         if #rows < 500 then break end
     end
     return total
+end
+
+-- Make the rows a filter (delete_where's; `scope` required) matches the ones in `rows` (as write_many takes them, each
+-- one the filter matches). A row already there with the same kind, title and body — and a vector, or none, as wanted —
+-- keeps its id, tier and vector: only its tags, metadata and importance are written, and only when they differ. The
+-- others are written new (embedded), then the rows no longer wanted go. New rows come first, and a row that can't be
+-- written (its embedding failed) stops the rest: nothing is lost, and the next call goes on from there.
+-- deadline: write_many's; the rows embedded before it are kept, so that call after call gets there.
+-- → { inserted, updated, deleted, kept } (kept: as they were) | nil, why (M.OUT_OF_TIME: only the deadline stopped it)
+function M.sync_where(args, rows, deadline)
+    if type(args) ~= "table" or not args.scope then return nil, "sync_where: scope is required" end
+    local where, params = _bulk_where(args, "sync_where")
+    if not where then return nil, params end
+    local old, qerr = db.query("SELECT id, kind, title, body, tags, metadata, importance, was_truncated, "
+        .. "embedding IS NOT NULL AS has_vector FROM " .. tbl() .. where .. " ORDER BY id", unpack(params, 1, #params))
+    if not old then return nil, "sync_where: " .. tostring(qerr) end
+
+    local function key(kind, title, body) return kind .. "\0" .. title .. "\0" .. body end
+    local there = {}   -- key → the stored rows with that text, oldest first
+    for _, r in ipairs(old) do
+        local k = key(r.kind, r.title, r.body)
+        there[k] = there[k] or {}
+        table.insert(there[k], r)
+    end
+
+    local new, changed, kept = {}, {}, 0
+    for _, row in ipairs(rows) do
+        if row.scope ~= args.scope then return nil, "sync_where: a row of another scope" end
+        local same = there[key(row.kind or "fact", scrub(row.title or ""), scrub(row.body or ""))] or {}
+        local found
+        for i, r in ipairs(same) do
+            -- (a text too long for the embedder is stored without a vector, was_truncated set)
+            local as_wanted
+            if row.no_embed then as_wanted = r.has_vector == 0
+            else as_wanted = r.has_vector == 1 or r.was_truncated == 1 end
+            if as_wanted then found = table.remove(same, i); break end
+        end
+        if not found then
+            new[#new + 1] = row
+        else
+            found.wanted = true
+            local tags, meta = scrub_all(row.tags or {}), scrub_all(row.metadata or {})
+            local importance = row.importance or found.importance
+            if util.same_value(tags, found.tags) and util.same_value(meta, found.metadata)
+                and importance == found.importance then
+                kept = kept + 1
+            else
+                changed[#changed + 1] = { id = found.id, title = found.title, body = found.body, tags = db.json(tags),
+                    metadata = db.json(meta), importance = importance }
+            end
+        end
+    end
+
+    if #new > 0 then
+        local results, werr = M.write_many(new, { dedup_strategy = "append", deadline = deadline })
+        if werr then return nil, "sync_where: " .. tostring(werr) end
+        local late = false
+        for i, r in pairs(results) do
+            if r.error == M.OUT_OF_TIME then late = true
+            elseif not r.row then return nil, ("%s: %s"):format(new[i].title or "?", tostring(r.error)) end
+        end
+        if late then return nil, M.OUT_OF_TIME end
+    end
+
+    -- (An id read above may have been deleted since, and taken by another memory: the filter and the text are checked
+    -- again in both statements.)
+    if #changed > 0 then
+        local n, uerr = db.run("UPDATE " .. tbl() .. " SET tags = j.tags, metadata = j.metadata, "
+            .. "importance = j.importance FROM (SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.title') "
+            .. "AS title, json_extract(value, '$.body') AS body, json_extract(value, '$.tags') AS tags, "
+            .. "json_extract(value, '$.metadata') AS metadata, json_extract(value, '$.importance') AS importance "
+            .. "FROM json_each(?)) AS j WHERE lm_memories.id = j.id AND lm_memories.title = j.title "
+            -- (+: not an index on the scope — SQLite read the whole scope for it, 12 ms a file, not the few ids)
+            .. "AND lm_memories.body = j.body AND +lm_memories.scope = ?", db.json(changed), args.scope)
+        if not n then return nil, "sync_where: " .. tostring(uerr) end
+    end
+    local gone = {}
+    for _, r in ipairs(old) do if not r.wanted then gone[#gone + 1] = r.id end end
+    if #gone > 0 then
+        local in_ids, ids_json = db.in_list(gone)
+        local p = { unpack(params, 1, #params) }
+        p[#p + 1] = ids_json
+        local n, derr = db.run("DELETE FROM " .. tbl() .. where .. " AND id IN " .. in_ids, unpack(p, 1, #p))
+        if not n then return nil, "sync_where: " .. tostring(derr) end
+        _forget_derived(gone, args.scope)
+    end
+    return { inserted = #new, updated = #changed, deleted = #gone, kept = kept }
 end
 
 -- ---------------------------------------------------------------------------

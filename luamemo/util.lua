@@ -57,6 +57,14 @@ function M.fix_utf8(s)
     return table.concat(out)
 end
 
+--- The same value: tables by their contents, key order aside. `skip`: a key of the outermost tables to leave out.
+function M.same_value(a, b, skip)
+    if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+    for k, v in pairs(a) do if k ~= skip and not M.same_value(v, b[k]) then return false end end
+    for k in pairs(b) do if k ~= skip and a[k] == nil then return false end end
+    return true
+end
+
 --- Strip leading and trailing whitespace from a string.
 --- Returns "" for non-string input.
 function M.trim(s)

@@ -142,7 +142,7 @@ assert_ge(n_dep, 10, "dependency rows in lm_memories >= 10")
 
 -- Check a known dependency: luamemo/init.lua requires luamemo.store
 local init_deps = db.query("SELECT * FROM lm_memories WHERE scope = ? AND kind = 'dependency' "
-  .. "AND json_extract(metadata, '$.from_path') = 'luamemo/init.lua' "
+  .. "AND json_extract(metadata, '$.path') ='luamemo/init.lua' "
   .. "AND json_extract(metadata, '$.to_module') LIKE '%store%' LIMIT 5", scope)
 if init_deps and #init_deps > 0 then
     pass("luamemo/init.lua → luamemo.store dependency row found")

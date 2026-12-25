@@ -66,6 +66,15 @@ ok(t1:find("latest:", 1, true) ~= nil, "shows latest titles")
 ok(t1:find(map_scope, 1, true) ~= nil, "shows map scope")
 ok(t1:find("6 files / 16 symbols", 1, true) ~= nil, "shows map counts")
 ok(t1:find("index_search", 1, true) ~= nil, "shows index tool hint when map exists")
+ok(t1:find("symbols indexed, brought up to date when read\n", 1, true) ~= nil, "says the map keeps itself current")
+local off = sh("MEMO_INDEX_REFRESH=false " .. env .. " ./cli/memo brief --scope " .. mem_scope .. " 2>/dev/null")
+ok(off:find("symbols indexed, last updated %d%d%d%d%-%d%d%-%d%d %d%d:%d%d\n") ~= nil, "... or, with the refresh off, since when it stands")
+local run_key = "index_run:" .. map_scope
+local record = assert(db.value("SELECT value FROM lm_meta WHERE key = ?", run_key))
+assert(db.run("DELETE FROM lm_meta WHERE key = ?", run_key))
+local old = sh(env .. " ./cli/memo brief --scope " .. mem_scope .. " 2>/dev/null")
+ok(old:find("symbols indexed, last updated %d%d%d%d") ~= nil, "... and so for a map made before maps could refresh themselves")
+assert(db.run("INSERT INTO lm_meta (key, value) VALUES (?, ?)", run_key, record))
 
 -- ---------------------------------------------------------------------------
 -- Test 2: token budget

@@ -1,10 +1,10 @@
 -- luamemo.index.walker
 -- Pure file walker. No config, no DB. Safe to require() directly.
 --
--- Strategy (tried in order):
---   1. lfs.dir() when LuaFileSystem is available
---   2. io.popen("find ...")
---   3. nil, error message
+-- `find` lists the files and hands them to `stat`, so one command gives every file's name, size and times and no file
+-- is opened for them. A file the caller already knows (opts.known) and that has not changed since is not opened at all.
+
+local util = require("luamemo.util")
 
 local M = {}
 
@@ -46,19 +46,20 @@ end
 --- Is this (relative) path a credential file? Also secret_execute's upload check.
 M.is_secret = _is_secret
 
--- Simple glob/prefix pattern matcher for exclude_patterns.
--- Supports path prefix matches and basic glob patterns.
-local function _glob_match(pattern, path)
-    -- Exact prefix match (e.g. ".git", "vendor/").
-    if path:sub(1, #pattern) == pattern then return true end
-    -- Escape magic chars except * which we handle specially.
-    local esc = pattern:gsub("([%.%+%-%?%^%$%(%)%[%]%{%}|])", "%%%1")
-    -- "**" is parked on a \1 sentinel while single "*" is expanded. Not \0: a
-    -- Lua 5.1 pattern ends at an embedded NUL, so gsub("\0", ".*") matched the
-    -- empty pattern and put ".*" between every char — each exclude became a
-    -- subsequence match (".git" dropped luamemo/sensing/init.lua via g…i…t).
-    esc = esc:gsub("%*%*", "\1"):gsub("%*", "[^/\\]*"):gsub("\1", ".*")
-    return path:match("^" .. esc .. "$") ~= nil or path:match(esc) ~= nil
+-- exclude_patterns as Lua patterns, made once a walk: a relative path that holds one of them, anywhere, is excluded
+-- (".git", "vendor/"; "*": anything within one name, "**": across directories).
+local function _exclude_patterns(excludes)
+    local out = {}
+    for i, pattern in ipairs(excludes) do
+        -- Escape magic chars except * which we handle specially.
+        local esc = pattern:gsub("([%%%.%+%-%?%^%$%(%)%[%]])", "%%%1")
+        -- "**" is parked on a \1 sentinel while single "*" is expanded. Not \0: a
+        -- Lua 5.1 pattern ends at an embedded NUL, so gsub("\0", ".*") matched the
+        -- empty pattern and put ".*" between every char — each exclude became a
+        -- subsequence match (".git" dropped luamemo/sensing/init.lua via g…i…t).
+        out[i] = esc:gsub("%*%*", "\1"):gsub("%*", "[^/\\]*"):gsub("\1", ".*")
+    end
+    return out
 end
 
 local function _is_binary(path)
@@ -77,20 +78,12 @@ local function _is_binary(path)
     return (non_print / #sample) > BINARY_THRESHOLD
 end
 
-local function _file_size(path)
-    local f = io.open(path, "rb")
-    if not f then return 0 end
-    local size = f:seek("end") or 0
-    f:close()
-    return size
-end
-
-local function _is_excluded(rel, entry, excludes)
-    if _is_secret(rel) then return true end
-    for _, pat in ipairs(excludes) do
-        if _glob_match(pat, rel) or _glob_match(pat, entry) then return true end
+-- patterns: _exclude_patterns'
+local function _is_excluded(rel, patterns)
+    for _, pat in ipairs(patterns) do
+        if rel:find(pat) then return true end
     end
-    return false
+    return _is_secret(rel)
 end
 
 -- Resolve the extension-filter mode from opts.extensions.
@@ -102,64 +95,36 @@ local function _resolve_exts(opts)
     return all_mode, exts
 end
 
--- lfs-based recursive walk. Returns list of { path, rel, mtime } tables.
-local function _walk_lfs(lfs, root, opts)
-    local all_mode, exts = _resolve_exts(opts)
-    local max_bytes = opts.max_file_bytes  or DEFAULT_MAX_BYTES
-    local excludes  = opts.exclude_patterns or {}
+-- What `stat` is asked for each file: size, modification time, change time, name. The times to the nanosecond with GNU,
+-- as decimals with BSD (macOS), in whole seconds where `stat -c` knows no decimals (busybox). Found once a process.
+local _stat_cmd
+local function _stat_command()
+    if not _stat_cmd then
+        if util.sh("stat -c %.9Y /"):match("^%d+%.%d+$") then _stat_cmd = "stat -c '%s %.9Y %.9Z %n'"
+        elseif util.sh("stat -c %Y /"):match("^%d+$") then _stat_cmd = "stat -c '%s %Y %Z %n'"
+        else _stat_cmd = "stat -f '%z %Fm %Fc %N'" end
+    end
+    return _stat_cmd
+end
 
-    local stack   = { root }
-    local results = {}
-    local seen    = {}   -- symlink guard
+-- A file changed less than this many seconds before the walk gets no stamp: another write may still land in the same
+-- tick of the file system's clock, with the same size, and the stamp would not show it (git's "racy" rule).
+local SETTLE_S = 2
 
-    while #stack > 0 do
-        local dir  = table.remove(stack)
-        -- lfs.dir returns (iterator, dir_object); the iterator needs the object
-        -- as its state argument — luafilesystem ≥ 1.8 raises "directory
-        -- metatable expected, got nil" when it's dropped.
-        local ok, iter, dir_obj = pcall(lfs.dir, dir)
-        if ok then
-            for entry in iter, dir_obj do
-                if entry ~= "." and entry ~= ".." then
-                    local full = dir .. "/" .. entry
-                    local rel  = full:sub(#root + 2)
-
-                    -- Symlink guard.
-                    local skip = false
-                    if lfs.symlinkattributes then
-                        local sattr = lfs.symlinkattributes(full)
-                        if sattr and sattr.mode == "link" then skip = true end
-                    end
-
-                    if not skip and not _is_excluded(rel, entry, excludes) then
-                        local fat = lfs.attributes(full)
-                        if fat then
-                            if fat.mode == "directory" then
-                                if not seen[full] then
-                                    seen[full] = true
-                                    stack[#stack + 1] = full
-                                end
-                            elseif fat.mode == "file" then
-                                local ext = full:match("%.([^%.]+)$")
-                                if all_mode or (ext and exts[ext]) then
-                                    if fat.size <= max_bytes and not _is_binary(full) then
-                                        results[#results + 1] = {
-                                            path  = full,
-                                            rel   = rel,
-                                            mtime = fat.modification,
-                                        }
-                                    elseif fat.size > max_bytes and opts.warn_fn then
-                                        opts.warn_fn("skipping (too large): " .. rel)
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+-- Directories whose files are all excluded ("node_modules/", ".git", at any depth): `find` does not go into them.
+-- _is_excluded drops the same files; this only saves listing them (a node_modules holds thousands).
+local function _prune_expr(root, excludes)
+    local parts = {}
+    for _, pat in ipairs(excludes) do
+        local dir = pat:gsub("/$", "")
+        if dir ~= "" and not dir:find("[%*%?%[%]\\]") and not dir:find("/$") then
+            -- (-path takes a glob, and its * goes across "/": every directory whose path ends with "vendor", whose files
+            -- all have "vendor/" in theirs)
+            parts[#parts + 1] = "-path " .. util.shell_quote(root:gsub("[%*%?%[%]\\]", "\\%0") .. "/*" .. dir)
         end
     end
-    return results
+    if #parts == 0 then return "" end
+    return "-type d \\( " .. table.concat(parts, " -o ") .. " \\) -prune -o"
 end
 
 -- A file extension is only safe to interpolate into a shell command (find/dir)
@@ -169,13 +134,27 @@ local function _shell_safe_ext(ext)
     return type(ext) == "string" and ext:match("^%w+$") ~= nil
 end
 
--- popen-based walk (Unix find).
-local function _walk_find(root, opts)
-    local all_mode, exts = _resolve_exts(opts)
-    local max_bytes = opts.max_file_bytes  or DEFAULT_MAX_BYTES
-    local excludes  = opts.exclude_patterns or {}
+-- What a command's output ends with, and its exit status: output without it was cut short, or never began. (No file line
+-- looks like it: stat's begin with a digit, and git's names are relative.)
+local DONE = "//done "
 
-    -- In all-files mode emit no -name filter; binary/size checks below gate
+-- The lines of a command started with popen → list, its exit status | nil when DONE never came.
+local function _lines(pipe)
+    local out, status = {}, nil
+    for line in pipe:lines() do
+        local n = line:match("^" .. DONE .. "(%d+)$")
+        if n then status = tonumber(n) else out[#out + 1] = line end
+    end
+    pipe:close()
+    if not status then return nil end
+    return out, status
+end
+
+-- Start listing the files under root (popen) → the pipe, read with _found.
+local function _start_find(root, opts)
+    local all_mode, exts = _resolve_exts(opts)
+
+    -- In all-files mode emit no -name filter; the binary / size checks gate
     -- inclusion. Otherwise build "( -name '*.lua' -o ... )".
     local name_expr = ""
     if not all_mode then
@@ -192,60 +171,89 @@ local function _walk_find(root, opts)
             or  ""
     end
 
-    local cmd = ("find '%s' -type f %s 2>/dev/null"):format(
-        root:gsub("'", "'\\''"), name_expr)
-    local pipe = io.popen(cmd)
-    if not pipe then return nil, "find: io.popen failed" end
+    -- -H: a root that is a link is followed; a link in the tree is not. A name holding a newline is left out: its second
+    -- half would read as a line of its own, and could name any file (through a link in the tree, one outside it).
+    local q = util.shell_quote(root)
+    return io.popen(("if [ -d %s ]; then find -H %s %s -type f ! -path '*\n*' %s -exec %s {} + 2>/dev/null; echo \"%s$?\"; fi")
+        :format(q, q, _prune_expr(root, opts.exclude_patterns or {}), name_expr, _stat_command(), DONE))
+end
 
+-- What _start_find's command listed, without the excluded files → list of { path, rel, size, stamp }, find's exit status
+-- (0, or 1: something could not be read, or was gone before `stat` came to it) | nil, err
+-- started: when the walk began (seconds).
+local function _found(pipe, root, opts, started)
+    local lines, status
+    if pipe then lines, status = _lines(pipe) end
+    if not lines then return nil, "walker: cannot list " .. root .. " (no such directory?)" end
+    if status > 1 then return nil, ("walker: listing %s was cut short (find: exit status %d)"):format(root, status) end
+    local excludes, under = _exclude_patterns(opts.exclude_patterns or {}), root .. "/"
     local results = {}
-    for raw_line in pipe:lines() do
-        local line = raw_line:gsub("\r$", "")
-        local rel = line:sub(#root + 2)
-        local entry = line:match("[^/\\]+$") or ""
-        if not _is_excluded(rel, entry, excludes) then
-            local sz = _file_size(line)
-            if sz <= max_bytes and not _is_binary(line) then
-                results[#results + 1] = { path = line, rel = rel, mtime = nil }
-            elseif sz > max_bytes and opts.warn_fn then
-                opts.warn_fn("skipping (too large): " .. rel)
+    for _, line in ipairs(lines) do
+        local size, mtime, ctime, path = line:match("^(%d+) (%S+) (%S+) (.+)$")
+        if path and path:sub(1, #under) == under then
+            local rel = path:sub(#under + 1)
+            if not _is_excluded(rel, excludes) then
+                local settled = started - (tonumber(ctime) or started) >= SETTLE_S
+                results[#results + 1] = { path = path, rel = rel, size = tonumber(size),
+                                          stamp = settled and (size .. " " .. mtime .. " " .. ctime) or nil }
             end
         end
     end
-    pipe:close()
-    return results
+    return results, status
+end
+
+-- Does the listing lack a file the caller knows?
+local function _lacks_known(files, known)
+    local there = {}
+    for _, f in ipairs(files) do there[f.rel] = true end
+    for rel in pairs(known) do if not there[rel] then return true end end
+    return false
 end
 
 local function _norm(root)
-    return root:gsub("[/\\]+$", "")
+    return (root:gsub("[/\\]+$", ""))
+end
+
+-- Is root in a git work tree, as far as the file system says (a `.git` in it or above it, one we may not read too)?
+local function _has_git(root)
+    local dir = util.canonical(root)
+    while dir do
+        -- (no util.exists_path: that is a process per directory, at every read of a map without git)
+        -- "/.": the name is looked up, and only a directory opened: opening a FIFO would wait for ever.
+        local f, _, code = io.open(dir .. "/.git/.", "r")
+        if f then f:close() end
+        if f or code ~= 2 then return true end   -- 2: ENOENT
+        dir = dir ~= "/" and dir:match("^(.*)/[^/]*$") or nil
+    end
+    return false
 end
 
 -- The files git treats as part of the project under root: tracked + untracked
 -- files that are not gitignored (global excludes included), as rel paths.
--- Returns nil — the caller then keeps the plain walk — when git is unavailable,
--- root is not inside a git work tree, or root itself is gitignored (the caller
--- explicitly chose ignored content, e.g. a scratch dir; filtering would empty it).
-local function _git_visible(root)
-    local q = require("luamemo.util").shell_quote(root)
-    local null = "2>/dev/null"
-    local function first_line(args)
-        local p = io.popen(("git -C %s %s %s"):format(q, args, null))
-        if not p then return nil end
-        local line = p:read("*l")
-        p:close()
-        return line
-    end
-    if first_line("rev-parse --is-inside-work-tree") ~= "true" then return nil end
-    if first_line("check-ignore .") == "." then return nil end
+-- _start_git starts the command (popen), _git_visible reads it → the set, or nil
+-- — the caller then keeps the plain walk — when root is not inside a git work
+-- tree, or root itself is gitignored (the caller explicitly chose ignored
+-- content, e.g. a scratch dir; filtering would empty it) | nil, err when root is
+-- in a work tree and git cannot list it (no git, another owner's repository, a
+-- damaged index): the plain walk would take in what git ignores.
+local ROOT_IGNORED = 200   -- (not an exit status of git's)
+local function _start_git(root)
+    local git = "git -C " .. util.shell_quote(root)
+    return io.popen(("if %s check-ignore -q . 2>/dev/null; then echo \"%s%d\"; else %s -c core.quotepath=off ls-files "
+        .. "--cached --others --exclude-standard 2>/dev/null; echo \"%s$?\"; fi"):format(git, DONE, ROOT_IGNORED, git, DONE))
+end
 
-    local pipe = io.popen(("git -C %s -c core.quotepath=off ls-files --cached --others --exclude-standard %s")
-        :format(q, null))
-    if not pipe then return nil end
-    local set = {}
-    for line in pipe:lines() do
-        local rel = line:gsub("\r$", "")
-        set[rel] = true
+local function _git_visible(pipe, root)
+    local lines, status
+    if pipe then lines, status = _lines(pipe) end
+    if status == ROOT_IGNORED then return nil end
+    if status ~= 0 then
+        if not _has_git(root) then return nil end
+        return nil, "walker: git cannot list " .. root .. ", so the files it ignores can't be left out (`git status` there "
+            .. "says why; `memo index … --no-gitignore` takes them all in)"
     end
-    pipe:close()
+    local set = {}
+    for _, rel in ipairs(lines) do set[rel] = true end
     return set
 end
 
@@ -255,10 +263,9 @@ end
 local function _filter_gitignored(files, visible)
     local kept = {}
     for _, f in ipairs(files) do
-        local rel = f.rel:gsub("\\", "/")
-        local keep = visible[rel]
+        local keep = visible[f.rel]
         if not keep then
-            local dir = rel:match("^(.*)/[^/]*$")
+            local dir = f.rel:match("^(.*)/[^/]*$")
             while dir and not keep do
                 keep = visible[dir]
                 dir = dir:match("^(.*)/[^/]*$")
@@ -269,20 +276,18 @@ local function _filter_gitignored(files, visible)
     return kept
 end
 
--- Raw filesystem walk (lfs → find), before gitignore filtering.
-local function _walk_fs(root, opts)
-    local lfs_ok, lfs = pcall(require, "lfs")
-    if lfs_ok and lfs and lfs.dir then
-        return _walk_lfs(lfs, root, opts)
-    end
-    local res, find_err = _walk_find(root, opts)
-    if res then return res end
-    return nil, "walker: " .. tostring(find_err)
-end
-
 -- Public API
--- walk(root, opts) → list of { path, rel, mtime }, or nil, err
+-- walk(root, opts) → list of { path, rel, size, stamp, unchanged }, nil, info | nil, err (root is no directory, the
+-- listing did not run to its end — a short list would make the caller drop the files missing from it — or git, in a
+-- git work tree, can't say what it ignores)
+--   stamp     = the file's size and times as one string: the same stamp, the same content. nil when the file changed
+--               too recently to tell (SETTLE_S): compare its content.
+--   unchanged = true when opts.known holds this very stamp for the file
+--   info      = { by_git = was git's list used, binaries = { [rel] = stamp } the files left out as binary }
 -- opts:
+--   known            = { [rel] = stamp | false } (from an earlier walk: such a file is not opened; false: known, its
+--                       content to be compared)
+--   binaries         = { [rel] = stamp }        (an earlier walk's info.binaries: left out again without being opened)
 --   extensions       = { lua=true, ... } | "*"  (default: { lua=true };
 --                       "*" = every non-binary text file, no extension filter,
 --                       including extensionless files like Makefile/Dockerfile)
@@ -290,20 +295,48 @@ end
 --   exclude_patterns = { "pattern", ... }       (matched against rel path and basename)
 --   respect_gitignore = bool                    (default true: inside a git work tree,
 --                       skip files git ignores; tracked files are always kept)
+--   needs_git         = bool                    (an error when root is no longer in a git work tree: without git's
+--                       list the files it ignored would come in)
 --   warn_fn          = function(msg)            (called for skipped files)
 -- Credential files (.env, .luamemorc, *.pem, id_rsa, .ssh/, …) are always skipped.
 function M.walk(root, opts)
     opts = opts or {}
     root = _norm(root)
 
-    local files, err = _walk_fs(root, opts)
-    if files and opts.respect_gitignore ~= false then
-        local visible = _git_visible(root)
-        if visible then files = _filter_gitignored(files, visible) end
+    -- Both commands are started before either is read: they run at the same time.
+    local known = opts.known or {}
+    local started = util.now_us() / 1e6
+    local asks_git = opts.respect_gitignore ~= false
+    local git  = asks_git and _start_git(root) or nil
+    local find = _start_find(root, opts)
+    local files, status = _found(find, root, opts, started)
+    local visible, git_err
+    if asks_git then visible, git_err = _git_visible(git, root) end
+    if files and status == 1 and _lacks_known(files, known) then
+        -- Deleted, or on a part of the list that was lost (a `stat` that was killed)? A second listing tells.
+        files, status = _found(_start_find(root, opts), root, opts, started)
     end
-    return files, err
-end
+    if not files then return nil, status end
+    if git_err then return nil, git_err end
+    if opts.needs_git and not visible then return nil, "walker: git cannot list " .. root .. " any more" end
+    if visible then files = _filter_gitignored(files, visible) end
 
-M.is_secret = _is_secret
+    -- Only what is left, and not known from before, is opened.
+    local max_bytes, kept = opts.max_file_bytes or DEFAULT_MAX_BYTES, {}
+    local was_binary, binaries = opts.binaries or {}, {}
+    for _, f in ipairs(files) do
+        f.unchanged = f.stamp ~= nil and known[f.rel] == f.stamp
+        if f.size > max_bytes then
+            if opts.warn_fn then opts.warn_fn("skipping (too large): " .. f.rel) end
+        elseif f.unchanged then
+            kept[#kept + 1] = f
+        elseif (f.stamp and was_binary[f.rel] == f.stamp) or _is_binary(f.path) then
+            binaries[f.rel] = f.stamp
+        else
+            kept[#kept + 1] = f
+        end
+    end
+    return kept, nil, { by_git = visible ~= nil, binaries = binaries }
+end
 
 return M
