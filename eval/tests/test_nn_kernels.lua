@@ -36,8 +36,8 @@ assert(os.execute(("rm -rf %s && mkdir -p %s"):format(q(base), q(base))))
 local NT = require("eval.nn.nn_test")
 local NAT = NT.native(base)
 local lib_path, have_cc, built_out, built, K, N = NAT.path, NAT.have_cc, NAT.out, NAT.built, NAT.K, NAT.N
--- and built --portable (the baseline: the generic vector code another CPU runs — arm64, a CPU without AVX2), compared
--- with the twin too, so this CPU's run checks the code it does not run itself
+-- and built --portable (the baseline: on x86-64 the generic vector code a CPU without AVX2 runs, on arm64 NEON without
+-- the dot product), compared with the twin too, so this CPU's run checks code it does not run itself
 local NP
 if built then
     local out, code = H.sh(("XDG_DATA_HOME=%s bash nnkern/build.sh --portable 2>&1"):format(q(base .. "/portable")))
@@ -1975,6 +1975,45 @@ section("operations: the twin and the library agree bit for bit", function()
     for _, lib in ipairs(LIBS) do if not trace_kept(lib[2]) then kept_bad[#kept_bad + 1] = "native" .. lib[1] end end
     check("attention: a call without kq and kp leaves the previous call's buffers alone (the twin, both builds)",
         #kept_bad == 0, table.concat(kept_bad, ", "))
+    -- A NaN with a payload (sign set, low bit set) in K: every score of its position is the one NaN luamemo writes
+    -- (0x7fc00000: kq reaches Lua, which must never read another as a float), the other positions' scores numbers, the
+    -- twin's bits; F32 and F16 caches of 50 positions, heads of 8 to 80 values (the lanes of 16 positions, their part of
+    -- 64 values and the dots one at a time), 1, 3, 4 and 17 rows, every row seeing every position
+    local kbad, kruns = {}, 0
+    for _, kv in ipairs({ "f32", "f16" }) do
+        for _, hd in ipairs({ 8, 18, 32, 64, 72, 80 }) do
+            for _, n in ipairs({ 1, 3, 4, 17 }) do
+                local at = 50 - 1 - (kruns * 7) % 50
+                local nval = kernels.kv_bytes("f32", 64, 1, hd) / 4
+                for i = 0, 2 * nval - 1 do vals[i] = normal() end
+                for i = 0, n * hd - 1 do Q[i] = normal() end
+                local Kc, Vc = vals, vals + nval
+                if kv == "f16" then
+                    K.quant("f16", Kc, 1, nval, Kh); K.quant("f16", Vc, 1, nval, Vh)
+                    Kc, Vc = Kh, Vh
+                    ffi.cast("uint16_t *", Kc)[at * hd + hd - 1] = 0xfe01
+                else
+                    ffi.cast("uint32_t *", Kc)[at * hd + hd - 1] = 0xffc00001
+                end
+                K.attention(kv, false, Q, n, 1, 1, hd, Kc, Vc, 64, 50, 64, 1, Sa, qa, nil, Aa)
+                for _, lib in ipairs(LIBS) do
+                    lib[2].attention(kv, false, Q, n, 1, 1, hd, Kc, Vc, 64, 50, 64, 1, Sb, qb, nil, Ab)
+                    local ok = true
+                    for r = 0, n - 1 do
+                        ok = ok and same_floats(qa + r * 64, qb + r * 64, 50)
+                        for j = 0, 49 do
+                            local u = ffi.cast("uint32_t *", qb)[r * 64 + j]
+                            if j == at then ok = ok and u == 0x7fc00000 else ok = ok and not is_nan(qb, r * 64 + j) end
+                        end
+                    end
+                    if not ok then kbad[#kbad + 1] = ("%s hd %d, %d rows%s"):format(kv, hd, n, lib[1]) end
+                end
+                kruns = kruns + 1
+            end
+        end
+    end
+    check(("attention: a NaN with a payload in K gives its position's scores the one NaN 0x7fc00000, the twin's bits "
+        .. "(%d runs, both builds)"):format(kruns), kruns == 48 and #kbad == 0, table.concat(kbad, "; "))
     -- store_v: rows of 1–40 positions, 1–200 channels, into a cache of 600 positions (3 blocks) from positions that
     -- cross the blocks' boundaries (240 … 279, 500 … 539 among them), halves and floats, every kind of bit pattern
     -- (NaN payloads, infinities, subnormals, both zeros); both builds

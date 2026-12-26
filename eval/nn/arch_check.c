@@ -6,7 +6,8 @@
  * x86-64). The 1- and 3-thread outputs are compared here, a difference printed as THREADS-DIFFER and exit 1.
  *   arch_check            the kernels (conversions, special values through the row conversions, dequantisations,
  *                         every linear type at 1–40 rows, the graph ops,
- *                         attention over each kind of cache (NN_KV_*) of 50, 302 and 600 positions for 1–40 rows)
+ *                         attention and its scores over each kind of cache (NN_KV_*) of 50, 302 and 600 positions for
+ *                         1–40 rows)
  *   arch_check --all-f16  every float bit pattern through nn_quant_f16 and nn_quant_f16f (their vector paths: F16C,
  *                         NEON's fcvtn)
  *   arch_check --isa      "built 0x.. cpu 0x..": nn_isa_built and nn_isa_cpu, the answer kernels.lua loads by; only
@@ -70,17 +71,20 @@ static void quant(const char *v, const float *x, int rows, int n, void *out) {
     else { fprintf(stderr, "arch_check: no conversion to %s\n", v); exit(2); }
 }
 
-/* every linear type: two row lengths (a tail for the float types), 1–40 rows (a step, the tiles, the outer product,
+/* every linear type: three shapes (a tail for the float types), 1–40 rows (a step, the tiles, the outer product,
  * the K-quant tiles from 8), with and without a bias; and the input conversion it reads */
 static void linear_cases(void) {
     static const int ROWS[] = { 1, 2, 3, 5, 8, 17, 40 };
     for (int c = 0; c < N_LIN_TYPES; c++) {
         const struct lin_type *L = &LIN_TYPES[c];
         const int blk = val_type(L->wtype)->block;
-        const int dins[] = { blk == 1 ? 100 : blk * 3, blk == 1 ? 576 : blk * 6 };
-        for (int di = 0; di < 2; di++)
+        /* { row length, outputs }; the last: rows past a chunk of blocks (nnkern.c unpacks 8 of 256 values, 32 of 32, and
+         * carries its accumulators over) and outputs that end in part of a tile of 16 */
+        const int shapes[][2] = { { blk == 1 ? 100 : blk * 3, 48 }, { blk == 1 ? 576 : blk * 6, 48 },
+                                  { blk == 256 ? 9 * 256 : 33 * 32, L->gran == 8 ? 24 : 17 } };
+        for (size_t si = 0; si < sizeof shapes / sizeof shapes[0]; si++)
             for (size_t ri = 0; ri < sizeof ROWS / sizeof ROWS[0]; ri++) {
-                const int rows = ROWS[ri], d_in = dins[di], d_out = 48;
+                const int rows = ROWS[ri], d_in = shapes[si][0], d_out = shapes[si][1];
                 if (rows < L->min_rows) continue;
                 uint8_t *W = zalloc(val_bytes(L->wtype, (size_t)d_in * d_out));
                 fill_w(L->wtype, W, d_in * d_out);
@@ -195,6 +199,21 @@ static void graph_ops(void) {
     nn_threads(1); nn_swiglu(x, y, rows, n, o1);
     nn_threads(3); nn_swiglu(x, y, rows, n, o3);
     line("swiglu", "40x576", fnv(o1, bytes), fnv(o3, bytes));
+    /* the exponential over every sign, exponent and top 7 bits of a float (NaN and infinity too), then finely where it
+     * neither vanishes nor overflows; times 1, so the outputs are x / (1 + e^−x) itself */
+    enum { SWEEP = 1 << 16 };
+    float *g = zalloc(SWEEP * 4), *u = zalloc(SWEEP * 4), *e1 = zalloc(SWEEP * 4), *e3 = zalloc(SWEEP * 4);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < SWEEP; i++) {
+            const uint32_t bits = ((uint32_t)i << 16) | (uint32_t)(i * 40503u & 0xffffu);
+            if (pass == 0) memcpy(g + i, &bits, 4); else g[i] = ((float)i - 32768.0f) * (1.0f / 256.0f);
+            u[i] = 1.0f;
+        }
+        nn_threads(1); nn_swiglu(g, u, 1, SWEEP, e1);
+        nn_threads(3); nn_swiglu(g, u, 1, SWEEP, e3);
+        line("swiglu", pass ? "-128..128" : "every_exponent", fnv(e1, SWEEP * 4), fnv(e3, SWEEP * 4));
+    }
+    free(g); free(u); free(e1); free(e3);
     memcpy(o1, x, bytes);
     memcpy(o3, x, bytes);
     nn_threads(1); nn_add(o1, y, rows * n);
@@ -226,11 +245,17 @@ static void graph_ops(void) {
 }
 
 static void attention_cases(void) {
-    const int nh = 6, group = 3, nkv = nh / group, hd = 64;
+    const int nh = 6, group = 3, nkv = nh / group;
     static const int NPOS[] = { 50, 302, 600 }, NS[] = { 1, 4, 17, 40 };
-    static const char *const KIND[] = { "f32", "f16", "q8_0" };   /* (by NN_KV_*) */
-    for (int kind = NN_KV_F32; kind <= NN_KV_Q8_0; kind++)
+    static const struct { const char *name; int kind, hd; } CASES[] = {
+        { "f32", NN_KV_F32, 64 }, { "f16", NN_KV_F16, 64 }, { "q8_0", NN_KV_Q8_0, 64 },
+        { "f32_h32", NN_KV_F32, 32 },   /* (MiniLM's) */
+        { "f32_h80", NN_KV_F32, 80 },   /* (64 values as lanes, 16 one by one) */
+    };
+    for (size_t ci = 0; ci < sizeof CASES / sizeof CASES[0]; ci++)
         for (size_t pi = 0; pi < sizeof NPOS / sizeof NPOS[0]; pi++) {
+            const char *const cname = CASES[ci].name;
+            const int kind = CASES[ci].kind, hd = CASES[ci].hd;
             const int npos = NPOS[pi], npad = (npos + 255) / 256 * 256, ctx = npad, es = kind == NN_KV_F32 ? 4 : 2;
             const int W = nkv * hd;
             float *kv = zalloc((size_t)ctx * W * 4);
@@ -243,7 +268,7 @@ static void attention_cases(void) {
             nn_store_v(kind, kv, npos, W, Vc, 0);
             char ps[16], name[32];
             snprintf(ps, sizeof ps, "%d", npos);
-            snprintf(name, sizeof name, "store_v_%s", KIND[kind]);
+            snprintf(name, sizeof name, "store_v_%s", cname);
             line(name, ps, fnv(Vc, (size_t)ctx * W * es), fnv(Vc, (size_t)ctx * W * es));
             float *S = zalloc((size_t)NN_ATTN_SLOTS * NN_ATTN_BLOCK * (npad + hd) * 4);
             /* causal (a language model's mask) and not (BERT's: every row sees all npos positions) */
@@ -252,19 +277,26 @@ static void attention_cases(void) {
                     const int n = NS[ni];
                     float *Q = zalloc((size_t)n * nh * hd * 4), *A1 = zalloc((size_t)n * nh * hd * 4),
                           *A3 = zalloc((size_t)n * nh * hd * 4);
+                    /* (the scores too: a last bit of K · q rarely shows in an output, softmax rounds it away) */
+                    const size_t sb = (size_t)n * nh * npad * 4;
+                    float *S1 = zalloc(sb), *S3 = zalloc(sb);
                     for (int i = 0; i < n * nh * hd; i++) Q[i] = frand();
                     struct nn_attn at = { .kv = kind, .causal = causal, .Q = Q, .n = n, .nh = nh, .group = group, .hd = hd,
-                                          .Kc = Kc, .Vc = Vc, .npos = npos, .npad = npad, .scale = 0.125f, .S = S, .A = A1 };
+                                          .Kc = Kc, .Vc = Vc, .npos = npos, .npad = npad, .scale = 0.125f, .S = S,
+                                          .kq = S1, .A = A1 };
                     nn_threads(1);
                     nn_attention(&at);
                     at.A = A3;
+                    at.kq = S3;
                     nn_threads(3);
                     nn_attention(&at);
                     char shape[64];
                     snprintf(shape, sizeof shape, "n%d_pos%d", n, npos);
-                    snprintf(name, sizeof name, causal ? "attention_%s" : "attention_all_%s", KIND[kind]);
+                    snprintf(name, sizeof name, causal ? "attention_%s" : "attention_all_%s", cname);
                     line(name, shape, fnv(A1, (size_t)n * nh * hd * 4), fnv(A3, (size_t)n * nh * hd * 4));
-                    free(Q); free(A1); free(A3);
+                    snprintf(name, sizeof name, causal ? "scores_%s" : "scores_all_%s", cname);
+                    line(name, shape, fnv(S1, sb), fnv(S3, sb));
+                    free(Q); free(A1); free(A3); free(S1); free(S3);
                 }
             free(kv); free(Kc); free(Vc); free(S);
         }

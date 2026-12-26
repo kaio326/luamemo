@@ -584,8 +584,8 @@ static void check_fwht(void) {
  * cache), and V transposed in blocks of NN_KV_BLOCK positions (nnkern.h: the same values as ggml's V, at the block
  * index). Every output, every score and every probability, bit for bit, on each kind of cache (NN_KV_*: F32; F16; K
  * Q8_0 with V F16, both sides' K quantised by their own quantiser as llama.cpp's set_rows and llama.lua write it); hd
- * 64, 128, 80, 72 (not a multiple of 16) and 18 (not of 4: tinyBLAS declines V·p), for a Q8_0 K multiples of 32: 32,
- * 64, 96, 128 and 256; ctx 600, 512, 302, 300 and 50 (npad not a multiple
+ * 64, 128, 80, 72 (not a multiple of 16), 18 (not of 4: tinyBLAS declines V·p) and 32 (MiniLM's), for a Q8_0 K
+ * multiples of 32: 32, 64, 96, 128, 192 and 256; ctx 600, 512, 302, 300 and 50 (npad not a multiple
  * of 64, and at 302 and 50 not of 4: tinyBLAS declines K·q, and at 302 the F32 step's last 2 positions — ggml's fused
  * tail — lie in V's second block); npos across 64, 256, 512 (V's blocks) and ctx; n 1, 2, 5, 16, 17,
  * 33 and 40 (blocks of NN_ATTN_BLOCK rows, whole and not), and without the causal mask also n = npos (every position
@@ -671,7 +671,7 @@ static void count_row(struct count *c, const float *ours, const struct ggml_tens
 }
 
 static void check_attention(void) {
-    const int hds[2][5] = { { 64, 128, 80, 72, 18 }, { 64, 32, 96, 128, 256 } };   /* (the second: K Q8_0) */
+    const int hds[2][6] = { { 64, 128, 80, 72, 18, 32 }, { 64, 32, 96, 128, 256, 192 } };   /* (the second: K Q8_0) */
     const int ctxs[] = { 600, 512, 302, 300, 50 }, rows[] = { 1, 2, 5, 16, 17, 33, 40 };
     const char *names[3] = { "f32", "f16", "K q8_0" };
     const int nposs[] = { 1, 2, 15, 50, 63, 64, 65, 127, 128, 200, 255, 256, 257, 299, 300, 301, 302, 383, 511, 512,
@@ -679,7 +679,7 @@ static void check_attention(void) {
     int runs = 0;
     for (int kind = NN_KV_F32; kind <= NN_KV_Q8_0; kind++) {
         struct count outputs = { 0, 0 }, scores = { 0, 0 }, probs = { 0, 0 };
-        for (int hi = 0; hi < 5; hi++)
+        for (int hi = 0; hi < (int)(sizeof hds[0] / sizeof hds[0][0]); hi++)
             for (int ci = 0; ci < (int)(sizeof ctxs / sizeof ctxs[0]); ci++) {
                 const int hd = hds[kind == NN_KV_Q8_0][hi], ctx = ctxs[ci];
                 struct attn a = attn_cache(kind, hd, ctx, 1 + (hi + ci) % 3);
