@@ -4,6 +4,7 @@
 --
 --   require("eval.nn.bpe_corpus").texts(repo) → { text, … }   (repo: the checkout's root)
 --   .vocab_gguf(v) → an eval/nn/gguf_write spec of a vocabulary-only GGUF (v: eval/fixtures/bpe/vocab.json's table)
+--   .byte_vocab(markers, bytes[, size]) → tokens, types, id_of_byte: a small vocabulary for it, a token per byte
 --
 -- 1. The WordPiece corpus's texts (eval/fixtures/wordpiece/corpus.jsonl: English, Portuguese, CJK, emoji, code,
 --    every class of code point, controls). 2. Edges written by hand: whitespace runs of every kind, contractions,
@@ -86,6 +87,21 @@ function M.vocab_gguf(v)
     end
     for _, e in ipairs(v.kv or {}) do kv[#kv + 1] = e end
     return { kv = kv }
+end
+
+-- A small vocabulary to write by hand: `markers` (control tokens), then a token for each different byte of `bytes`, so
+-- a character of several bytes is several tokens, then fillers up to `size` tokens (nil: none) → tokens, their types
+-- (vocab_gguf's), and each byte's id.
+function M.byte_vocab(markers, bytes, size)
+    local symbols = require("luamemo.nn.bpe")._byte_symbols
+    local tokens, types, id_of = {}, {}, {}
+    local function add(text, ty) tokens[#tokens + 1], types[#types + 1] = text, ty; return #tokens - 1 end
+    for _, m in ipairs(markers) do add(m, 3) end
+    for b in bytes:gmatch(".") do
+        if not id_of[b] then id_of[b] = add(symbols(b), 1) end
+    end
+    while #tokens < (size or 0) do add("filler" .. #tokens, 1) end
+    return tokens, types, id_of
 end
 
 function M.texts(repo)

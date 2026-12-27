@@ -224,6 +224,17 @@ section("a broken file gives nil and a reason", function()
     refused("a pre-tokenizer not checked against llama.cpp", { pre = "llama3", tokens = base_toks }, "llama3")
     refused("an empty vocabulary", { tokens = {} }, "empty")
     refused("a token twice", { tokens = { "a", "b", "a" } }, "token 2 repeats token 0")
+    refused("a token text over MAX_TOKEN_TEXT", { tokens = { "a", ("x"):rep(bpe.MAX_TOKEN_TEXT + 1) } },
+            "token 1 is 513 bytes of text %(at most 512%)")
+    -- (a space and a stray byte stand for no byte: the piece holds the whole text once for each of them)
+    local longest = {}
+    for i, c in ipairs({ "x", " ", "\x80" }) do
+        local t = bpe.from_gguf(open_spec(vocab({ tokens = { "a", c:rep(bpe.MAX_TOKEN_TEXT) } })))
+        longest[i] = t and #t:piece(1) or -1
+    end
+    check("… one that long exactly is read, and its piece is at most 280 KB whatever it is made of", longest[1] == 512
+        and longest[2] > 200000 and longest[2] < 280000 and longest[3] > 200000 and longest[3] < 280000,
+        table.concat(longest, " "))
     refused("types of another length", { tokens = base_toks, types = { 1 } }, "1 token types for 2")
     refused("a BOS id outside the vocabulary", { tokens = base_toks, kv = { { "tokenizer.ggml.bos_token_id", "u32", 2 } } },
             "not a token id")

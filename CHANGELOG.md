@@ -265,6 +265,13 @@ shared helpers, are development tooling.
   `eval/nn/speed_bench.lua` (speed, CPU and memory against llama.cpp, or before and after a change), `eval/nn/arch_check.sh` (the same bits on x86-64 and emulated arm64, and how far
   arm64's fast path is from them), `eval/nn/quality_check.lua` (that distance on real models) and
   `eval/nn/pool_check.sh` (the threads), with two CI jobs, `arch-check` and `speed-arm`.
+- **Added (development): luamemo's own engine writes answers (plan Phase 8.1).** `luamemo.nn.generate` is its token
+  loop: a prompt in, the text out, and why it ended (the model finished, the token limit, a full context, a time limit,
+  or the caller, who sees every token as it comes). On three SmolLM2 files, a short and a 2,750-token prompt each, its
+  answers of up to 200 tokens are byte for byte what llama.cpp writes on x86-64 with flash attention off. A model file
+  whose tokenizer and weights hold different numbers of tokens, or with a token of more than 512 bytes of text, is
+  refused with a reason. A time limit ends it within one token, or inside a long prompt
+  within one layer's work: up to about 0.1 s late with SmolLM2 360M on one core. Nothing in luamemo uses it yet.
 - **Added (development): a small classifier on frozen vectors, `luamemo.nn.head`.** Multinomial logistic regression
   trained in pure Lua (soft targets, a temperature fitted on held-out data, nothing allocated per training step); its
   saved weights carry the embedding space they were trained in and are refused in any other. Nothing in luamemo uses it

@@ -117,18 +117,14 @@ local function out(label, v, fmt) io.write(("@@ %s " .. (fmt or "%.3f") .. "\n")
 
 function M.gen_speed(m, ids, n)
     local nv = m.vocab_size
-    local function argmax(p)
-        local best, bi = p[0], 0
-        for i = 1, nv - 1 do local v = p[i]; if v > best then best, bi = v, i end end
-        return bi
-    end
+    local greedy = require("luamemo.nn.generate").greedy
     m:prompt({ ids[1] }, { logits = "last" }); m:reset()   -- computed once before the timer
     local gen = {}
     local c0, t0 = cpu_ms(), now_ms()
     local logits = m:prompt(ids, { logits = "last" })
     local t1, c1 = now_ms(), cpu_ms()
     for i = 1, n do
-        gen[i] = argmax(logits)
+        gen[i] = greedy(logits, nv)
         logits = m:step(gen[i])
     end
     local t2, c2 = now_ms(), cpu_ms()

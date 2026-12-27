@@ -192,6 +192,7 @@ build = {
         ["luamemo.nn.bert_unicode"]            = "luamemo/nn/bert_unicode.lua",
         ["luamemo.nn.bpe"]                     = "luamemo/nn/bpe.lua",
         ["luamemo.nn.bpe_unicode"]             = "luamemo/nn/bpe_unicode.lua",
+        ["luamemo.nn.generate"]                = "luamemo/nn/generate.lua",
         ["luamemo.nn.gguf"]                    = "luamemo/nn/gguf.lua",
         ["luamemo.nn.head"]                    = "luamemo/nn/head.lua",
         ["luamemo.nn.kernels"]                 = "luamemo/nn/kernels.lua",

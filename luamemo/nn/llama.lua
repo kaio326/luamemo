@@ -16,6 +16,8 @@
 --                    ids (a list of token ids) are computed together from position m.pos on, as llama.cpp computes a
 --                    prompt: in chunks of M.UBATCH tokens (its n_ubatch), each at once. "all" is for checking against
 --                    llama.cpp's every-row logits; it holds #ids × vocab floats
+--                    opts.cut: a function asked before every layer of every chunk; true ends the call there, which then
+--                    gives nil and leaves m.pos where it was before the call (a time box: luamemo.nn.generate)
 --   m:step(token)  → float * to m.vocab_size logits (the same buffer as prompt's "last"): one token, generation's path
 --                    (= m:prompt({ token }))
 --                    A token outside the vocabulary, or more tokens than the context has left, is an error, raised
@@ -285,8 +287,9 @@ end
 
 -- The graph for ids[i0 .. i0 + n − 1] at positions self.pos …: out says which rows' logits are wanted — "last" (into
 -- self.logits), "all" (into dst, n rows of vocab floats) or "none" (a prompt's chunk before its last: only the cache
--- is needed, so the last layer stops after attention).
-function Model:_forward(ids, i0, n, out, dst)
+-- is needed, so the last layer stops after attention). → the logits (nil for "none"), and true when `cut` ended it: the
+-- position is then as it was, and what was written to the cache is past it.
+function Model:_forward(ids, i0, n, out, dst, cut)
     local c, k, tr = self.c, self.k, self.trace
     self:_rows(n)
     local pos = self.pos
@@ -296,6 +299,7 @@ function Model:_forward(ids, i0, n, out, dst)
     if tr then tr("embd", nil, x, n, d) end
     local rows, last = n, c.n_layer - 1
     for li = 0, last do
+        if cut and cut() then return nil, true end
         local l = self.L[li]
         k.rms_norm(x, n, d, c.eps, l.n1, h)
         if tr then tr("attn_norm", li, h, n, d) end
@@ -357,11 +361,12 @@ function Model:prompt(ids, opts)
         end
         all = self.all
     end
-    local i = 1
+    local i, start, cut = 1, self.pos, opts and opts.cut
     while i <= n do
         local rows = min(M.UBATCH, n - i + 1)
         local out = want == "all" and "all" or (i + rows > n and "last" or "none")
-        self:_forward(ids, i, rows, out, all and all + (i - 1) * self.vocab_size)
+        local _, ended = self:_forward(ids, i, rows, out, all and all + (i - 1) * self.vocab_size, cut)
+        if ended then self.pos = start; return nil end   -- (the chunks before it do not count either)
         i = i + rows
     end
     return all or self.logits

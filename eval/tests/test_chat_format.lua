@@ -202,12 +202,12 @@ local bpe = require("luamemo.nn.bpe")
 -- A ChatML vocabulary: the three markers (types from `types`, control by default), then a token for every printable
 -- ASCII byte and the line break. kv: more metadata keys → tok, g
 local function chatml_vocab(kv, types)
-    local tokens = { "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|unused|>" }
-    local tt = types or { 3, 3, 3, 3 }
-    for b = 32, 126 do tokens[#tokens + 1] = bpe._byte_symbols(string.char(b)) end
-    tokens[#tokens + 1] = bpe._byte_symbols("\n")
-    for i = #tt + 1, #tokens do tt[i] = 1 end
-    local g = H.gguf_open(require("eval.nn.bpe_corpus").vocab_gguf({ tokens = tokens, token_type = tt, kv = kv }))
+    local corpus, bytes = require("eval.nn.bpe_corpus"), {}
+    for b = 32, 126 do bytes[#bytes + 1] = string.char(b) end
+    local tokens, tt = corpus.byte_vocab({ "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|unused|>" },
+        table.concat(bytes) .. "\n")
+    for i, ty in ipairs(types or {}) do tt[i] = ty end
+    local g = H.gguf_open(corpus.vocab_gguf({ tokens = tokens, token_type = tt, kv = kv }))
     return assert(bpe.from_gguf(g)), g
 end
 local function ids_of(set)

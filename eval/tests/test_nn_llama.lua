@@ -18,6 +18,7 @@
 --     attention scale or the default epsilon is far from the engine (so the engine takes them from the file)
 --   * every constant comes from the file's metadata, or llama.cpp's default when the file has none
 --   * llama.cpp's rule for the repacked Q4_K kernel: a matmul weight with a multiple of 8 rows; never token_embd
+--   * a prompt cut short (opts.cut) at any layer of any chunk: nil, the position as before, the next results unchanged
 --   * the context: exactly ctx steps run, one more is a clean error; reset starts again at position 0; its size never
 --     changes a bit of the results
 --   * what the engine does not compute is refused by name: another architecture, rope scaling, rope_freqs, experts,
@@ -712,6 +713,28 @@ section("a prompt's refusals: errors that change nothing", function()
     check("a prompt that fills the context exactly", m.pos == 6)
     fresh:prompt({ 1, 2, 3, 4 })
     check("after a refusal the run goes on as if it had not been asked", same_bits(after, bits_of(fresh:prompt({ 5, 6 }), 19)))
+end)
+
+section("a prompt cut short (opts.cut, a time box): nil, and the run is where it was", function()
+    local m = assert(open_model(A_path, { kernels = K }))
+    H.with(llama, "UBATCH", 3, function()   -- (eight tokens: three chunks)
+        local whole, asked = assert(open_model(A_path, { kernels = K })), 0
+        whole:prompt({ 1, 2 })
+        local want = bits_of(whole:prompt({ 3, 4, 5, 6, 7, 8, 9, 10 }, { cut = function() asked = asked + 1; return false end }), 19)
+        local total = 3 * m.c.n_layer
+        check("cut is asked before every layer of every chunk", asked == total, asked)
+        m:prompt({ 1, 2 })
+        local bad = {}
+        for at = 1, total do
+            local n = 0
+            local r = m:prompt({ 11, 12, 13, 14, 15, 16, 17, 18 }, { cut = function() n = n + 1; return n == at end })
+            if r ~= nil or m.pos ~= 2 or n ~= at then bad[#bad + 1] = at end
+        end
+        check("cut at any of them: no logits, nothing more asked, the position as before the call", #bad == 0,
+            table.concat(bad, ", "))
+        check("… and the next prompt gives the bits it gives without the cut ones",
+            same_bits(want, bits_of(m:prompt({ 3, 4, 5, 6, 7, 8, 9, 10 }), 19)))
+    end)
 end)
 
 section("the context: exactly ctx steps, then a clean error; reset starts again", function()

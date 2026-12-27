@@ -37,7 +37,8 @@
 -- the first encode (a model used only to decode never builds it), keyed by the file's merge strings as they are (see
 -- Tok:_tables); pieces seen are cached, up to CACHE_WORDS, then the cache starts over, so a long-running server stays
 -- bounded.
--- A file is data: wrong types, lengths, ids out of range, duplicate tokens give nil and a reason.
+-- A file is data: wrong types, lengths, ids out of range, duplicate tokens, a token text longer than MAX_TOKEN_TEXT
+-- (so an answer's size is bounded by its number of tokens) give nil and a reason.
 
 local bit = require("bit")
 
@@ -48,6 +49,10 @@ local concat = table.concat
 local M = {}
 
 M.CACHE_WORDS = 50000
+-- In bytes. A token's piece can be the square of it: llama.cpp writes the whole text once for each character that stands
+-- for no byte ([UNK_BYTE_0x…]), about 270 KB for 512 such characters. Real models stay at 256 or less (Qwen, Llama 3.2,
+-- Granite 4; SmolLM2 162).
+M.MAX_TOKEN_TEXT = 512
 
 -- token types (llama.cpp's llama_token_type)
 local T_NORMAL, T_UNKNOWN, T_CONTROL, T_USER, T_UNUSED, T_BYTE = 1, 2, 3, 4, 5, 6
@@ -484,6 +489,9 @@ local function load(g)
     for i = 1, n do
         local t = file_tokens[i]
         if t == "" then t = "[EMPTY_" .. (i - 1) .. "]" end     -- llama.cpp's name for it
+        if #t > M.MAX_TOKEN_TEXT then
+            return nil, ("token %d is %d bytes of text (at most %d)"):format(i - 1, #t, M.MAX_TOKEN_TEXT)
+        end
         if vocab[t] then return nil, ("token %d repeats token %d"):format(i - 1, vocab[t]) end
         tokens[i], vocab[t] = t, i - 1
     end
