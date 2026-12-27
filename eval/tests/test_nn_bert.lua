@@ -10,7 +10,8 @@
 --     GELU FFN, residuals, mean pooling, L2. The reference can tell: one without the token type, without the
 --     position, with the epsilon at 1e-12 instead of the file's, or pooling the [CLS] row is far from the engine
 --   * the C library as it ships: on arm64 its fast path, every embedding within NT.FAST_COSINE of the exact one;
---     elsewhere the same bits; on any thread count its own bits. (Everything else runs the library computing exactly)
+--     elsewhere the same bits; on any thread count its own bits, at every stage of the graph. (Everything else runs
+--     the library computing exactly)
 --   * every constant comes from the file's metadata
 --   * what the engine does not compute is refused by name: another architecture, pooling other than mean, causal
 --     attention, a fused attn_qkv, q/k norms, experts, a missing weight; bad ids are errors.
@@ -361,7 +362,18 @@ section("the twin and the C library: the same embedding, bit for bit", function(
 end)
 
 -- The library as it ships (NT.native's S): on arm64 its fast path (plan 7.14), whose vectors are only near the exact
--- ones — elsewhere the same bits. Its own bits never depend on the thread count.
+-- ones — elsewhere the same bits. Its own bits never depend on the thread count. Bits are compared at every stage of the
+-- graph (m.trace), not only in the embedding: in B each result of the fast path is rounded to Q8_0, BF16 or a half
+-- before its next use, which takes a last digit's difference away, so its embeddings are the exact ones' bits.
+local function staged(m, ids)   -- → the embedding, every stage's bits and its own in one list
+    local all = {}
+    local function add(p, n) for _, b in ipairs(bits_of(p, n)) do all[#all + 1] = b end end
+    m.trace = function(_, _, p, rows, width) add(p, rows * width) end
+    local e = m:embed(ids)
+    m.trace = nil
+    add(e, m.dim)
+    return e, all
+end
 section("the library as it ships: near the exact embedding, the same bits on any threads", function()
     if not N then io.write("[SKIP] no native library: " .. (NAT.have_cc and NAT.out or "no C compiler") .. "\n") return end
     for _, case in ipairs({ { "A", A_path, TEXTS }, { "B", B_path, B_TEXTS } }) do
@@ -369,21 +381,21 @@ section("the library as it ships: near the exact embedding, the same bits on any
         local ms = assert(open_model(case[2], { kernels = NAT.S }))
         local dim, worst, same, threads, why = mn.dim, 1, true, true, nil
         for i, ids in ipairs(case[3]) do
-            local e, s = mn:embed(ids), ms:embed(ids)
-            local got = bits_of(s, dim)
+            local e, want = staged(mn, ids)
+            local s, got = staged(ms, ids)
             worst = math.min(worst, cosine(s, NT.floats_of(e, dim), dim))
-            same = same and same_bits(bits_of(e, dim), got)
+            same = same and same_bits(want, got)
             for _, t in ipairs({ 3, 8 }) do
                 N.threads(t)
-                local ok, w = same_bits(got, bits_of(ms:embed(ids), dim))
+                local ok, w = same_bits(got, select(2, staged(ms, ids)))
                 N.threads(1)
                 if not ok then threads, why = false, ("text %d, %d threads: %s"):format(i, t, w) end
             end
         end
         check(("%s: every text's cosine to the exact embedding ≥ %s (worst %.9f)%s"):format(case[1], NT.FAST_COSINE, worst,
-            NAT.fast and ", by other bits: the fast path was taken" or ", and the same bits"),
+            NAT.fast and ", by other bits on the way: the fast path was taken" or ", and the same bits at every stage"),
             worst >= NT.FAST_COSINE and same == not NAT.fast)
-        check(case[1] .. ": 3 and 8 threads, the bits of 1 thread", threads, why)
+        check(case[1] .. ": 3 and 8 threads, the bits of 1 thread at every stage", threads, why)
     end
 end)
 

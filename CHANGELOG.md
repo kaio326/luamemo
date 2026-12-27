@@ -242,9 +242,12 @@ shared helpers, are development tooling.
   models (perplexity 36.33 for 36.31, the same most likely next token at 97 % of the positions, embeddings at a cosine
   of 0.9998), and the same on any number of threads. `kernels.exact(true)` computes the x86-64 bits there as before.
   The other weight types (F32, F16, BF16, Q2_K to Q6_K, IQ4_XS) and the attention of a single generation step keep the
-  exact code on arm64. These numbers, and a speed of at least 0.99 times llama.cpp's with flash attention off on
-  GitHub's Linux and Mac runners (SmolLM2 135M in Q8_0 and Q4_K_M, MiniLM in Q8_0), are a prototype's; the final code is
-  not timed yet, nor are the other types and the memory on arm64. The engine's main loops are also written out for the
+  exact code on arm64. Measured on GitHub's Linux (Neoverse) and Mac (virtual M1) runners against llama.cpp with flash
+  attention off, each at its best thread count, SmolLM2 135M in Q8_0 and Q4_K_M, 360M in Q8_0, and MiniLM in Q8_0: a long
+  prompt 1.3–3.2 times as fast, generation 1.04–1.3 times, embeddings 1.8–1.9 (short texts) and 1.4 times (long texts),
+  0.3–0.56 of the memory. Where it is not ahead there: generation on one thread runs at 0.94 times llama.cpp's speed for
+  the Q8_0 files on Linux, and with flash attention on llama.cpp generates up to 1.15 times as fast and embeds up to
+  1.04 times as fast. Files in the other types are not timed on arm64. The engine's main loops are also written out for the
   registers of arm64 (NEON) and of x86-64 CPUs with AVX2 but no AVX-512, with the same bits as before; that made the
   AVX2 build 1.7 to 3.1 times as fast as before on a prompt of 125 tokens (four SmolLM2 files), up to 1.3 times in generation, and 1.6 to 2.1
   times on MiniLM (one thread, measured on the i5-11400F running that build). New dev checks:

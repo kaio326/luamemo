@@ -7,10 +7,10 @@
 --     --inputs DIR   long.txt, embed.txt (default eval/fixtures/speed; the ids are speed_bench's)
 --     --lib PATH     the native library (default: nnkern/build.sh's place)
 --     --threads N    (default 1)
---     --steps N      the ids also computed one at a time, as a generation does (default 128, at most the text's)
+--     --steps N      how many of long.txt's ids are also computed one at a time, as a generation does (default: all)
 --   (eval/nn/speed_models.lua flags DIR [NAME…] prints the first two for the pinned models)
 --
--- A Llama reads long.txt as one prompt, then its first ids as steps; for each:
+-- A Llama reads long.txt as one prompt, then its ids as steps; for each:
 --   perplexity   of the text: exp of the mean −log p(the id that comes next). Within 1 % of the exact one
 --   top token    the share of positions with the same most likely next token. At least 93 %
 -- A BERT file embeds embed.txt's texts:
@@ -18,7 +18,10 @@
 --   nearest      for each text the other one the shipped vectors put nearest, against the one the exact vectors do: how
 --                much less similar it is, by the exact vectors. At most 0.01
 -- (Where the limits come from: on the pinned SmolLM2-135M and MiniLM the prototype of plan 7.14 gave 36.33 for 36.31,
--- 96.6 % and 0.99983; llama.cpp's own ARM build is as far from the exact numbers: 36.26, 96.1 %.)
+-- 96.6 % and 0.99983; llama.cpp's own ARM build is as far from the exact numbers: 36.26, 96.1 %. The limits need the
+-- whole text: a quantised model turns a last digit's error into other 8-bit inputs, so random errors of the fast path's
+-- size (1e-7 in a matmul, 3e-4 in a batch's attention; eight seeds) moved a Llama's perplexity by up to 0.9 % and kept
+-- 93.3 % or more of the tokens over 904 ids, but moved it by 1.2 % and kept 90.6 % over 128. Errors of 1 % fail there.)
 -- A NaN or an infinity in either run is a failure. Where the library has no fast path both runs are the same code, and
 -- any different bit is one too.
 -- Exit: 0 · 1 a run failed · 2 usage · 4 a limit passed.
@@ -119,7 +122,7 @@ local function check_llama(K, ships_exact, path, o)
     if #ids < 2 or #ids > m.ctx then error(("long.txt is %d ids: 2 … %d wanted"):format(#ids, m.ctx), 0) end
     local n = m.vocab_size
     local first = {}
-    for i = 1, math.min(o.steps, #ids) do first[i] = ids[i] end
+    for i = 1, math.min(o.steps or #ids, #ids) do first[i] = ids[i] end
     local a, b = both(K, ships_exact, #ids * n, function(out)
         m:reset()
         ffi.copy(out, m:prompt(ids, { logits = "all" }), #ids * n * 4)
@@ -155,7 +158,7 @@ local function usage(why)
 end
 
 function M.main(argv)
-    local o = { inputs = "eval/fixtures/speed", threads = 1, steps = 128 }
+    local o = { inputs = "eval/fixtures/speed", threads = 1 }
     local files = {}
     for i = 1, #argv, 2 do
         local a, v = argv[i], argv[i + 1]
