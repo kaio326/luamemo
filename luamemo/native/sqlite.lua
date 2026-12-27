@@ -51,6 +51,7 @@ int sqlite3_finalize(sqlite3_stmt *pStmt);
 int sqlite3_reset(sqlite3_stmt *pStmt);
 int sqlite3_clear_bindings(sqlite3_stmt*);
 int sqlite3_step(sqlite3_stmt*);
+int sqlite3_stmt_readonly(sqlite3_stmt *pStmt);
 int sqlite3_bind_parameter_count(sqlite3_stmt*);
 int sqlite3_bind_int64(sqlite3_stmt*, int, sqlite3_int64);
 int sqlite3_bind_double(sqlite3_stmt*, int, double);
@@ -283,7 +284,10 @@ local function bind_all(h, params)
 end
 
 -- Steps a statement to completion (interpreted on purpose: see the header).
--- want_rows: nil = no rows kept, 1 = first row only, true = all rows.
+-- want_rows: nil = no rows kept, 1 = first row only, true = all rows. A read stops at its first row; a statement that
+-- writes (INSERT … RETURNING) always runs to the end: only the last step commits it with the commit's own errors
+-- reported (a full disk, a deferred constraint) and SQLite's automatic checkpoint. Reset after the first row, it
+-- commits silently: a failed write looks saved, and such writes never fold the -wal file back.
 local function run_stmt(self, sql, params, want_rows)
     local h, perr = self:_prepare(sql)
     if not h then return nil, perr end
@@ -296,7 +300,7 @@ local function run_stmt(self, sql, params, want_rows)
     while true do
         local rc = lib.sqlite3_step(h)
         if rc == SQLITE_ROW then
-            if want_rows then
+            if want_rows == true or (want_rows == 1 and #rows == 0) then
                 if not names then
                     nc = lib.sqlite3_column_count(h)
                     names = {}
@@ -305,7 +309,7 @@ local function run_stmt(self, sql, params, want_rows)
                 local r = {}
                 for i = 0, nc - 1 do r[names[i]] = column(h, i) end
                 rows[#rows + 1] = r
-                if want_rows == 1 then break end
+                if want_rows == 1 and lib.sqlite3_stmt_readonly(h) ~= 0 then break end
             end
         elseif rc == SQLITE_DONE then
             break

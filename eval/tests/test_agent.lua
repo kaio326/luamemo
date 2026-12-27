@@ -183,8 +183,8 @@ section("status, and the hooks as installed", function()
     put(lw.proj .. "/.luamemorc", ("# luamemo\nMEMO_DB=%q\nMEMO_SCOPE=%s\nMEMO_EMBEDDER=hash\n"):format(os.getenv("MEMO_DB"), lw.scope))
     H.trust_rc(lw.proj .. "/.luamemorc", lw.home .. "/.config/luamemo")
     local cmd = lw.ours("SessionStart")
-    local function session(dir)
-        return H.sh(("cd / && printf '%%s' %s | env -i HOME=%q PATH=%q CLAUDE_PROJECT_DIR=%q sh -c %s"):format(
+    local function session(dir)   -- (memo gives a brief up after 5 s, silently: too short here when the disk is busy)
+        return H.sh(("cd / && printf '%%s' %s | env -i MEMO_BRIEF_TIMEOUT=60 HOME=%q PATH=%q CLAUDE_PROJECT_DIR=%q sh -c %s"):format(
             q(json.encode({ cwd = dir })), lw.home, lua_dir .. ":" .. H.sys_path(), dir, q(cmd)))
     end
     local out = session(lw.proj)

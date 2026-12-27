@@ -169,6 +169,40 @@ db:close()
 end)
 
 -- ---------------------------------------------------------------------------
+-- A write that gives its row back (INSERT … RETURNING, how a memory is stored), read with first() or value(): the
+-- statement has to run to its end, or SQLite commits it at the reset — with no error seen, and no checkpoint.
+section("sqlite: a write that returns rows is run to its end", function()
+io.write("\n--- sqlite: INSERT … RETURNING ---\n")
+local sqlite = require("luamemo.native.sqlite")
+local db = assert(sqlite.open(TMP .. "/r.db"))
+assert(db:exec("CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (id INTEGER PRIMARY KEY, "
+    .. "p INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED); CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT)"))
+-- a deferred foreign key is checked by the commit itself: the one step that fails is the last
+for _, how in ipairs({ "first", "value", "query" }) do
+    local r, err = db[how](db, "INSERT INTO c (p) VALUES (99) RETURNING id")
+    check(how .. "(): a commit that fails is an error, not a row", r == nil and tostring(err):find("FOREIGN KEY", 1, true) ~= nil,
+        tostring(err))
+end
+check("… and nothing was stored", db:value("SELECT count(*) FROM c") == 0)
+local many = db:first("INSERT INTO t (b) VALUES ('one'), ('two'), ('three') RETURNING id, b")
+check("first() of a write of three rows: the first row, all three stored",
+    many and many.id == 1 and many.b == "one" and db:value("SELECT count(*) FROM t") == 3)
+-- the automatic checkpoint (every 1,000 pages of log) folds the log back while the database stays open
+local text = ("x"):rep(9000)
+for _ = 1, 800 do assert(db:first("INSERT INTO t (b) VALUES (?) RETURNING id", { text })) end
+local function kb(path) return math.floor((require("luamemo.util").file_size(path) or 0) / 1024) end
+local main, wal = kb(TMP .. "/r.db"), kb(TMP .. "/r.db-wal")
+check("800 single writes: the log was folded into the file on the way", main > 3000 and wal < 7000,
+    ("file %d KB, log %d KB"):format(main, wal))
+-- a read still stops at its first row
+local calls = 0
+assert(db:create_function("seen", 1, function(v) calls = calls + 1; return v end))
+db:first("SELECT seen(id) AS id FROM t")
+check("first() of a read computes one row", calls == 1, calls)
+db:close()
+end)
+
+-- ---------------------------------------------------------------------------
 section("sqlite fts5 lua function", function()
 io.write("\n--- sqlite: FTS5 functions in Lua (JIT-safe) ---\n")
 local sqlite = require("luamemo.native.sqlite")

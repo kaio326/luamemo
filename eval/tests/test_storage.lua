@@ -1,7 +1,8 @@
 -- eval/tests/test_storage.lua
 -- The SQLite storage core (Phase 14.3):
 --   1. Rows: text timestamps, boolean was_truncated, decoded JSON, the schema's
---      triggers (FTS kept in step — integrity-checked —, retrieval candidates).
+--      triggers (FTS kept in step — integrity-checked —, retrieval candidates); a
+--      write whose insert or commit fails is an error, for one memory and for a batch.
 --   2. Text search: stopwords indexed as a placeholder, plainto_tsquery-like queries,
 --      metadata filters compared as text, org: scope prefixes case-sensitive.
 --   3. Embedder input too long: shortened and retried, the row kept (truncated),
@@ -117,6 +118,36 @@ section("rows and triggers", function()
     local moved = store.update(r.id, { scope = "", kind = "" })
     check("update with scope = \"\" / kind = \"\" leaves both as they were", moved and moved.scope == "st"
         and moved.kind == r.kind, moved and json.encode({ moved.scope, moved.kind }))
+end)
+
+section("a memory that cannot be saved is an error, never a stored row", function()
+    -- the insert's own step fails (a trigger); or every step succeeds and the commit fails: a trigger leaves a row
+    -- whose deferred foreign key points nowhere, checked by the last step alone, as a full disk would show there
+    assert(db.run("CREATE TABLE t_parent (id INTEGER PRIMARY KEY)"))
+    assert(db.run("CREATE TABLE t_child (p INTEGER REFERENCES t_parent(id) DEFERRABLE INITIALLY DEFERRED)"))
+    for _, how in ipairs({
+        { "the insert fails", "BEFORE INSERT ON lm_memories BEGIN SELECT RAISE(ABORT, 'no insert'); END", "no insert" },
+        { "the commit fails", "AFTER INSERT ON lm_memories BEGIN INSERT INTO t_child (p) VALUES (99); END", "FOREIGN KEY" },
+    }) do
+        local name, body, reason = how[1], how[2], how[3]
+        H.with_trigger("t_unsaved", body, function()
+            local row, err = store.write({ scope = "unsaved", title = "one", body = "a memory on its own" })
+            check(name .. ": write gives nil and the reason", row == nil
+                and tostring(err):find("write: db error", 1, true) ~= nil and tostring(err):find(reason, 1, true) ~= nil, err)
+            local res = store.write_many({ { scope = "unsaved", title = "two", body = "the first of a batch" },
+                                           { scope = "unsaved", title = "three", body = "and quite another subject" } })
+            local bad = 0
+            for i = 1, 2 do
+                if res[i].row == nil and tostring(res[i].error):find(reason, 1, true) then bad = bad + 1 end
+            end
+            check("… write_many: an error for each item, no row", bad == 2, json.encode(res))
+        end, true)
+        check("… and nothing of them is in the database", count("SELECT count(*) FROM lm_memories WHERE scope = 'unsaved'") == 0
+            and count("SELECT count(*) FROM t_child") == 0)
+    end
+    check("the next write is stored", store.write({ scope = "unsaved", title = "four", body = "now it can" }) ~= nil
+        and count("SELECT count(*) FROM lm_memories WHERE scope = 'unsaved'") == 1)
+    db.run("DROP TABLE t_child"); db.run("DROP TABLE t_parent")
 end)
 
 section("text search", function()

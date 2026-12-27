@@ -17,7 +17,8 @@ with the hash embedder weighing meaning and words equally (0.5 / 0.5, measured b
 `memo doctor` that reports an embedder that doesn't answer instead of stopping; and, from plan Phase 1, feedback
 sensing that reads only what a person typed, an optional one-line reminder to save when a prompt settles
 something, and no more rules stored by keyword; and a crafted model file or a crafted vector in a database that can
-no longer crash luamemo (a security fix); and, from plan Phase 6, the static embedder's model in half precision or
+no longer crash luamemo (a security fix); a save that fails now says so instead of being answered as stored, and the
+database's `-wal` file is folded back as it should be; and, from plan Phase 6, the static embedder's model in half precision or
 8 bits, picked by `memo calibrate` for the machine's free memory, and the first parts of an engine of luamemo's own
 that computes what llama.cpp computes (development: nothing uses it yet). The entries marked "(development)" or "(tests)", and the eval runners'
 shared helpers, are development tooling.
@@ -38,6 +39,16 @@ shared helpers, are development tooling.
   turned such a value into 0); now such a vector is not reused and the memory is embedded here. Federation was
   safe: vectors travel as JSON numbers. Numbers stored in SQLite are safe too: it returns a stored NaN as NULL (now
   tested). A search costs no more (measured over 20,000 vectors of 768 values).
+
+- **Fixed: a memory that could not be saved could be reported as saved, and the database's log could grow very large.** luamemo
+  stores a memory with a statement that gives the new row back, and stopped reading at that row. SQLite then finishes
+  the write without telling anyone how it went: if the last step failed (a full disk, for one), the memory was
+  answered as stored and was not there. The same shortcut skipped SQLite's habit of folding its `-wal` file back into
+  the database every 1,000 pages, so while an MCP server kept the database open that file grew until some other kind
+  of write (a delete, for one) folded it back: 216 MB after 3,000 memories in a row, in a test. Now every write is run
+  to its end, its error is reported, and the log is folded back as
+  SQLite means it to be (about 4 MB in the same kind of test). Nothing to do: a log that has already grown is folded in
+  after the next write, and its file goes when the last program using the database closes it.
 
 - **Added: the code map keeps itself current.** Nothing used to update it but `memo index update`, so an agent was sent
   to lines a function had left and never shown new code. Now `index_search`, `index_outline`, `index_explore` and
