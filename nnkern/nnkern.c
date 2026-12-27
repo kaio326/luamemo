@@ -41,7 +41,10 @@
  * at most 127, float scale 1/multiplier, sums of 16). The dots' integers are ggml's and so is the order of their
  * float additions: the lanes of its SIMD code, written out below ("the float order of ggml's x86 build"). The
  * dequantisations give ggml's floats bit for bit. On another CPU (ARM, AVX2 only) llama.cpp sums in other lanes and
- * differs from this by rounding; this file gives the same answer on every machine.
+ * differs from this by rounding; this file gives the same answer on every machine — but where NN_FAST (an arm64 build
+ * with dotprod and fp16; plan 7.14, the owner's decision of 2026-12-26): there the types over Q8_0 input and a batch's
+ * attention are summed as that CPU does it best (fast_linear.h, fast_attn.h), which differs from x86 by rounding, as
+ * llama.cpp's ARM build does. nn_exact(1) gives the answer of every other machine there too.
  * Every float written is a number or the NaN 0x7fc00000 (canon: LuaJIT misreads other NaNs). nn_f16_to_f32 and the
  * other scalar conversions are exported for eval/nn/kern_check.c, not for Lua: they keep a NaN's payload.
  * An input block that holds an infinity or a NaN gives a NaN scale (and zeros), never a C float-to-int conversion of
@@ -127,6 +130,12 @@ NN_BASELINE unsigned nn_isa_built(void) {
 #endif
 #ifdef __ARM_FEATURE_DOTPROD
     b |= NN_ISA_DOTPROD;
+#endif
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FEATURE_FP16_SCALAR_ARITHMETIC)
+    b |= NN_ISA_FP16;
+#endif
+#ifdef __ARM_FEATURE_MATMUL_INT8
+    b |= NN_ISA_I8MM;
 #endif
     return b;
 }
@@ -420,7 +429,23 @@ float nn_f16_to_f32(uint16_t h) { return f16_to_f32(h); }
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define NN_NEON 1
 #include <arm_neon.h>
+/* canon on 4 lanes */
+static inline float32x4_t canon4(float32x4_t v) {
+    return vbslq_f32(vceqq_f32(v, v), v, vreinterpretq_f32_u32(vdupq_n_u32(0x7fc00000u)));
+}
 #endif
+/* Exact or fast (nnkern.h's nn_exact; plan 7.14): NN_FAST where the build has fast_linear.h's and fast_attn.h's
+ * instructions. The choice is read once a call, on the calling thread: a job is all one or the other. */
+#if defined(NN_NEON) && defined(__ARM_FEATURE_DOTPROD) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#define NN_FAST 1
+#else
+#define NN_FAST 0
+#endif
+static int exact_only = !NN_FAST;
+int nn_exact(int n) {
+    if (NN_FAST && n >= 0) exact_only = n != 0;
+    return exact_only;
+}
 static inline float f16s(const uint8_t *p) {
 #if defined(__F16C__)
     return _cvtsh_ss(rd16(p));
@@ -499,10 +524,7 @@ static void quant_f16f(const float *x, int rows, int n, void *outv) {
         _mm256_storeu_ps(out + i, _mm256_blendv_ps(w, _mm256_set1_ps(u2f(0x7fc00000u)), _mm256_cmp_ps(v, v, _CMP_UNORD_Q)));
     }
 #elif defined(NN_NEON)
-    for (; i + 4 <= t; i += 4) {
-        const float32x4_t v = vld1q_f32(x + i), w = vcvt_f32_f16(vcvt_f16_f32(v));
-        vst1q_f32(out + i, vbslq_f32(vceqq_f32(v, v), w, vdupq_n_f32(u2f(0x7fc00000u))));
-    }
+    for (; i + 4 <= t; i += 4) vst1q_f32(out + i, canon4(vcvt_f32_f16(vcvt_f16_f32(vld1q_f32(x + i)))));
 #endif
     for (; i < t; i++) out[i] = canon(f16_to_f32(f32_to_f16(x[i])));
 }
@@ -2501,17 +2523,32 @@ OP_EXPORT(q4_kt)
 OP_EXPORT(q5_kt)
 OP_EXPORT(q6_kt)
 OP_EXPORT(iq4_xst)
+/* FAST_PICK(TYPE), first in the exported function of a type over Q8_0 input: where NN_FAST, unless exact was asked for,
+ * fast_linear.h's kernels, and nothing after it runs. */
+#if NN_FAST
+#include "fast_linear.h"
+#define FAST_PICK(TYPE)                                                                                             \
+    if (!exact_only) {                                                                                              \
+        if (rows == 1 && d_in / QK8_0 <= Q8_ROW_MAX) { LINEAR(lin_##TYPE##fr, 1) }                                  \
+        else { LINEAR(lin_##TYPE##f, FQ_WR) }                                                                       \
+        return;                                                                                                     \
+    }
+#else
+#define FAST_PICK(TYPE)
+#endif
 /* Q8_0 / Q5_0 / Q4_0: OP_LANES input rows or more as the outer product, 2 … OP_LANES − 1 in the row tiles, one row (a
  * step) row by row (the same bits). IQ4_NL the same from 2 rows (tinyBLAS); one row is its vec_dot (dot_iq4_nl), at
  * any length. */
 #define Q8_PICK(NAME)                                                                                               \
+    FAST_PICK(NAME)                                                                                                 \
     if (rows >= OP_LANES) { LINEAR(lin_##NAME##o, OP_LANES) }                                                       \
     else if (rows == 1 && d_in / QK8_0 <= Q8_ROW_MAX) { LINEAR(lin_##NAME##r, 1) }                                  \
     else { LINEAR(lin_##NAME, 1) }
 LIN_EXPORT(q8_0, Q8_PICK(q8_0))
 LIN_EXPORT(q5_0, Q8_PICK(q5_0))
 LIN_EXPORT(q4_0, Q8_PICK(q4_0))
-LIN_EXPORT(iq4_nl, if (rows >= OP_LANES) { LINEAR(lin_iq4_nlo, OP_LANES) }
+LIN_EXPORT(iq4_nl, FAST_PICK(iq4_nl)
+                   if (rows >= OP_LANES) { LINEAR(lin_iq4_nlo, OP_LANES) }
                    else if (rows == 1) { LINEAR(lin_iq4_nlr, 1) }
                    else { LINEAR(lin_iq4_nl, 1) })
 
@@ -2542,9 +2579,9 @@ KX8_LINEAR(q4_kx8, Q4_K_BYTES)
  * sum of its 32 products, and acc = FMA(isum, dw·dx, acc). The gemm does for each output exactly what the gemv does,
  * so the batch's rows need not be split as the K-quants' are: OP_LANES rows or more go to the outer product
  * (Q0X8_BODY), fewer each through Q0X8_GEMV — 8 weight rows at a time, each read straight through, Q0X8_CHUNK blocks
- * of integers before their floats (as GEMV8_FN). */
+ * of integers before their floats (as GEMV8_FN). TYPE: the type not repacked, whose FAST_PICK this one takes too. */
 #define Q0X8_CHUNK 32
-#define Q0X8_GEMV(NAME, WBYTES, VALS)                                                                               \
+#define Q0X8_GEMV(NAME, TYPE, WBYTES, VALS)                                                                         \
     static void NAME##_gemv8(const uint8_t *x, const uint8_t *w, size_t wrow, int n, float *out) {                  \
         v8f acc = { 0 };                                                                                            \
         const int nb = n / QK8_0;                                                                                   \
@@ -2582,9 +2619,10 @@ KX8_LINEAR(q4_kx8, Q4_K_BYTES)
             }                                                                                                       \
         }                                                                                                           \
     }                                                                                                               \
-    LIN_EXPORT(NAME, if (rows >= OP_LANES) { LINEAR(lin_##NAME##o, OP_LANES) } else { LINEAR(lin_##NAME##r, 8) })
-Q0X8_GEMV(iq4_nlx8, IQ4_NL_BYTES, iq4_nl_values)
-Q0X8_GEMV(q4_0x8, Q4_0_BYTES, q4_0_values)
+    LIN_EXPORT(NAME, FAST_PICK(TYPE)                                                                                \
+                     if (rows >= OP_LANES) { LINEAR(lin_##NAME##o, OP_LANES) } else { LINEAR(lin_##NAME##r, 8) })
+Q0X8_GEMV(iq4_nlx8, iq4_nl, IQ4_NL_BYTES, iq4_nl_values)
+Q0X8_GEMV(q4_0x8, q4_0, Q4_0_BYTES, q4_0_values)
 
 /* ── dequantisation: n values (a multiple of the block) to floats, in ggml's order of operations (ggml's floats bit
  * for bit, but a NaN is always 0x7fc00000: canon) ───────────────────────────────────────────────────────────────── */
@@ -2881,7 +2919,7 @@ static inline v8f canon8(v8f v) {
 #if defined(NN_NEON)
     float32x4_t h[2];
     __builtin_memcpy(h, &v, 32);
-    for (int i = 0; i < 2; i++) h[i] = vbslq_f32(vceqq_f32(h[i], h[i]), h[i], vdupq_n_f32(u2f(0x7fc00000u)));
+    for (int i = 0; i < 2; i++) h[i] = canon4(h[i]);
     __builtin_memcpy(&v, h, 32);
     return v;
 #else
@@ -3123,10 +3161,10 @@ void nn_store_v(int kv, const float *x, int rows, int width, void *Vc, int pos) 
  * reads at most the positions the row's block sees, below npos. Bit for bit whenever the cache holds finite values —
  * a V that is not finite comes from a model already computing infinities, whose own row is NaN in both — up to the
  * sign of an output that is 0 because an F32 cache's products underflowed: a lane that became −0 that way, which
- * llama.cpp's further 0·V may turn into +0. */
+ * llama.cpp's further 0·V may turn into +0. (And where NN_FAST: a block of rows as fast_attn.h computes it.) */
 struct attn {
     struct nn_attn g;          /* the caller's arguments */
-    int f16, vstep, nkv, k16, v16, nblk, items, nchunks;   /* (f16: V as halves; vstep: attn_block's) */
+    int f16, vstep, nkv, k16, v16, fast, nblk, items, nchunks;   /* (f16: V as halves; vstep: attn_block's) */
 };
 /* An item: head i's rows t0 … t0 + nb − 1 (nb at most NN_ATTN_BLOCK), and where they are. */
 struct attn_block {
@@ -3241,8 +3279,8 @@ static inline __attribute__((always_inline)) void attn_scores(const struct attn 
         }
     #undef KQ_TILES
 }
-/* the softmax, row by row; p as V's type */
-static inline __attribute__((always_inline)) void attn_probs(const struct attn *a, const struct attn_block *b) {
+/* the softmax, row by row; p as V's type, unless fast: fa_values rounds p to halves itself */
+static inline __attribute__((always_inline)) void attn_probs(const struct attn *a, const struct attn_block *b, int fast) {
     const struct nn_attn *g = &a->g;
     for (int r = 0; r < b->nb; r++) {
         const int vis = ATTN_VIS(r);
@@ -3251,9 +3289,16 @@ static inline __attribute__((always_inline)) void attn_probs(const struct attn *
         if (g->kq) __builtin_memcpy(g->kq + c, s, 4 * (size_t)vis);
         nn_softmax(s, vis, g->npad, g->scale);
         if (g->kp) __builtin_memcpy(g->kp + c, s, 4 * (size_t)vis);
-        if (a->f16) quant_f16f(s, 1, vis, s);
+        if (!fast && a->f16) quant_f16f(s, 1, vis, s);
     }
 }
+/* p 0 past each row's own positions, to the block's last row's (lim). A macro, as ATTN_VIS is: as an inline function it
+ * gave attn_item other registers on x86-64. */
+#define ATTN_MASK(lim)                                                                                              \
+    for (int r = 0; r < nb; r++) {                                                                                  \
+        const int vis = ATTN_VIS(r);                                                                                \
+        __builtin_memset(b->S + (size_t)r * npad + vis, 0, 4 * (size_t)(lim - vis));                                \
+    }
 /* A = V · p: as tiles every row of the block over the positions its last row sees (lim), each row's p 0 past its own —
  * the same for every row on every build, whatever the tile's height */
 static inline __attribute__((always_inline)) void attn_values(const struct attn *a, const struct attn_block *b) {
@@ -3269,10 +3314,7 @@ static inline __attribute__((always_inline)) void attn_values(const struct attn 
         return;
     }
     const int lim = ATTN_VIS(nb - 1);
-    for (int r = 0; r < nb; r++) {
-        const int vis = ATTN_VIS(r);
-        __builtin_memset(b->S + (size_t)r * npad + vis, 0, 4 * (size_t)(lim - vis));
-    }
+    ATTN_MASK(lim)
     for (int r = 0; r < nb; r += TILE_RN) {
         const int nr = nb - r < TILE_RN ? nb - r : TILE_RN;
         const uint8_t *p = (const uint8_t *)(b->S + (size_t)r * npad);
@@ -3286,6 +3328,9 @@ static inline __attribute__((always_inline)) void attn_values(const struct attn 
         }
     }
 }
+#if NN_FAST
+#include "fast_attn.h"
+#endif
 static void attn_item(const struct attn *a, int c, int self) {
     const struct nn_attn *g = &a->g;
     const int hd = g->hd, i = c % g->nh, kvh = i / g->group, t0 = (a->nblk - 1 - c / g->nh) * NN_ATTN_BLOCK;
@@ -3300,11 +3345,20 @@ static void attn_item(const struct attn *a, int c, int self) {
         .Q = g->Q + ((size_t)t0 * g->nh + i) * hd, .A = g->A + ((size_t)t0 * g->nh + i) * hd,
         .S = S, .Qf = S + (size_t)NN_ATTN_BLOCK * g->npad,
     };
+#if NN_FAST
+    if (fa_takes(a, b.nb)) {
+        fa_scores(a, &b);
+        attn_probs(a, &b, 1);
+        fa_values(a, &b);
+        return;
+    }
+#endif
     attn_scores(a, &b);
-    attn_probs(a, &b);
+    attn_probs(a, &b, 0);
     attn_values(a, &b);
 }
 #undef ATTN_VIS
+#undef ATTN_MASK
 static void attn_chunk(const void *ctx, int c, int self) {
     const struct attn *a = (const struct attn *)ctx;
     const int i0 = (int)((int64_t)a->items * c / a->nchunks), i1 = (int)((int64_t)a->items * (c + 1) / a->nchunks);
@@ -3315,7 +3369,7 @@ void nn_attention(const struct nn_attn *g) {
     const struct attn a = {
         .g = *g, .f16 = g->kv != NN_KV_F32, .vstep = g->causal != 0, .nkv = g->nh / g->group,
         .k16 = g->kv == NN_KV_F16 && g->n >= 2 && g->npad % 4 == 0, .v16 = g->n >= 2 && g->hd % 4 == 0,
-        .nblk = nblk, .items = items, .nchunks = items < 65535 ? items : 65535,
+        .fast = !exact_only, .nblk = nblk, .items = items, .nchunks = items < 65535 ? items : 65535,
     };
     pool_run(attn_chunk, &a, a.nchunks);
 }

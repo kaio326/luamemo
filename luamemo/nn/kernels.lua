@@ -1,7 +1,8 @@
 -- luamemo.nn.kernels — the own engine's arithmetic, native or pure Lua, behind one interface (plan Phase 6.6).
 -- The native library is nnkern/nnkern.c built by nnkern/build.sh into <data dir>/native/nnkern.so; without it the
 -- pure-Lua twin (luamemo.nn.kernels_pure) gives the same results, slower. What the kernels compute is llama.cpp's
--- arithmetic on the same file (D17): see nnkern.c's header.
+-- arithmetic on the same file (D17): see nnkern.c's header. On arm64 the native library may round some sums
+-- differently, to be fast there: k.exact.
 --
 --   local k, why = kernels.load({ kernels = "auto" | "native" | "pure", path = "/…/nnkern.so" })
 --       auto (the default): the native library when it is there, else the twin. A library that is there but can't be
@@ -15,6 +16,14 @@
 --   k.name, k.path                       "native" (and its path) or "pure"
 --   k.isa_built, k.isa_cpu               native: the instruction sets the library was built for, and those this CPU
 --                                        offers (kernels.isa_names: "v2,v3,…", "" for the baseline)
+--   k.exact([on])                        whether k.linear of weights over a Q8_0 input ("q8_0", "q5_0", "q4_0", "iq4_nl"
+--                                        and the last two's "…x8") and k.attention give the twin's bits. True, and
+--                                        nothing changes it, for the twin and for a library without the fast path. An
+--                                        arm64 library built with dotprod and fp16 has one (plan 7.14) and starts with
+--                                        false: sums made for that CPU, the same numbers up to rounding, about as far
+--                                        from the twin's as llama.cpp's ARM build is. true / false: choose, for
+--                                        everything this process computes with the library; no argument: ask. → what is
+--                                        in force
 --   k.quant(vtype, x, rows, n, out)      input rows of n floats → rows in vtype ("f16", "bf16", "q8_0", "q8_k"; "f16f",
 --                                        "bf16f": each value rounded to F16 / BF16 and kept as a float, the input of a
 --                                        batch of F16 / BF16 — the same numbers, widened once instead of at every load)
@@ -99,11 +108,11 @@ local util = require("luamemo.util")
 
 local M = {}
 
-M.ABI = 15
+M.ABI = 16
 -- the instruction sets a build may need (nnkern.h's NN_ISA_*, by build.sh's --isa names): a library needing one that
--- nn_isa_cpu() lacks is refused (x86-64's v2 … avxvnni; arm64's dotprod)
-M.ISA = { v2 = 0x01, v3 = 0x02, v4 = 0x04, vnni512 = 0x08, avxvnni = 0x10, dotprod = 0x20 }
-M.ISA_ORDER = { "v2", "v3", "v4", "vnni512", "avxvnni", "dotprod" }
+-- nn_isa_cpu() lacks is refused (x86-64's v2 … avxvnni; arm64's dotprod, fp16, i8mm)
+M.ISA = { v2 = 0x01, v3 = 0x02, v4 = 0x04, vnni512 = 0x08, avxvnni = 0x10, dotprod = 0x20, fp16 = 0x40, i8mm = 0x80 }
+M.ISA_ORDER = { "v2", "v3", "v4", "vnni512", "avxvnni", "dotprod", "fp16", "i8mm" }
 --- NN_ISA_* bits → their names, comma-separated in ISA_ORDER ("" for none); a bit no name has is named by its value
 function M.isa_names(bits)
     local out, known = {}, 0
@@ -243,6 +252,7 @@ local CDEF = [[
     int  nn_abi(void);
     unsigned nn_isa_built(void);
     unsigned nn_isa_cpu(void);
+    int  nn_exact(int n);
     int  nn_threads(int n);
     void nn_threads_state(int *running, int *sleeping);
     void nn_quant_f16(const float *x, int rows, int n, void *out);
@@ -439,6 +449,10 @@ local function wrap(fns, name, path)
     function k.threads(n)
         if n ~= nil and not (positive(n) and n <= 64) then error("kernels.threads: 1 … 64 threads, not " .. tostring(n), 2) end
         return tonumber(fns.nn_threads(n or 0))
+    end
+    function k.exact(on)
+        if on ~= nil and type(on) ~= "boolean" then error("kernels.exact: true, false or nothing, not " .. tostring(on), 2) end
+        return fns.nn_exact(on == nil and -1 or on and 1 or 0) == 1
     end
     local state = ffi.new("int[2]")
     function k.threads_state()

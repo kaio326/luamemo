@@ -17,7 +17,9 @@
 --     nn_fixture.libm_fingerprint, is the same: x86-64 Linux, glibc): every value bit for bit, as llama.cpp gave it;
 --   * elsewhere (macOS: another libm, so cosf, sinf, expf or tanhf may round an argument otherwise): every step's
 --     logits within a cosine of 0.99999 with the same top token, every embedding within 0.99999 — and said so;
---   * the pure path and the C library equal each other bit for bit on every platform;
+--   * the pure path and the C library computing exactly equal each other bit for bit on every platform;
+--   * the C library as it ships runs everything too: held to the same pins in the same way, except where it has a fast
+--     path (arm64) — there a cosine of NT.FAST_COSINE, no top token;
 --   * the runs together call every linear kernel kernels.lua lists (a new type needs a fixture tensor, so its pins
 --     against llama.cpp).
 -- The files' SHA-256 are pinned too: a fixture generator that writes other bytes fails here, not as a wrong engine.
@@ -40,7 +42,8 @@ local base = H.tmp_path("nn_fixture")
 assert(os.execute(("rm -rf %s && mkdir -p %s"):format(q(base), q(base))))
 
 -- the C library, built as a user builds it (into <data dir>/native)
-local NAT = require("eval.nn.nn_test").native(base)
+local NT = require("eval.nn.nn_test")
+local NAT = NT.native(base)
 -- Each kernel set behind a recorder: the weight types every linear and every dequantisation of the runs below was
 -- called with, so the last section can check that the fixture reaches every kernel kernels.lua lists
 local used = { linear = {}, dequant = {}, kv = {}, fwht = {} }   -- (kv: the cache kinds; fwht: the rotations' sizes)
@@ -52,7 +55,10 @@ local function recorded(k)
     }, { __index = k })
 end
 local KS = { { "pure", recorded(NAT.K) } }
-if NAT.N then KS[2] = { "native", recorded(NAT.N) } end
+if NAT.N then
+    KS[2] = { "native", recorded(NAT.N) }
+    KS[3] = { "native as it ships", recorded(NAT.S), fast = NAT.fast }   -- (fast: only near llama.cpp's x86 answers)
+end
 
 -- the pins
 local pins = { gguf = {}, llama = { f16 = {}, f32 = {} }, batch = { f16 = {}, f32 = {} }, bert = {},
@@ -96,9 +102,10 @@ local function hex(p, n)
     return out
 end
 local function value(h) u.u = tonumber(h, 16); return u.f end
--- a row of hex bits against the pinned row: equal bits (exact) or cosine and top index → ok, what differs
-local function compare(got, want, top)
-    if exact then
+-- a row of hex bits against the pinned row: equal bits (exact) or cosine and top index; the fast path's: a cosine of
+-- NT.FAST_COSINE → ok, what differs
+local function compare(got, want, top, fast)
+    if exact and not fast then
         for i = 1, #want do
             if got[i] ~= want[i] then return false, ("value %d: %s, llama.cpp %s"):format(i - 1, got[i], want[i]) end
         end
@@ -112,8 +119,8 @@ local function compare(got, want, top)
         if value(want[wa]) < b then wa = i end
     end
     local cos = dot / math.sqrt(na * nb)
-    if not (cos >= 0.99999) then return false, ("cosine %.7f"):format(cos) end
-    if top and ga ~= wa then return false, ("top token %d, llama.cpp's %d"):format(ga - 1, wa - 1) end
+    if not (cos >= (fast and NT.FAST_COSINE or 0.99999)) then return false, ("cosine %.7f"):format(cos) end
+    if top and not fast and ga ~= wa then return false, ("top token %d, llama.cpp's %d"):format(ga - 1, wa - 1) end
     return true
 end
 
@@ -150,6 +157,8 @@ section("the fixture: the same bytes as when the pins were made", function()
     if exact then io.write("[INFO] libm fingerprint as the pins': checked bit for bit against llama.cpp\n")
     else io.write("[INFO] another libm than the pins' (" .. jit.os .. "/" .. jit.arch .. "): checked within a cosine of "
         .. "0.99999 and the top token, not bit for bit\n") end
+    if NAT.fast then io.write(("[INFO] the library as it ships takes its fast path here: those runs are checked within a "
+        .. "cosine of %s of llama.cpp's x86 answers, without the top token\n"):format(NT.FAST_COSINE)) end
 end)
 
 local runs = {}   -- [kernels name][run's key] = the SHA-256 of its rows' bits (F.rows_sha)
@@ -179,13 +188,13 @@ local function run_rows(k, key, path, kv, ctx, tokens, mode)
     return rows, record(k, key, rows)
 end
 
--- rows against pinned ([row number] = its bits), n of them → ok, the first that differs
-local function against(rows, pinned, n, top)
+-- rows of kernels k against pinned ([row number] = its bits), n of them → ok, the first that differs
+local function against(k, rows, pinned, n, top)
     local count, ok, why = 0, true, nil
     for s = 1, #rows do
         if pinned[s] then
             count = count + 1
-            local same, w = compare(rows[s], pinned[s], top)
+            local same, w = compare(rows[s], pinned[s], top, k.fast)
             if ok and not same then ok, why = false, ("row %d: %s"):format(s, w) end
         end
     end
@@ -199,7 +208,7 @@ section("the Llama: llama.cpp's logits of every row, as steps and as one prompt,
             for mode, pinned in pairs({ step = pins.llama[r.kv], batch = pins.batch[r.kv] }) do
                 local rows = run_rows(k, ("llama %s %s"):format(mode, r.kv), paths.llama, r.kv, r.ctx, F.LLAMA_TOKENS, mode)
                 check(("%s kernels, KV %s, ctx %d, %s of %d: every row as llama.cpp computed it"):format(k[1], r.kv, r.ctx,
-                    mode, #F.LLAMA_TOKENS), against(rows, pinned, #F.LLAMA_TOKENS, true))
+                    mode, #F.LLAMA_TOKENS), against(k, rows, pinned, #F.LLAMA_TOKENS, true))
             end
         end
     end
@@ -216,8 +225,8 @@ section("the Llama: llama.cpp's logits over 520 tokens in a context of 600 (V's 
                 local rows, sha = run_rows(k, ("long %s %s"):format(mode, kv), paths.llama, kv, L.ctx, L.tokens, mode)
                 check(("%s kernels, KV %s, %s: rows %d … %d as llama.cpp computed them"):format(k[1], kv,
                     mode == "step" and "520 steps" or "one prompt of 520", L.rows[1], L.rows[#L.rows]),
-                    against(rows, pins.long[mode][kv], #L.rows, true))
-                if exact then
+                    against(k, rows, pins.long[mode][kv], #L.rows, true))
+                if exact and not k.fast then
                     check(("%s kernels, KV %s, %s: every row's bits (SHA-256) as llama.cpp's"):format(k[1], kv, mode),
                         sha == pins.long_sha[mode][kv], sha)
                 end
@@ -235,7 +244,7 @@ section("the BERT: llama.cpp's embedding of texts of 1 to 300 tokens (V's blocks
         g:close()
         record(k, "bert", rows)
         check(("%s kernels: %d embeddings as llama.cpp computed them (a row a text)"):format(k[1], #F.BERT_TEXTS),
-            against(rows, pins.bert, #F.BERT_TEXTS))
+            against(k, rows, pins.bert, #F.BERT_TEXTS))
     end
 end)
 
@@ -247,7 +256,7 @@ section("the quantised Llamas (n_embd 256, every K-quant type): llama.cpp's logi
                     { unpack(F.QUANT_TOKENS, 1, r.n) }, r.mode)
                 check(("%s kernels, %s %s: %d %s as llama.cpp computed them"):format(k[1], qm.name, r.name, r.n,
                     r.mode == "step" and "steps" or "rows of one prompt"),
-                    against(rows, pins.quants[qm.name][r.name], r.n, true))
+                    against(k, rows, pins.quants[qm.name][r.name], r.n, true))
             end
         end
     end
@@ -263,8 +272,8 @@ section("K in Q8_0 (plan 7.11), heads of 64, 32, 128 and 192 values, and F16 whe
                     { unpack(kr.tokens, 1, r.n) }, r.mode)
                 local n_want = kr.rows and #kr.rows or r.n
                 check(("%s kernels, %s: %d pinned rows of %d as llama.cpp computed them"):format(k[1], name, n_want, r.n),
-                    against(rows, pins.kq[name] or {}, n_want, true))
-                if exact then
+                    against(k, rows, pins.kq[name] or {}, n_want, true))
+                if exact and not k.fast then
                     check(("%s kernels, %s: every row's bits (SHA-256) as llama.cpp's"):format(k[1], name),
                         sha == pins.kq_sha[name], sha)
                 end

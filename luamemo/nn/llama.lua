@@ -1,7 +1,8 @@
 -- luamemo.nn.llama — a Llama-architecture language model from a GGUF file (plan Phases 6.7, 7.4): llama.cpp b11829's
 -- graph with its arithmetic (D17) — a prompt as its batch path computes it, generation one token at a time as its
 -- step path does; one graph over rows, a step being one row. Lua decides, the kernels compute (luamemo.nn.kernels:
--- native or the pure-Lua twin, the same floats); weights are read in place from the mapped file, never copied.
+-- native or the pure-Lua twin: the same floats, on arm64 only with k.exact(true) — see kernels.lua); weights are read
+-- in place from the mapped file, never copied.
 --
 --   local m, why = llama.load(g, opts)   g: an open luamemo.nn.gguf file (kept open while m is used)
 --       opts.kernels: a luamemo.nn.kernels table (default kernels.load())

@@ -1,10 +1,16 @@
 -- eval/nn/nn_test.lua — what the engine's tests share (test_nn_kernels, test_nn_llama, test_nn_bert,
--- test_nn_fixture) and eval/nn/nn_fixture.lua: the C library built as a user builds it, a seeded generator, the GGUF
--- type ids, the scale fields of quantised blocks, a weight's values as the engine reads them, and comparisons.
+-- test_nn_fixture), eval/nn/nn_fixture.lua and eval/nn/quality_check.lua: the C library built as a user builds it, a
+-- seeded generator, the GGUF type ids, the scale fields of quantised blocks, a weight's values as the engine reads
+-- them, and comparisons.
 --
 --   NT.native(base)          the C library built into <base>/data/luamemo/native (nnkern/build.sh, as a user builds
---                            it) → { K = the pure-Lua twin, N = the library's kernels | nil, built, out (the build's
---                            output), have_cc, path }. Needs the test harness (a test file's own process).
+--                            it) → { K = the pure-Lua twin, N = the library's kernels | nil, S = the library as it
+--                            ships | nil, fast, built, out (the build's output), have_cc, path }. N computes exactly
+--                            (k.exact(true)), so its bits are the twin's on every machine; S is N but that its matmuls
+--                            and attention use what the library starts with, and fast says whether that is the fast
+--                            path (arm64, plan 7.14), whose results are only near the twin's (elsewhere S computes what
+--                            N does). Needs the test harness (a test file's own process).
+--   NT.FAST_COSINE           the least cosine between the fast path's outputs of the test models and the exact ones
 --   NT.random(seed)          → rnd() in (0, 1), normal(), irand(n) in 0 .. n − 1: eval/lib's MINSTD stream, the same
 --                            numbers every run and on every machine
 --   NT.TYPE_ID               a kernel type name ("q4_k") → its GGUF type id (12), from luamemo.nn.gguf.TYPES
@@ -18,7 +24,13 @@
 --                            spread) (F32 values around + normal() · spread, spread 0.1 when nil); B.ref = { W = { name
 --                            → { d_in, d_out, v, type } }, V = { name → values } }; B.write(path) writes the GGUF, with
 --                            o.tensors_extra added. Needs the test harness.
---   NT.cosine(a, b, n)       a: a float *, b: a 1-based list
+--   NT.cosine(a, b, n)       a: a float *, b: a 1-based list; −1 where it is no number (a NaN in either, a zero
+--                            vector), so that the least of several cosines never forgets one (math.min drops a NaN);
+--                            a check that wants a small cosine must refuse −1
+--   NT.floats_of(p, n)       n floats at p as a 1-based list
+--   NT.same_floats(a, b, n)  n floats at a and at b, bit for bit (the sign of a zero and the one NaN included)
+--                            → true | false, the first index (from 0) that differs
+--   NT.finite(p, n)          no NaN and no infinity in n floats at p, judged by their bits → true | false, the index
 --   NT.bits_of(p, n)         n floats at p as their bits (a 1-based list of integers)
 --   NT.same_bits(a, b)       → true | false, which value differs (or that the lengths do)
 --   NT.fenced()              → F, buffers that end where unmapped memory begins: F.alloc(nbytes, ctype, off) a zeroed
@@ -79,8 +91,24 @@ function NT.native(base)
     end
     r.K = assert(kernels.load({ kernels = "pure" }))
     r.N = r.built and assert(kernels.load({ kernels = "native", path = r.path })) or nil
+    local N = r.N
+    if N then
+        local start = N.exact()
+        r.fast = not start
+        N.exact(true)
+        local function as_shipped(fn)
+            return function(...)
+                N.exact(start)
+                local ok, err = pcall(fn, ...)
+                N.exact(true)
+                if not ok then error(err, 0) end
+            end
+        end
+        r.S = setmetatable({ linear = as_shipped(N.linear), attention = as_shipped(N.attention) }, { __index = N })
+    end
     return r
 end
+NT.FAST_COSINE = 0.999
 
 function NT.random(seed)
     local rnd = require("eval.lib").uniform(seed)
@@ -163,7 +191,26 @@ end
 function NT.cosine(a, b, n)
     local ab, aa, bb = 0, 0, 0
     for i = 0, n - 1 do ab = ab + a[i] * b[i + 1]; aa = aa + a[i] * a[i]; bb = bb + b[i + 1] * b[i + 1] end
-    return ab / math.sqrt(aa * bb)
+    local c = ab / math.sqrt(aa * bb)
+    return c == c and c or -1
+end
+
+function NT.floats_of(p, n)
+    local t = {}
+    for i = 0, n - 1 do t[i + 1] = p[i] end
+    return t
+end
+
+function NT.same_floats(a, b, n)
+    local ua, ub = ffi.cast("const uint32_t *", a), ffi.cast("const uint32_t *", b)
+    for i = 0, n - 1 do if ua[i] ~= ub[i] then return false, i end end
+    return true
+end
+
+function NT.finite(p, n)
+    local u = ffi.cast("const uint32_t *", p)
+    for i = 0, n - 1 do if u[i] % 0x80000000 >= 0x7f800000 then return false, i end end
+    return true
 end
 
 function NT.bits_of(p, n)

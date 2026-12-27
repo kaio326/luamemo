@@ -13,6 +13,8 @@
  *   7. nn_attention (each kind of cache, causal and not, 1 … 40 rows; its workers share one scratch buffer, a slot
  *      each), nn_store_v, nn_swiglu and nn_fwht give the same bytes with 2, 3, 4, 8 and 13 threads as with 1
  *   8. exit with workers alive (returning from main: the destructor joins them)
+ * All of it as the library ships; where that is the fast path (arm64: nnkern.h's nn_exact) 1 and 7 again on the exact
+ * code.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -258,9 +260,7 @@ static void check_attention(void) {
     for (int kind = NN_KV_F32; kind <= NN_KV_Q8_0; kind++) {
         const size_t vb = (size_t)NPAD * W * (kind == NN_KV_F32 ? 4 : 2);
         for (int i = 0; i < NPOS * W; i++) v[i] = (float)((int)(rnd() % 2001) - 1000) / 500.0f;
-        if (kind == NN_KV_Q8_0) nn_quant_q8_0(v, NPOS, W, Kc);
-        else if (kind == NN_KV_F16) nn_quant_f16(v, NPOS, W, Kc);
-        else memcpy(Kc, v, sizeof(float) * NPOS * W);
+        store_k(kind, v, NPOS, W, Kc);
         memset(V1, 0, vb);
         nn_threads(1);
         nn_store_v(kind, v, NPOS, W, V1, 0);
@@ -320,6 +320,13 @@ int main(void) {
     check_fork();
     check_rows();
     check_attention();
+    if (!nn_exact(-1)) {
+        printf("     the same two on the exact code:\n");
+        nn_exact(1);
+        check_same_bits();
+        check_attention();
+        nn_exact(0);
+    }
     /* 8: leave with workers running */
     struct job j = make_job(lin_type("q8_0"), 1, 512, 192);
     free(run_job(&j, 4));

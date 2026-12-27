@@ -2,11 +2,11 @@
 -- arguments (FFI pointers and counts), same results, for where no native library is built. luamemo.nn.kernels picks
 -- one.
 --
--- Same results means bit for bit: every float operation of the C library is done here in the same order and rounded
--- the same way — float32 rounding emulated (a sum or product of two floats is exact in a double, or its double
--- rounding is still the float's, so storing it to a float rounds as C does; a quotient or square root rounded twice,
--- double then float, is still the float one), a fused multiply-add and the libm functions (expf, cosf, sinf, powf,
--- tanhf)
+-- Same results means bit for bit (on arm64: the C library's with nn_exact(1), not its fast path's; plan 7.14): every
+-- float operation of the C library is done here in the same order and rounded the same way — float32 rounding emulated
+-- (a sum or product of two floats is exact in a double, or its double rounding is still the float's, so storing it to
+-- a float rounds as C does; a quotient or square root rounded twice, double then float, is still the float one), a
+-- fused multiply-add and the libm functions (expf, cosf, sinf, powf, tanhf)
 -- called through the FFI: the same libm the C library calls. nnkern.c's header has the semantics (ggml's, D17), the
 -- lanes of each dot and the block layouts.
 --
@@ -1014,5 +1014,8 @@ end
 -- The thread pool's interface (nnkern.c, plan 7.3): the twin computes on the caller's thread, with no workers.
 function M.nn_threads(_) return 1 end
 function M.nn_threads_state(running, sleeping) running[0], sleeping[0] = 0, 0 end
+
+-- Which arithmetic is in force (nnkern.h's nn_exact, plan 7.14): the twin has the exact one only.
+function M.nn_exact(_) return 1 end
 
 return M

@@ -106,10 +106,10 @@ jobs:
           bash eval/release/smoke.sh "luamemo-$v-1.rockspec"
 
   # nnkern on other architectures (plan 7.7). eval/nn/arch_check.sh cross-builds the kernels for arm64 and runs them
-  # under qemu as a Cortex-A72 (no dot product) and a Neoverse-N1 (SDOT): every kernel's bits against this x86-64
-  # runner's own build, the load-time answer (nn_isa_built, nn_isa_cpu) on both CPUs, and the SIGILL that answer
-  # prevents. Then nnkern.c compiled for riscv64, ppc64le and s390x with GCC and clang, so the file stays portable:
-  # compiled only, not supported.
+  # under qemu as a Cortex-A72 (the baseline), a Neoverse-N1 (dotprod, fp16) and a CPU with i8mm: every kernel's bits
+  # against this x86-64 runner's own build, the fast path's distance from them (plan 7.14), the load-time answer
+  # (nn_isa_built, nn_isa_cpu) on each CPU, and the SIGILL that answer prevents. Then nnkern.c compiled for riscv64,
+  # ppc64le and s390x with GCC and clang, so the file stays portable: compiled only, not supported.
   arch-check:
     name: nnkern on arm64 (qemu) and other architectures (compiled)
     runs-on: ubuntu-24.04
@@ -125,7 +125,7 @@ jobs:
           qemu-aarch64 --version | head -1
           aarch64-linux-gnu-gcc --version | head -1
 
-      - name: arm64 against x86-64, bit for bit
+      - name: arm64 against x86-64, the exact code bit for bit, the fast path within its limits
         run: bash eval/nn/arch_check.sh
 
       - name: riscv64, ppc64le, s390x (compiled only)
@@ -202,9 +202,11 @@ jobs:
   # at luamemo's pinned tag, built here, on the same pinned GGUF files (eval/nn/speed_models.lua), at 1, 2 and 4
   # threads: tok/s, CPU, peak RSS, each with its spread. Informational: the tables go to the job summary and an
   # artifact; the job never blocks. llama.cpp's ARM build sums in another order than the x86-64 AVX-512 build the engine
-  # reproduces (D17), so whether the outputs agree is reported, not required. On main and by hand, not on every pull
-  # request: it takes about half an hour a runner. Not when the Release workflow calls this one (a called workflow
-  # sees its caller's name and event: a release would otherwise wait on it).
+  # reproduces (D17), and the engine's fast path there (plan 7.14) in one of its own, so whether the outputs agree is
+  # reported, not required; eval/nn/quality_check.lua first bounds how far the fast path is from the exact code, and a
+  # limit passed turns the job red. On main and by hand, not on every pull request: it takes about 40 minutes on Linux,
+  # 80 on macOS. Not when the Release workflow calls this one (a called workflow sees its caller's name and event: a
+  # release would otherwise wait on it).
   speed-arm:
     name: speed against llama.cpp (${{ matrix.os }})
     if: github.workflow == 'CI' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
@@ -284,6 +286,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/models"
           # shellcheck disable=SC2086  # MODELS is a list of names
           luajit eval/nn/speed_models.lua fetch "$RUNNER_TEMP/models" $MODELS
+          # (one line, the two steps' model arguments; no white space in the paths)
+          # shellcheck disable=SC2086
+          flags="$(luajit eval/nn/speed_models.lua flags "$RUNNER_TEMP/models" $MODELS)"
+          echo "MODEL_FLAGS=$flags" >> "$GITHUB_ENV"
 
       - name: Save the models
         if: steps.models.outputs.cache-hit != 'true'
@@ -292,13 +298,19 @@ jobs:
           path: ${{ runner.temp }}/models
           key: speed-models-${{ hashFiles('eval/nn/speed_models.lua') }}
 
+      # (arm64's fast path, plan 7.14, against the same library's exact code: perplexity, top tokens, vectors)
+      - name: Quality of the arithmetic as it ships
+        run: |
+          set -o pipefail
+          # shellcheck disable=SC2086  # MODEL_FLAGS is a list of arguments
+          luajit eval/nn/quality_check.lua $MODEL_FLAGS --threads 3 | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Speed
+        if: ${{ !cancelled() }}   # (a quality failure fails the job, and the numbers are still wanted)
         run: |
           set -o pipefail   # (the default shell has no pipefail: a failed benchmark would pass as tee's success)
-          # shellcheck disable=SC2086  # MODELS is a list of names
-          flags="$(luajit eval/nn/speed_models.lua flags "$RUNNER_TEMP/models" $MODELS)"
-          # shellcheck disable=SC2086  # flags is a list of arguments (no white space in the paths)
-          luajit eval/nn/speed_bench.lua $flags --llama-ref "$RUNNER_TEMP/ref/llama_ref" --threads 1,2,4 --force \
+          # shellcheck disable=SC2086  # MODEL_FLAGS is a list of arguments
+          luajit eval/nn/speed_bench.lua $MODEL_FLAGS --llama-ref "$RUNNER_TEMP/ref/llama_ref" --threads 1,2,4 --force \
             --out "$RUNNER_TEMP/speed.json" | tee "$RUNNER_TEMP/speed.md" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the numbers

@@ -2,31 +2,48 @@
  * eval/nn/arch_check.sh builds it with nnkern/nnkern.c (-DNN_STATIC) for x86-64 and arm64 and compares the outputs.
  *
  * One line per kernel and shape, "<name> <shape> <FNV-1a 64 of the output bytes>": two builds give the same bits iff
- * their lines are equal (plan D17: every build gives x86-64 AVX-512 ggml's bits, which eval/nn/kern_check.sh checks on
- * x86-64). The 1- and 3-thread outputs are compared here, a difference printed as THREADS-DIFFER and exit 1.
+ * their lines are equal (plan D17: every build computing exactly gives x86-64 AVX-512 ggml's bits, which
+ * eval/nn/kern_check.sh checks on x86-64). A line ends in " fast" where a build with a fast path (plan 7.14, arm64) may
+ * give other bits; which rows of a case those are is written here once (linear_fast, attn_fast), for every build.
+ * Checked here, exit 1: the 1- and 3-thread outputs are the same (THREADS-DIFFER), no NaN but luamemo's one leaves a
+ * kernel (RAW-NAN), NaNs planted in the weights, the input and the cache reach what they must and nothing else
+ * (NAN-ROWS, NAN-CACHE), and on a fast path a row longer than a step's kernel takes has the batch's bits (LONG-ROW).
  *   arch_check            the kernels (conversions, special values through the row conversions, dequantisations,
- *                         every linear type at 1–40 rows, the graph ops,
- *                         attention and its scores over each kind of cache (NN_KV_*) of 50, 302 and 600 positions for
- *                         1–40 rows)
+ *                         every linear type at 1–40 rows, those with a fast path at 70 rows of 267 outputs (272 repacked)
+ *                         and at one row longer than a step's kernel takes, the graph ops, attention and its scores
+ *                         over each kind of cache (NN_KV_*) of 50, 302 and 600 positions for 1–24 rows, the planted
+ *                         NaNs)
  *   arch_check --all-f16  every float bit pattern through nn_quant_f16 and nn_quant_f16f (their vector paths: F16C,
  *                         NEON's fcvtn)
  *   arch_check --isa      "built 0x.. cpu 0x..": nn_isa_built and nn_isa_cpu, the answer kernels.lua loads by; only
- *                         baseline code runs before it, so a build for sets the CPU lacks still answers */
+ *                         baseline code runs before it, so a build for sets the CPU lacks still answers
+ *   arch_check --exact …  nn_exact(1) first (plan 7.14): an arm64 build with the fast path must then print x86's lines
+ *   arch_check --values FILE   the linear kernels' and attention's outputs themselves into FILE, on inputs without
+ *                         frand's large values (which are infinite as halves), for:
+ *   arch_check --compare EXACT FAST   two such files: every row with no fast path the same bits; the others different
+ *                         somewhere in every case (the path was taken) and within their tolerance (TOL, below), an error
+ *                         being |fast − exact| over its row's largest |exact|; no NaN, no infinity. Exit 1 otherwise.
+ * Every buffer ends at a page with no access: a kernel that reads or writes past one dies here. */
+#define _DEFAULT_SOURCE   /* MAP_ANONYMOUS */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include "lin_types.h"   /* (nnkern.h, and every type and linear kernel as data) */
 
 static uint64_t rs = 0x9e3779b97f4a7c15ull;
 static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
-static float frand(void) {   /* mostly in (−2, 2), some exact zeros, −0, and a few large values */
+static FILE *values_to = NULL;   /* --values */
+static float frand(void) {   /* mostly in (−2, 2), some exact zeros, −0, and a few large values (not with --values) */
     const uint64_t r = rnd();
     switch (r % 64) {
     case 0: return 0.0f;
     case 1: return -0.0f;
-    case 2: return (float)((int64_t)(r >> 40) - (1 << 23)) * 4.0f;
+    case 2: if (!values_to) return (float)((int64_t)(r >> 40) - (1 << 23)) * 4.0f;
+    /* fall through */
     default: return ((float)(r >> 40) / (float)(1 << 24)) * 4.0f - 2.0f;
     }
 }
@@ -37,11 +54,75 @@ static uint64_t fnv(const void *p, size_t n) {
     return h;
 }
 static int bad = 0;
-static void line(const char *name, const char *shape, uint64_t h1, uint64_t h3) {
-    printf("%s %s %016llx\n", name, shape, (unsigned long long)h1);
+static void line_of(const char *name, const char *shape, uint64_t h1, uint64_t h3, int fast) {
+    printf("%s %s %016llx%s\n", name, shape, (unsigned long long)h1, fast ? " fast" : "");
     if (h1 != h3) { printf("THREADS-DIFFER %s %s %016llx\n", name, shape, (unsigned long long)h3); bad = 1; }
 }
-static void *zalloc(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) { perror("calloc"); exit(2); } return p; }
+static void line(const char *name, const char *shape, uint64_t h1, uint64_t h3) { line_of(name, shape, h1, h3, 0); }
+/* n zero bytes that end at a page with no access (n a multiple of what is read there: the kernels take any address) */
+static struct { char *p, *base; size_t len; } live[64];
+static void *zalloc(size_t n) {
+    const size_t pg = (size_t)sysconf(_SC_PAGESIZE), len = (n + pg - 1) / pg * pg + pg;
+    char *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED || mprotect(base + len - pg, pg, PROT_NONE)) { perror("mmap"); exit(2); }
+    for (int i = 0; i < 64; i++)
+        if (!live[i].base) {
+            live[i].p = base + len - pg - n; live[i].base = base; live[i].len = len;
+            return live[i].p;
+        }
+    fprintf(stderr, "arch_check: more than 64 buffers\n");
+    exit(2);
+}
+static void zfree(void *p) {
+    for (int i = 0; i < 64; i++)
+        if (live[i].base && live[i].p == (char *)p) { munmap(live[i].base, live[i].len); live[i].base = NULL; return; }
+    fprintf(stderr, "arch_check: zfree of what zalloc did not give\n");
+    exit(2);
+}
+/* --values: rows of width floats under a name and a shape; the first `fast` of them may take a fast path */
+struct rec { char name[32], shape[32]; int32_t rows, width, fast; };
+static void values(const char *name, const char *shape, const float *v, int rows, int width, int fast) {
+    struct rec r = { .rows = rows, .width = width, .fast = fast };
+    if (!values_to) return;
+    snprintf(r.name, sizeof r.name, "%s", name);
+    snprintf(r.shape, sizeof r.shape, "%s", shape);
+    if (fwrite(&r, sizeof r, 1, values_to) != 1 || fwrite(v, 4, (size_t)rows * width, values_to) != (size_t)rows * width) {
+        perror("arch_check: --values");
+        exit(2);
+    }
+}
+/* every float a number or luamemo's one NaN (LuaJIT misreads another) */
+static void canonical(const char *name, const char *shape, const float *v, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint32_t b;
+        memcpy(&b, v + i, 4);
+        if (v[i] != v[i] && b != 0x7fc00000u) {
+            printf("RAW-NAN %s %s value %zu 0x%08x\n", name, shape, i, b);
+            bad = 1;
+            return;
+        }
+    }
+}
+/* a kernel's rows × width outputs at 1 and at 3 threads: the line, the NaNs, the values */
+static void result(const char *name, const char *shape, const float *v1, const float *v3, int rows, int width, int fast) {
+    const size_t n = (size_t)rows * width;
+    line_of(name, shape, fnv(v1, n * 4), fnv(v3, n * 4), fast > 0);
+    canonical(name, shape, v1, n);
+    values(name, shape, v1, rows, width, fast);
+}
+/* how many of a call's rows, from the first, may have other bits on the fast path of a build that has one: every row of
+ * a matmul over Q8_0 input — but the repacked types' exact kernels already add a block's products as one integer, as
+ * the fast batch does, so there only one row of 4 to 256 blocks (fast_linear.h's step, 4 lanes) may differ; of
+ * attention the blocks of NN_ATTN_BLOCK rows, but not a last one of fewer than 4, and only heads of a multiple of 8
+ * values, up to 256 */
+static int linear_fast(const struct lin_type *L, int rows, int d_in) {
+    if (strcmp(L->vec, "q8_0")) return 0;
+    return L->gran == 1 || (rows == 1 && d_in >= 4 * 32 && d_in <= 256 * 32) ? rows : 0;
+}
+static int attn_fast(int n, int hd) {
+    const int rest = n % NN_ATTN_BLOCK;
+    return hd % 8 || hd > 256 ? 0 : rest < 4 ? n - rest : n;
+}
 static void put_f16(uint8_t *p, float f) { const uint16_t h = nn_f32_to_f16(f); memcpy(p, &h, 2); }
 static float small_scale(void) { return ((float)(rnd() >> 40) / (float)(1 << 24)) * 0.05f + 0.001f; }
 
@@ -71,8 +152,54 @@ static void quant(const char *v, const float *x, int rows, int n, void *out) {
     else { fprintf(stderr, "arch_check: no conversion to %s\n", v); exit(2); }
 }
 
+/* a linear kernel at one size, with and without a bias; and the input conversion it reads */
+static void linear_case(const struct lin_type *L, int rows, int d_in, int d_out) {
+    uint8_t *W = zalloc(val_bytes(L->wtype, (size_t)d_in * d_out));
+    fill_w(L->wtype, W, d_in * d_out);
+    float *x = zalloc((size_t)rows * d_in * 4), *bias = zalloc(d_out * 4);
+    for (int i = 0; i < rows * d_in; i++) x[i] = frand();
+    for (int i = 0; i < d_out; i++) bias[i] = frand();
+    const size_t xb = val_bytes(L->vec, (size_t)rows * d_in);
+    void *xq = zalloc(xb);
+    quant(L->vec, x, rows, d_in, xq);
+    float *o1 = zalloc((size_t)rows * d_out * 4), *o3 = zalloc((size_t)rows * d_out * 4);
+    for (int with_bias = 0; with_bias < 2; with_bias++) {
+        nn_threads(1); L->fn(xq, rows, d_in, W, d_out, with_bias ? bias : NULL, o1);
+        nn_threads(3); L->fn(xq, rows, d_in, W, d_out, with_bias ? bias : NULL, o3);
+        char shape[64], name[64];
+        snprintf(shape, sizeof shape, "%dx%dx%d%s", rows, d_in, d_out, with_bias ? "+b" : "");
+        snprintf(name, sizeof name, "linear_%s", L->name);
+        result(name, shape, o1, o3, rows, d_out, linear_fast(L, rows, d_in));
+    }
+    char qn[64], qs[64];
+    snprintf(qn, sizeof qn, "quant_%s", L->vec);
+    snprintf(qs, sizeof qs, "%dx%d", rows, d_in);
+    const uint64_t hq = fnv(xq, xb);
+    line(qn, qs, hq, hq);
+    zfree(W); zfree(x); zfree(bias); zfree(xq); zfree(o1); zfree(o3);
+}
+/* one row of more blocks than the step's kernel holds (nnkern.c's Q8_ROW_MAX, 256): it goes to the batch's, so a build
+ * on its fast path gives the first of two rows' bits */
+static void long_row(const struct lin_type *L) {
+    enum { DI = 320 * 32, DO = 8 };
+    uint8_t *W = zalloc(val_bytes(L->wtype, DI * DO)), *xq = zalloc(val_bytes("q8_0", 2 * DI));
+    float *x = zalloc(2 * DI * 4), *o1 = zalloc(DO * 4), *o3 = zalloc(DO * 4), *two = zalloc(2 * DO * 4);
+    fill_w(L->wtype, W, DI * DO);
+    for (int i = 0; i < 2 * DI; i++) x[i] = frand();
+    nn_quant_q8_0(x, 2, DI, xq);
+    nn_threads(1); L->fn(xq, 1, DI, W, DO, NULL, o1);
+    nn_threads(3); L->fn(xq, 1, DI, W, DO, NULL, o3);
+    L->fn(xq, 2, DI, W, DO, NULL, two);
+    char name[32];
+    snprintf(name, sizeof name, "linear_%s", L->name);
+    result(name, "long_row", o1, o3, 1, DO, linear_fast(L, 1, DI));
+    if (!nn_exact(-1) && memcmp(o1, two, DO * 4)) { printf("LONG-ROW %s: not the batch's bits\n", name); bad = 1; }
+    zfree(W); zfree(xq); zfree(x); zfree(o1); zfree(o3); zfree(two);
+}
 /* every linear type: three shapes (a tail for the float types), 1–40 rows (a step, the tiles, the outer product,
- * the K-quant tiles from 8), with and without a bias; and the input conversion it reads */
+ * the K-quant tiles from 8); those with a fast path also past its passes of 64 rows and 256 outputs (fast_linear.h's
+ * FQ_ROWS, FQ_OUTS), both ending in part of a tile (a repacked type's outputs, a multiple of 8, in a whole one), and at
+ * one long row */
 static void linear_cases(void) {
     static const int ROWS[] = { 1, 2, 3, 5, 8, 17, 40 };
     for (int c = 0; c < N_LIN_TYPES; c++) {
@@ -83,33 +210,11 @@ static void linear_cases(void) {
         const int shapes[][2] = { { blk == 1 ? 100 : blk * 3, 48 }, { blk == 1 ? 576 : blk * 6, 48 },
                                   { blk == 256 ? 9 * 256 : 33 * 32, L->gran == 8 ? 24 : 17 } };
         for (size_t si = 0; si < sizeof shapes / sizeof shapes[0]; si++)
-            for (size_t ri = 0; ri < sizeof ROWS / sizeof ROWS[0]; ri++) {
-                const int rows = ROWS[ri], d_in = shapes[si][0], d_out = shapes[si][1];
-                if (rows < L->min_rows) continue;
-                uint8_t *W = zalloc(val_bytes(L->wtype, (size_t)d_in * d_out));
-                fill_w(L->wtype, W, d_in * d_out);
-                float *x = zalloc((size_t)rows * d_in * 4), *bias = zalloc(d_out * 4);
-                for (int i = 0; i < rows * d_in; i++) x[i] = frand();
-                for (int i = 0; i < d_out; i++) bias[i] = frand();
-                const size_t xb = val_bytes(L->vec, (size_t)rows * d_in);
-                void *xq = zalloc(xb);
-                quant(L->vec, x, rows, d_in, xq);
-                float *o1 = zalloc((size_t)rows * d_out * 4), *o3 = zalloc((size_t)rows * d_out * 4);
-                for (int with_bias = 0; with_bias < 2; with_bias++) {
-                    nn_threads(1); L->fn(xq, rows, d_in, W, d_out, with_bias ? bias : NULL, o1);
-                    nn_threads(3); L->fn(xq, rows, d_in, W, d_out, with_bias ? bias : NULL, o3);
-                    char shape[64], name[64];
-                    snprintf(shape, sizeof shape, "%dx%dx%d%s", rows, d_in, d_out, with_bias ? "+b" : "");
-                    snprintf(name, sizeof name, "linear_%s", L->name);
-                    line(name, shape, fnv(o1, (size_t)rows * d_out * 4), fnv(o3, (size_t)rows * d_out * 4));
-                }
-                char qn[64], qs[64];
-                snprintf(qn, sizeof qn, "quant_%s", L->vec);
-                snprintf(qs, sizeof qs, "%dx%d", rows, d_in);
-                const uint64_t hq = fnv(xq, xb);
-                line(qn, qs, hq, hq);
-                free(W); free(x); free(bias); free(xq); free(o1); free(o3);
-            }
+            for (size_t ri = 0; ri < sizeof ROWS / sizeof ROWS[0]; ri++)
+                if (ROWS[ri] >= L->min_rows) linear_case(L, ROWS[ri], shapes[si][0], shapes[si][1]);
+        if (strcmp(L->vec, "q8_0")) continue;
+        linear_case(L, 70, 64, L->gran == 8 ? 272 : 267);
+        long_row(L);
     }
 }
 
@@ -182,7 +287,7 @@ static void dequants(void) {
         snprintf(shape, sizeof shape, "%d", D[i].n);
         const uint64_t h = fnv(o, (size_t)D[i].n * 4);
         line(name, shape, h, h);
-        free(w); free(o);
+        zfree(w); zfree(o);
     }
 }
 
@@ -213,7 +318,7 @@ static void graph_ops(void) {
         nn_threads(3); nn_swiglu(g, u, 1, SWEEP, e3);
         line("swiglu", pass ? "-128..128" : "every_exponent", fnv(e1, SWEEP * 4), fnv(e3, SWEEP * 4));
     }
-    free(g); free(u); free(e1); free(e3);
+    zfree(g); zfree(u); zfree(e1); zfree(e3);
     memcpy(o1, x, bytes);
     memcpy(o3, x, bytes);
     nn_threads(1); nn_add(o1, y, rows * n);
@@ -241,29 +346,35 @@ static void graph_ops(void) {
     nn_threads(1); nn_fwht(o1, rows, heads * hd, hd);
     nn_threads(3); nn_fwht(o3, rows, heads * hd, hd);
     line("fwht", "40x576/64", fnv(o1, rb), fnv(o3, rb));
-    free(x); free(y); free(w); free(b); free(o1); free(o3); free(s); free(cache);
+    zfree(x); zfree(y); zfree(w); zfree(b); zfree(o1); zfree(o3); zfree(s); zfree(cache);
 }
 
 static void attention_cases(void) {
     const int nh = 6, group = 3, nkv = nh / group;
-    static const int NPOS[] = { 50, 302, 600 }, NS[] = { 1, 4, 17, 40 };
-    static const struct { const char *name; int kind, hd; } CASES[] = {
-        { "f32", NN_KV_F32, 64 }, { "f16", NN_KV_F16, 64 }, { "q8_0", NN_KV_Q8_0, 64 },
-        { "f32_h32", NN_KV_F32, 32 },   /* (MiniLM's) */
-        { "f32_h80", NN_KV_F32, 80 },   /* (64 values as lanes, 16 one by one) */
+    /* (rows: a step; less than the 4 fast_attn.h takes; 4; a last block of 3; one of 8) */
+    static const int NPOS[] = { 50, 302, 600 }, NS[] = { 1, 3, 4, 19, 24 };
+    static const struct { const char *name; int kind, hd, tight, npos; } CASES[] = {
+        /* (tight: npad = npos; npos: how many of NPOS — the first is enough where only the head's size is new) */
+        { "f32", NN_KV_F32, 64, 0, 3 }, { "f16", NN_KV_F16, 64, 0, 3 }, { "q8_0", NN_KV_Q8_0, 64, 0, 3 },
+        { "f32_h32", NN_KV_F32, 32, 0, 3 },    /* (MiniLM's) */
+        { "f32_h80", NN_KV_F32, 80, 0, 3 },    /* (64 values as lanes, 16 one by one) */
+        { "f16_h24", NN_KV_F16, 24, 0, 3 },    /* (fast_attn.h: less than the 32 values it widens after) */
+        { "f16_h256", NN_KV_F16, 256, 0, 1 },  /* (the widest it takes; then the first wider ones, and heads that end in 4) */
+        { "f16_h264", NN_KV_F16, 264, 0, 1 }, { "f32_h264", NN_KV_F32, 264, 0, 1 },
+        { "f16_h12", NN_KV_F16, 12, 0, 1 }, { "f32_h12", NN_KV_F32, 12, 0, 1 },
+        { "f16_tight", NN_KV_F16, 64, 1, 3 }, { "f32_tight", NN_KV_F32, 32, 1, 3 },
     };
     for (size_t ci = 0; ci < sizeof CASES / sizeof CASES[0]; ci++)
-        for (size_t pi = 0; pi < sizeof NPOS / sizeof NPOS[0]; pi++) {
+        for (int pi = 0; pi < CASES[ci].npos; pi++) {
             const char *const cname = CASES[ci].name;
             const int kind = CASES[ci].kind, hd = CASES[ci].hd;
-            const int npos = NPOS[pi], npad = (npos + 255) / 256 * 256, ctx = npad, es = kind == NN_KV_F32 ? 4 : 2;
+            const int npos = NPOS[pi], ctx = (npos + 255) / 256 * 256, npad = CASES[ci].tight ? npos : ctx;
+            const int es = kind == NN_KV_F32 ? 4 : 2;
             const int W = nkv * hd;
             float *kv = zalloc((size_t)ctx * W * 4);
             for (int i = 0; i < npos * W; i++) kv[i] = frand();
             uint8_t *Kc = zalloc((size_t)ctx * W * es), *Vc = zalloc((size_t)ctx * W * es);
-            if (kind == NN_KV_Q8_0) nn_quant_q8_0(kv, npos, W, Kc);
-            else if (kind == NN_KV_F16) nn_quant_f16(kv, 1, npos * W, (uint16_t *)Kc);
-            else memcpy(Kc, kv, (size_t)npos * W * 4);
+            store_k(kind, kv, npos, W, Kc);
             for (int i = 0; i < npos * W; i++) kv[i] = frand();
             nn_store_v(kind, kv, npos, W, Vc, 0);
             char ps[16], name[32];
@@ -292,14 +403,172 @@ static void attention_cases(void) {
                     nn_attention(&at);
                     char shape[64];
                     snprintf(shape, sizeof shape, "n%d_pos%d", n, npos);
-                    snprintf(name, sizeof name, causal ? "attention_%s" : "attention_all_%s", cname);
-                    line(name, shape, fnv(A1, (size_t)n * nh * hd * 4), fnv(A3, (size_t)n * nh * hd * 4));
-                    snprintf(name, sizeof name, causal ? "scores_%s" : "scores_all_%s", cname);
-                    line(name, shape, fnv(S1, sb), fnv(S3, sb));
-                    free(Q); free(A1); free(A3); free(S1); free(S3);
+                    const int fast = attn_fast(n, hd) * nh;
+                    snprintf(name, sizeof name, "attention_%s%s", cname, causal ? "" : "_all");
+                    result(name, shape, A1, A3, n * nh, hd, fast);
+                    snprintf(name, sizeof name, "scores_%s%s", cname, causal ? "" : "_all");
+                    result(name, shape, S1, S3, n * nh, npad, kind == NN_KV_Q8_0 ? 0 : fast);   /* (a Q8_0 K's: exact) */
+                    zfree(Q); zfree(A1); zfree(A3); zfree(S1); zfree(S3);
                 }
-            free(kv); free(Kc); free(Vc); free(S);
+            zfree(kv); zfree(Kc); zfree(Vc); zfree(S);
         }
+}
+
+/* NaNs with a payload, as a hostile file can hold them: what comes out is a number or the one NaN (canonical) */
+static const uint16_t NAN16 = 0x7d37;
+static const uint32_t NAN32 = 0x7fa12345u;
+/* in a weight's scale and an input's scale, of every type over Q8_0 input */
+static void linear_nan_cases(void) {
+    enum { DI = 32 * 5, DO = 24 };
+    for (int t = 0; t < N_LIN_TYPES; t++) {
+        const struct lin_type *L = &LIN_TYPES[t];
+        if (strcmp(L->vec, "q8_0")) continue;
+        const size_t wb = val_bytes(L->wtype, DI), xs = val_bytes("q8_0", DI);
+        for (int rows = 1; rows <= 6; rows += 5) {
+            uint8_t *W = zalloc(wb * DO), *xq = zalloc(xs * rows);
+            float *x = zalloc((size_t)rows * DI * 4), *o1 = zalloc((size_t)rows * DO * 4), *o3 = zalloc((size_t)rows * DO * 4);
+            fill_w(L->wtype, W, DI * DO);
+            for (int i = 0; i < rows * DI; i++) x[i] = (float)(i % 7) - 3.0f;
+            nn_quant_q8_0(x, rows, DI, xq);
+            memcpy(W + 3 * wb + val_bytes(L->wtype, 32), &NAN16, 2);             /* weight row 3, block 1 */
+            if (rows > 1) memcpy(xq + 4 * xs + val_bytes("q8_0", 128), &NAN16, 2);   /* input row 4, block 4 */
+            nn_threads(1); L->fn(xq, rows, DI, W, DO, NULL, o1);
+            nn_threads(3); L->fn(xq, rows, DI, W, DO, NULL, o3);
+            char name[32], shape[32];
+            snprintf(name, sizeof name, "linear_%s", L->name);
+            snprintf(shape, sizeof shape, "nan_%d", rows);
+            result(name, shape, o1, o3, rows, DO, linear_fast(L, rows, DI));
+            for (int i = 0; i < rows * DO; i++)
+                if ((o1[i] != o1[i]) != (i % DO == 3 || i / DO == 4)) {
+                    printf("NAN-ROWS %s %s value %d\n", name, shape, i);
+                    bad = 1;
+                    break;
+                }
+            zfree(W); zfree(xq); zfree(x); zfree(o1); zfree(o3);
+        }
+    }
+}
+/* in K and V: past every row's positions nothing changes (the cache beyond them is never read), at a position the rows
+ * see the outputs that read it are NaN */
+static void attention_nan_cases(void) {
+    static const struct { const char *name; int kind; } K[] = { { "f32", NN_KV_F32 }, { "f16", NN_KV_F16 }, { "q8_0", NN_KV_Q8_0 } };
+    static const char *const PASS[] = { "nan_none", "nan_unseen", "nan_seen" };
+    enum { HD = 32, NH = 2, N = 9, NPOS = 21, CTX = 256 };
+    for (size_t t = 0; t < 3; t++) {
+        const int kind = K[t].kind, vs = kind == NN_KV_F32 ? 4 : 2;
+        const size_t ks = kind == NN_KV_Q8_0 ? val_bytes("q8_0", HD) : (size_t)HD * vs, W = NH * HD;
+        uint8_t *Kc = zalloc(CTX * NH * ks), *Vc = zalloc(CTX * W * vs);
+        float *kv = zalloc(NPOS * W * 4), *Q = zalloc(N * W * 4), *S = zalloc((size_t)NN_ATTN_SLOTS * NN_ATTN_BLOCK * (CTX + HD) * 4);
+        float *kq = zalloc(N * NH * CTX * 4), *A[3];
+        for (int i = 0; i < 3; i++) A[i] = zalloc(N * W * 4);
+        for (size_t i = 0; i < NPOS * W; i++) kv[i] = (float)(rnd() % 1000) * 0.002f - 1.0f;
+        for (size_t i = 0; i < N * W; i++) Q[i] = (float)(rnd() % 1000) * 0.002f - 1.0f;
+        store_k(kind, kv, NPOS, W, Kc);
+        nn_store_v(kind, kv, NPOS, W, Vc, 0);
+        struct nn_attn at = { .kv = kind, .causal = 1, .Q = Q, .n = N, .nh = NH, .group = 1, .hd = HD, .Kc = Kc, .Vc = Vc,
+                              .npos = NPOS, .npad = CTX, .scale = 0.2f, .S = S, .kq = kq };
+        const void *const nan = vs == 4 ? (const void *)&NAN32 : (const void *)&NAN16;
+        nn_threads(1);
+        for (int pass = 0; pass < 3; pass++) {
+            if (pass == 1)   /* past the last position */
+                for (int j = NPOS; j < CTX; j++) {
+                    for (size_t h = 0; h < NH; h++) memcpy(Kc + (j * NH + h) * ks, nan, vs);
+                    for (size_t c = 0; c < W; c++) memcpy(Vc + (c * CTX + j) * vs, nan, vs);
+                }
+            if (pass == 2) {   /* head 0's K at position 3, head 1's V at position 2 */
+                memcpy(Kc + 3 * NH * ks, nan, vs);
+                memcpy(Vc + ((HD + 5) * CTX + 2) * vs, nan, vs);
+            }
+            at.A = A[pass];
+            nn_attention(&at);
+            char name[32];
+            snprintf(name, sizeof name, "attention_%s", K[t].name);
+            result(name, PASS[pass], A[pass], A[pass], N * NH, HD, attn_fast(N, HD) * NH);
+            canonical(name, PASS[pass], kq, N * NH * CTX);
+        }
+        int nans = 0;
+        for (size_t i = 0; i < N * W; i++) nans += A[2][i] != A[2][i];
+        if (memcmp(A[0], A[1], N * W * 4) || nans != N * (HD + 1)) {   /* (all of head 0; output 5 of head 1) */
+            printf("NAN-CACHE attention_%s: %d NaNs\n", K[t].name, nans);
+            bad = 1;
+        }
+        zfree(Kc); zfree(Vc); zfree(kv); zfree(Q); zfree(S); zfree(kq);
+        for (int i = 0; i < 3; i++) zfree(A[i]);
+    }
+}
+
+/* How far from exact a fast row may be, by the start of its kernel's name: about three times what the inputs here give.
+ * Halves (attention over an F16 cache) round at 2^-11, and these random values cancel in the sums far more than a
+ * model's do. */
+static const struct { const char *name; double tol; } TOL[] = {
+    { "linear_", 4e-6 }, { "scores_f32", 1.6e-6 }, { "scores_f16", 1e-2 }, { "attention_f32", 4e-6 },
+    { "attention_f16", 2e-2 }, { "attention_q8_0", 6e-3 },
+};
+static double tolerance(const char *name) {
+    for (size_t t = 0; t < sizeof TOL / sizeof TOL[0]; t++)
+        if (!strncmp(TOL[t].name, name, strlen(TOL[t].name))) return TOL[t].tol;
+    return 0;
+}
+static int compare_values(const char *pa, const char *pb) {
+    FILE *f[2] = { fopen(pa, "rb"), fopen(pb, "rb") };
+    if (!f[0] || !f[1]) { perror("arch_check: --compare"); return 2; }
+    struct { char name[32]; double worst; long n, differ; int fail; } k[96];   /* (n, differ: of the fast rows) */
+    const int max = (int)(sizeof k / sizeof k[0]);
+    int nk = 0;
+    for (;;) {
+        struct rec r[2];
+        const size_t got = fread(&r[0], sizeof r[0], 1, f[0]), got1 = fread(&r[1], sizeof r[1], 1, f[1]);
+        if (!got && !got1) break;
+        if (got != got1 || memcmp(&r[0], &r[1], sizeof r[0])) { printf("arch_check: the files hold different cases\n"); return 1; }
+        const size_t w = (size_t)r[0].width;
+        float *v[2] = { zalloc(w * 4), zalloc(w * 4) };
+        int i = 0;
+        while (i < nk && strcmp(k[i].name, r[0].name)) i++;
+        if (i == nk) {
+            if (nk == max) { printf("arch_check: more than %d kernels\n", max); return 1; }
+            memset(&k[nk], 0, sizeof k[nk]);
+            memcpy(k[nk++].name, r[0].name, sizeof r[0].name);
+        }
+        const double tol = tolerance(r[0].name);
+        const char *wrong = NULL;   /* the case's first failure */
+        long taken = 0;
+        for (int row = 0; row < r[0].rows; row++) {
+            if (fread(v[0], 4, w, f[0]) != w || fread(v[1], 4, w, f[1]) != w) { printf("arch_check: a file ends early\n"); return 1; }
+            double top = 0, err = 0;
+            long differ = 0;
+            int finite = 1;
+            for (size_t c = 0; c < w; c++) {
+                finite = finite && isfinite(v[0][c]) && isfinite(v[1][c]);
+                top = fmax(top, fabs((double)v[0][c]));
+                err = fmax(err, fabs((double)v[1][c] - v[0][c]));   /* (fmax drops a NaN: finite says so) */
+                differ += memcmp(&v[0][c], &v[1][c], 4) != 0;
+            }
+            if (!finite && !wrong) wrong = "a NaN or an infinity";
+            if (row >= r[0].fast) {
+                if (differ && !wrong) wrong = "a row that has no fast path has other bits";
+                continue;
+            }
+            const double e = err == 0 ? 0 : err / top;
+            if (e > tol && !wrong) wrong = "past the tolerance";
+            if (e > k[i].worst) k[i].worst = e;
+            taken += differ;
+            k[i].n += (long)w;
+        }
+        k[i].differ += taken;
+        if (r[0].fast && !taken && !wrong) wrong = "the exact bits: the fast path was not taken";
+        if (wrong) { printf("  FAIL %s %s: %s\n", r[0].name, r[0].shape, wrong); k[i].fail = 1; }
+        zfree(v[0]); zfree(v[1]);
+    }
+    fclose(f[0]); fclose(f[1]);
+    if (nk == 0) { printf("arch_check: nothing to compare\n"); return 1; }
+    int fail = 0;
+    for (int i = 0; i < nk; i++) {
+        if (k[i].n)
+            printf("%s %-24s worst %.2e (at most %.1e), %ld of %ld values differ\n", k[i].fail ? "  FAIL" : "  ok  ", k[i].name,
+                   k[i].worst, tolerance(k[i].name), k[i].differ, k[i].n);
+        fail |= k[i].fail;
+    }
+    return fail;
 }
 
 /* every float bit pattern through the row conversions to F16 and to F16 held as a float */
@@ -318,7 +587,7 @@ static void all_f16(void) {
     }
     line("quant_f16", "all2^32", hh, hh);
     line("quant_f16f", "all2^32", hf, hf);
-    free(x); free(f); free(h);
+    zfree(x); zfree(f); zfree(h);
 }
 
 int main(int argc, char **argv) {
@@ -327,12 +596,27 @@ int main(int argc, char **argv) {
         printf("built 0x%x cpu 0x%x\n", nn_isa_built(), nn_isa_cpu());
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "--exact")) {
+        if (nn_exact(1) != 1) { fprintf(stderr, "arch_check: nn_exact(1) is refused\n"); return 2; }
+        argc--; argv++;
+    }
     if (argc > 1 && !strcmp(argv[1], "--all-f16")) { all_f16(); return bad; }
+    if (argc > 3 && !strcmp(argv[1], "--compare")) return compare_values(argv[2], argv[3]);
+    if (argc > 2 && !strcmp(argv[1], "--values")) {
+        if (!(values_to = fopen(argv[2], "wb"))) { perror(argv[2]); return 2; }
+        linear_cases();
+        attention_cases();
+        if (fclose(values_to)) { perror(argv[2]); return 2; }
+        return bad;
+    }
+    if (argc > 1) { fprintf(stderr, "arch_check: unknown arguments (see the header)\n"); return 2; }
     conversions();
     special_rows();
     dequants();
     linear_cases();
     graph_ops();
     attention_cases();
+    linear_nan_cases();
+    attention_nan_cases();
     return bad;
 }

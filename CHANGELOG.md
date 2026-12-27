@@ -222,25 +222,34 @@ shared helpers, are development tooling.
   and `test_nn_fixture` runs tiny models against llama.cpp's own answers, pinned in `eval/fixtures/nn/` — CI has
   no llama.cpp.
 - **Added (development): on x86-64 the engine is faster and lighter than llama.cpp with flash attention off, still bit
-  for bit the same; on arm64 it is lighter but much slower (plan Phase 7).** Nothing in luamemo uses it yet. It computes on several threads (`kernels.threads`; any
-  count gives the same bits) and a prompt in batches (`Model:prompt`) instead of token by token. It also reads Q5_K,
+  for bit the same; on arm64 it rounds its own way, to be fast there too (plan Phase 7).** Nothing in luamemo uses it
+  yet. It computes on several threads (`kernels.threads`; any count gives the same bits) and a prompt in batches (`Model:prompt`) instead of token by token. It also reads Q5_K,
   Q3_K, Q2_K, IQ4_XS, IQ4_NL and Q4_0 weights, and can keep the K half of its cache in 8 bits (`kv = "q8_0"`). The
   cache takes memory only for the positions a run writes, so a larger context limit costs nothing; the limit no longer
   changes the results either (one that was no multiple of 256 did, in the last bits). `nnkern/build.sh` builds for the
   instruction sets the CPU has and records them, and a library built for a CPU with more is refused instead of
-  crashing; on arm64 it uses the dot product where the CPU has it. Measured on an i5-11400F against llama.cpp b11829
+  crashing; on arm64 it uses the dot product, half-precision arithmetic and the 8-bit matrix products where the CPU has
+  them. Measured on an i5-11400F against llama.cpp b11829
   with flash attention off, each engine at its best thread count, SmolLM2 135M and 360M in five weight types: a long
   prompt 1.3–1.8 times as fast, generation 1.07–1.17 times, 0.5–0.8 of the memory; MiniLM's embeddings 1.9–2.2 (short texts)
   and 1.7–1.9 times (long texts), and at least as fast as llama.cpp with flash attention on (1.6 and 1.02–1.16 times).
   Where it is not ahead: a prompt of a few tokens on one thread can be 3 % slower, and generation at six threads, its
-  best count, can use up to 1.4 times the CPU time of llama.cpp at four. On arm64 (GitHub's four-core Linux runner, four of those
-  model files) it is 2.2 to 6.1 times slower than llama.cpp with flash attention off, a prompt of a few tokens up to
-  6.4 times, with 0.4–0.6 of the memory; that was measured before the main loops were written out for arm64 (NEON),
-  the same bits with 13 to 85 % fewer instructions in the matrix products, whose speed is not
-  measured yet. The same way of writing them for x86-64 CPUs with AVX2 but no AVX-512 made that build 1.7 to 3.1 times
-  as fast as before on a prompt of 125 tokens (four SmolLM2 files), up to 1.3 times in generation, and 1.6 to 2.1
+  best count, can use up to 1.4 times the CPU time of llama.cpp at four. On arm64 the x86-64 results cannot be had at
+  llama.cpp's speed: their additions follow the wide registers of an x86-64 CPU, and llama.cpp's own ARM build gives
+  other last digits too. So on an arm64 CPU with the dot product and half-precision arithmetic (Apple's, and Arm's from
+  about 2018) the matrix products of 8-, 5- and 4-bit block weights (Q8_0, Q5_0, Q4_0, IQ4_NL) and a batch's attention
+  now add in that CPU's own order. The results are as close to the exact ones as llama.cpp's ARM build is, on real
+  models (perplexity 36.33 for 36.31, the same most likely next token at 97 % of the positions, embeddings at a cosine
+  of 0.9998), and the same on any number of threads. `kernels.exact(true)` computes the x86-64 bits there as before.
+  The other weight types (F32, F16, BF16, Q2_K to Q6_K, IQ4_XS) and the attention of a single generation step keep the
+  exact code on arm64. These numbers, and a speed of at least 0.99 times llama.cpp's with flash attention off on
+  GitHub's Linux and Mac runners (SmolLM2 135M in Q8_0 and Q4_K_M, MiniLM in Q8_0), are a prototype's; the final code is
+  not timed yet, nor are the other types and the memory on arm64. The engine's main loops are also written out for the
+  registers of arm64 (NEON) and of x86-64 CPUs with AVX2 but no AVX-512, with the same bits as before; that made the
+  AVX2 build 1.7 to 3.1 times as fast as before on a prompt of 125 tokens (four SmolLM2 files), up to 1.3 times in generation, and 1.6 to 2.1
   times on MiniLM (one thread, measured on the i5-11400F running that build). New dev checks:
-  `eval/nn/speed_bench.lua` (speed, CPU and memory against llama.cpp, or before and after a change), `eval/nn/arch_check.sh` (the same bits on x86-64 and emulated arm64) and
+  `eval/nn/speed_bench.lua` (speed, CPU and memory against llama.cpp, or before and after a change), `eval/nn/arch_check.sh` (the same bits on x86-64 and emulated arm64, and how far
+  arm64's fast path is from them), `eval/nn/quality_check.lua` (that distance on real models) and
   `eval/nn/pool_check.sh` (the threads), with two CI jobs, `arch-check` and `speed-arm`.
 - **Added (development): a small classifier on frozen vectors, `luamemo.nn.head`.** Multinomial logistic regression
   trained in pure Lua (soft targets, a temperature fitted on held-out data, nothing allocated per training step); its

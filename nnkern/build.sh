@@ -6,7 +6,7 @@
 #   ./build.sh --portable   build for any CPU of this architecture (its baseline)
 #   ./build.sh --isa LIST   build for the sets named (comma-separated, nnkern.h's NN_ISA_*: on x86-64 v2, v3, v4,
 #                           vnni512, avxvnni — each needs the ones before it: v3 needs v2, v4 v3, vnni512 v4, avxvnni
-#                           v3; on arm64 dotprod)
+#                           v3; on arm64 dotprod, fp16, i8mm)
 #   ./build.sh --flags [--portable | --isa LIST]
 #                           print the target flags that build would use, and exit
 #   ./build.sh --cflags [--portable | --isa LIST]
@@ -19,16 +19,19 @@
 # llama.cpp. Linux and macOS. The output is named nnkern.so on macOS too.
 #
 # Output: $XDG_DATA_HOME/luamemo/native/nnkern.so (default ~/.local/share/luamemo/native), where luamemo looks
-# (luamemo.nn.kernels). No root needed. Every build gives the same results (plan D17); --portable is only slower where
-# the CPU has fused multiply-add instructions that the build then does not use (libm's fmaf instead).
+# (luamemo.nn.kernels). No root needed. Every build gives the same results (plan D17) but one: an arm64 build with
+# dotprod and fp16 computes some of its sums the way that CPU does them best, which rounds differently (plan 7.14;
+# nnkern.h's nn_exact asks for the others' results). --portable is only slower where the CPU has fused multiply-add
+# instructions that the build then does not use (libm's fmaf instead).
 #
 # Instruction sets (plan 7.5): x86-64's levels as the psABI defines them, each an explicit list of flags (GCC 9 knows
 # them all; -march=x86-64-v3 needs GCC 11), plus -mtune=native — never -march=native, which enables everything this CPU
 # has (GFNI, AVX-512 VBMI, …: the compiler uses them), so a library built here could die of SIGILL on another CPU of the
 # same level. The library records what it was built for (nn_isa_built) and luamemo refuses it on a CPU that lacks any
-# of it (nn_isa_cpu, nnkern/isa.h: the probe's rule). arm64 (plan 7.7): -march=armv8-a, NEON's baseline, plus +dotprod
-# where the CPU has it — explicit there too (on macOS it also turns off what Apple's compiler enables by default; no
-# -mtune: not every compiler takes -mtune=native there). Another architecture: its compiler's baseline.
+# of it (nn_isa_cpu, nnkern/isa.h: the probe's rule). arm64 (plan 7.7, 7.14): -march=armv8-a, NEON's baseline, plus
+# +dotprod, +fp16 and +i8mm where the CPU has them — explicit there too (on macOS it also turns off what Apple's compiler
+# enables by default; no -mtune: not every compiler takes -mtune=native there). Another architecture: its compiler's
+# baseline.
 #
 # -ffp-contract=off is required, not a tuning choice: nnkern.c writes out each fused multiply-add ggml's code has; one
 # the compiler added would round once where ggml rounds twice (plan Phases 6.6, 6.7, D17).
@@ -44,7 +47,7 @@ while [ $# -gt 0 ]; do
         --flags) MODE=flags ;;
         --cflags) MODE=cflags ;;
         --portable) PICK=portable ;;
-        --isa) [ $# -ge 2 ] && [ -n "$2" ] || { echo "build.sh: --isa needs a list (v2,v3,v4,vnni512,avxvnni; dotprod)" >&2; exit 2; }
+        --isa) [ $# -ge 2 ] && [ -n "$2" ] || { echo "build.sh: --isa needs a list (v2,v3,v4,vnni512,avxvnni; dotprod,fp16,i8mm)" >&2; exit 2; }
                PICK=list ISA="$2"; shift ;;
         *) echo "build.sh: unknown option $1 (--portable, --isa LIST, --flags, --cflags, --where)" >&2; exit 2 ;;
     esac
@@ -63,7 +66,9 @@ if [ "$PICK" = probe ]; then
 fi
 
 # a set's flags (psABI levels; the compiler's predefined macros for them are what nn_isa_built reads); the
-# architecture a set belongs to (1 x86-64, 2 arm64)
+# architecture a set belongs to (1 x86-64, 2 arm64). arm64's are extensions of one -march, which names all of them (of
+# two -march the last wins): each set's flag is the -march of the sets before it, and its own
+A64="-march=armv8-a"
 isa_flags() {
     case "$1" in
         v2) echo "-msse3 -mssse3 -msse4.1 -msse4.2 -mpopcnt -mcx16 -msahf" ;;
@@ -71,11 +76,11 @@ isa_flags() {
         v4) echo "-mavx512f -mavx512bw -mavx512cd -mavx512dq -mavx512vl" ;;
         vnni512) echo "-mavx512vnni" ;;
         avxvnni) echo "-mavxvnni" ;;
-        dotprod) echo "-march=armv8-a+dotprod" ;;
+        dotprod|fp16|i8mm) echo "$A64+$1" ;;
         *) return 1 ;;
     esac
 }
-isa_arch() { case "$1" in dotprod) echo 2 ;; *) echo 1 ;; esac; }
+isa_arch() { case "$1" in dotprod|fp16|i8mm) echo 2 ;; *) echo 1 ;; esac; }
 # the compiler takes the flag (AVX-VNNI: GCC 11, clang 12)
 cc_takes() { "$CC" "$@" -E -x c /dev/null >/dev/null 2>&1; }
 
@@ -83,7 +88,7 @@ TARGET="" have=","
 if [ "$PICK" != portable ] && [ -n "$ISA" ]; then
     [ "$X86" = 1 ] || [ "$ARM64" = 1 ] || { echo "build.sh: --isa names x86-64 or arm64 instruction sets; this is $(uname -m)" >&2; exit 2; }
     for s in $(echo "$ISA" | tr ',' ' '); do
-        f="$(isa_flags "$s")" || { echo "build.sh: unknown instruction set $s (x86-64: v2, v3, v4, vnni512, avxvnni; arm64: dotprod)" >&2; exit 2; }
+        f="$(isa_flags "$s")" || { echo "build.sh: unknown instruction set $s (x86-64: v2, v3, v4, vnni512, avxvnni; arm64: dotprod, fp16, i8mm)" >&2; exit 2; }
         if [ "$(isa_arch "$s")" = 1 ] && [ "$X86" = 0 ]; then
             echo "build.sh: $s is an x86-64 instruction set; this is $(uname -m)" >&2; exit 2
         fi
@@ -104,13 +109,13 @@ if [ "$PICK" != portable ] && [ -n "$ISA" ]; then
             echo "build.sh: $CC does not know $f: built without $s" >&2; continue
         fi
         have="$have$s,"
-        TARGET="$TARGET $f"
+        if [ "$ARM64" = 1 ]; then A64="$f"; else TARGET="$TARGET $f"; fi
     done
 fi
 # (scheduling only: -mtune never adds an instruction)
 [ "$X86" = 1 ] && [ "$PICK" != portable ] && TARGET="-mtune=native$TARGET"
-# (arm64: Armv8.0 unless dotprod named it already)
-[ "$ARM64" = 1 ] && [ -z "$TARGET" ] && TARGET="-march=armv8-a"
+# (arm64: Armv8.0 and the sets named)
+[ "$ARM64" = 1 ] && TARGET="$A64"
 TARGET="${TARGET# }"
 # Every compile of nnkern.c uses these (this build, and eval/nn's checks through --cflags: the build that ships is the
 # one checked). -fno-builtin-sinf / -cosf: cosf and sinf of one angle stay two calls — joined, they become sincosf

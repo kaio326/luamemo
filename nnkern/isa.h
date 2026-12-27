@@ -7,9 +7,10 @@
  * their registers (XGETBV: XCR0's SSE and YMM bits; its opmask, ZMM_Hi256 and Hi16_ZMM bits). macOS enables the
  * AVX-512 state on a thread's first use only, so its XCR0 may not show it: AVX-512 then does not count and the build is
  * the AVX2 one — slower on such a Mac, never wrong.
- * arm64 (plan 7.7): the dot product as the OS reports it — Linux's HWCAP_ASIMDDP (getauxval), macOS's
- * hw.optional.arm.FEAT_DotProd (sysctl; a macOS without that name, before 12, runs on Apple silicon only, which has
- * it).
+ * arm64 (plan 7.7, 7.14): the dot product, half-precision arithmetic and the 8-bit matrix product as the OS reports
+ * them — Linux's HWCAP_ASIMDDP, HWCAP_FPHP with HWCAP_ASIMDHP, and HWCAP2_I8MM (getauxval), macOS's
+ * hw.optional.arm.FEAT_DotProd, FEAT_FP16 and FEAT_I8MM (sysctl; a macOS without those names, before 12, runs on Apple
+ * silicon only, whose every CPU has the first two; the third counts only when reported).
  * Elsewhere (another OS, another architecture) 0: nnkern builds for the architecture's baseline.
  *
  * NN_BASELINE compiles a function for the architecture's baseline (x86-64, Armv8.0), whatever the build's flags: these
@@ -69,14 +70,23 @@ NN_BASELINE static unsigned nn_isa_detect(void) {
 #endif
 #define NN_BASELINE __attribute__((target("arch=armv8-a")))
 
-NN_BASELINE static unsigned nn_isa_detect(void) {
-#if defined(__linux__)
-    return (getauxval(AT_HWCAP) & (1ul << 20)) ? NN_ISA_DOTPROD : 0u;   /* HWCAP_ASIMDDP */
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
+NN_BASELINE static int nn_isa_sysctl(const char *name, int unknown) {
     int v = 0;
     size_t n = sizeof v;
-    if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &n, NULL, 0) != 0) return NN_ISA_DOTPROD;
-    return v ? NN_ISA_DOTPROD : 0u;
+    return sysctlbyname(name, &v, &n, NULL, 0) != 0 ? unknown : v != 0;
+}
+#endif
+NN_BASELINE static unsigned nn_isa_detect(void) {
+#if defined(__linux__)
+    const unsigned long c = getauxval(AT_HWCAP), c2 = getauxval(AT_HWCAP2), hp = (1ul << 9) | (1ul << 10);
+    return ((c & (1ul << 20)) ? NN_ISA_DOTPROD : 0u)      /* HWCAP_ASIMDDP */
+         | ((c & hp) == hp ? NN_ISA_FP16 : 0u)            /* HWCAP_FPHP, HWCAP_ASIMDHP: scalar and vector */
+         | ((c2 & (1ul << 13)) ? NN_ISA_I8MM : 0u);       /* HWCAP2_I8MM */
+#elif defined(__APPLE__)
+    return (nn_isa_sysctl("hw.optional.arm.FEAT_DotProd", 1) ? NN_ISA_DOTPROD : 0u)
+         | (nn_isa_sysctl("hw.optional.arm.FEAT_FP16", 1) ? NN_ISA_FP16 : 0u)
+         | (nn_isa_sysctl("hw.optional.arm.FEAT_I8MM", 0) ? NN_ISA_I8MM : 0u);
 #else
     return 0;
 #endif

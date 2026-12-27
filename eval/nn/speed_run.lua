@@ -10,7 +10,8 @@
 --       IDS: one text a line, its ids separated by spaces, used as they are; each embedded by bert.lua.
 --   Before the timer each computes once (one token of the prompt, then the cache reset; the first text), as
 --   llama_ref does: the weights' pages read, the buffers made — what llama.cpp's load does before its timer.
---   options: --threads N (default 1) · --kernels native|pure (default native) · --lib PATH (the native library;
+--   options: --threads N (default 1) · --kernels native|exact|pure (default native: the library as it ships; exact: the
+--            library computing the pure kernels' bits, on arm64 too — k.exact) · --lib PATH (the native library;
 --            default nnkern/build.sh's place) · --ctx N, --kv f16|f32|q8_0 (gen-speed; default 4096 or the file's
 --            context if smaller, f16 — llama_ref's defaults)
 --
@@ -33,7 +34,7 @@ local M = {}
 
 local function usage(why)
     io.stderr:write(("speed_run: %s\nusage: luajit eval/nn/speed_run.lua gen-speed MODEL IDS N | embed-speed MODEL IDS"
-        .. " [--threads N] [--kernels native|pure] [--lib PATH] [--ctx N] [--kv f16|f32|q8_0]\n"):format(why))
+        .. " [--threads N] [--kernels native|exact|pure] [--lib PATH] [--ctx N] [--kv f16|f32|q8_0]\n"):format(why))
     os.exit(2)
 end
 local function fail(why) io.stderr:write("speed_run: " .. why .. "\n"); os.exit(1) end
@@ -177,7 +178,9 @@ function M.main(argv)
     local cmd = pos[1]
     if not ((cmd == "gen-speed" and #pos == 4) or (cmd == "embed-speed" and #pos == 3)) then usage("bad command") end
     if not (o.threads and o.threads >= 1 and o.threads == math.floor(o.threads)) then usage("--threads wants 1 or more") end
-    if o.kernels ~= "native" and o.kernels ~= "pure" then usage("--kernels is native or pure") end
+    local exact = o.kernels == "exact"
+    if exact then o.kernels = "native" end
+    if o.kernels ~= "native" and o.kernels ~= "pure" then usage("--kernels is native, exact or pure") end
     local n = cmd == "gen-speed" and tonumber(pos[4])
     if cmd == "gen-speed" and not (n and n >= 1 and n == math.floor(n)) then usage("N wants 1 or more") end
 
@@ -186,6 +189,7 @@ function M.main(argv)
     local K, kerr = kernels.load({ kernels = o.kernels, path = o.lib })
     if not K then fail(kerr) end
     K.threads(o.threads)
+    if exact then K.exact(true) end
     if cmd == "gen-speed" then
         local m, merr = require("luamemo.nn.llama").load(g, { kernels = K, ctx = o.ctx, kv = o.kv })
         if not m then fail(merr) end

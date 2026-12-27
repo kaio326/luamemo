@@ -24,11 +24,11 @@
 --                      computed (the digests) is reported per group; --expect-same makes a difference fail the run
 --                      (true where D17 holds: llama.cpp's x86-64 AVX-512 build; not on ARM or AVX2 builds).
 --   --a REPO --b REPO  before/after: the own engine of two checkouts (each runs its own eval/nn/speed_run.lua), each
---                      with its library (--a-lib / --b-lib PATH, or "pure" for the pure-Lua kernels; default the
---                      built one). The no-regression gate of plan 7.9: the digests of A and B must be equal (the
---                      same output), and a metric of B is flagged when its median paired ratio to A's (better > 1) is
---                      below 0.98 with at most 2 rounds of 5 ahead; flagged groups are run once more, and a flag that
---                      holds is a REGRESSION. Exit 4 on a regression or a different output.
+--                      with its library (--a-lib / --b-lib, as --lib; default the built one). The no-regression gate
+--                      of plan 7.9: the digests of A and B must be equal (the same output), and a metric of B is
+--                      flagged when its median paired ratio to A's (better > 1) is below 0.98 with at most 2 rounds of
+--                      5 ahead; flagged groups are run once more, and a flag that holds is a REGRESSION. Exit 4 on a
+--                      regression or a different output.
 --
 --   luajit eval/nn/speed_bench.lua [--llama NAME=GGUF]… [--bert NAME=GGUF]… [options]
 --     --inputs DIR        prompt.txt, long.txt, embed.txt (default eval/fixtures/speed)
@@ -42,7 +42,9 @@
 --                         pinned to T CPUs of T different cores (core 0 left out while the count allows: it takes
 --                         most interrupts); --cpus T=LIST sets one count's CPUs by hand
 --     --llama-ref PATH    llama_ref (eval/nn/llama_ref.sh builds it): adds the variants off and on (compare mode)
---     --lib PATH          the own engine's library in compare mode (default: nnkern/build.sh's place), or "pure"
+--     --lib PATH          the own engine's library in compare mode (default: nnkern/build.sh's place), or "pure" for the
+--                         pure-Lua kernels, "exact" or "exact:PATH" for the library's exact code (kernels.lua's
+--                         k.exact: another code than the shipped one on arm64 only)
 --     --expect-same       compare mode: ours must compute what llama.cpp "off" computes (exit 4 otherwise)
 --     --max-load X        a group starts only below this 1-minute load (default 1.5); --wait-load S waits up to S
 --                         seconds for it before each group (default 0); --force runs anyway, labelled contended
@@ -72,6 +74,14 @@ local function read_file(path)
     local s = util.read_file(path)
     if not s then error("cannot read " .. path, 0) end
     return s
+end
+M.read_file = read_file
+
+--- An option's value NAME=PATH → { name, path }
+function M.name_path(option, value)
+    local name, path = value:match("^([^=]+)=(.+)$")
+    if not name then error(option .. " wants NAME=PATH, got: " .. value, 0) end
+    return { name = name, path = path }
 end
 
 local function vocabulary_free(g) return g:get("tokenizer.ggml.model") == "none" end
@@ -252,13 +262,23 @@ local function run_group(o, g)
     })
 end
 
-local function ours_cmd(repo, lib, cmd, model, ids, n, t, kv)
+--- --lib / --a-lib / --b-lib's value → speed_run's --kernels (nil: the default), its --lib (nil: the built one)
+function M.lib_choice(lib)
+    if lib == "pure" or lib == "exact" then return lib end
+    local exact = lib and lib:match("^exact:(.+)$")
+    if exact then return "exact", exact end
+    return nil, lib
+end
+
+--- A run of the engine in the checkout `repo`, as a command.
+function M.ours_cmd(repo, lib, cmd, model, ids, n, t, kv)
     local c = { q(M.LUA), q(repo .. "/eval/nn/speed_run.lua"), cmd, q(model), q(ids) }
     if n then c[#c + 1] = tostring(n) end
     c[#c + 1] = "--threads " .. t
     if kv then c[#c + 1] = "--kv " .. kv end
-    if lib == "pure" then c[#c + 1] = "--kernels pure"
-    elseif lib then c[#c + 1] = "--lib " .. q(lib) end
+    local kind, path = M.lib_choice(lib)
+    if kind then c[#c + 1] = "--kernels " .. kind end
+    if path then c[#c + 1] = "--lib " .. q(path) end
     return table.concat(c, " ")
 end
 
@@ -279,10 +299,10 @@ function M.plan_groups(o, dir)
     local function variants(cmd, model, ids, n, t)
         local kv = cmd == "gen-speed" and o.kv or nil   -- (an embedding has no cache)
         if o.ab then
-            return { { name = "before", cmd = ours_cmd(o.a, o.a_lib, cmd, model, ids, n, t, kv) },
-                     { name = "after", cmd = ours_cmd(o.b, o.b_lib, cmd, model, ids, n, t, kv) } }
+            return { { name = "before", cmd = M.ours_cmd(o.a, o.a_lib, cmd, model, ids, n, t, kv) },
+                     { name = "after", cmd = M.ours_cmd(o.b, o.b_lib, cmd, model, ids, n, t, kv) } }
         end
-        local v = { { name = "ours", cmd = ours_cmd(o.repo, o.lib, cmd, model, ids, n, t, kv) } }
+        local v = { { name = "ours", cmd = M.ours_cmd(o.repo, o.lib, cmd, model, ids, n, t, kv) } }
         if o.llama_ref then
             v[2] = { name = "off", cmd = ref_cmd(o.llama_ref, "off", cmd, model, ids, n, t, kv) }
             v[3] = { name = "on", cmd = ref_cmd(o.llama_ref, "on", cmd, model, ids, n, t, kv) }
@@ -487,12 +507,7 @@ function M.parse_args(argv)
         if not v or v < min or v ~= math.floor(v) then error(("%s wants a whole number of %d or more"):format(a, min), 0) end
         return v
     end
-    local function named(a)
-        local s = value(a)
-        local n, p = s:match("^([^=]+)=(.+)$")
-        if not n then error(a .. " wants NAME=PATH, got: " .. s, 0) end
-        return { name = n, path = p }
-    end
+    local function named(a) return M.name_path(a, value(a)) end
     while argv[i] do
         local a = argv[i]
         if a == "--llama" then o.llama[#o.llama + 1] = named(a)

@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-#define NN_ABI 15   /* (15: nn_attention takes one struct nn_attn) */
+#define NN_ABI 16   /* (16: nn_exact) */
 
 /* No function here takes more than eight integer and pointer arguments, nor more than eight floats: on arm64 all of
  * them travel in registers. Further ones go on the stack, which Apple's arm64 packs by size where Linux's gives each 8
@@ -17,7 +17,8 @@
 int nn_abi(void);
 
 /* The instruction sets a build may use (plan 7.5): x86-64's levels as the psABI defines them, and the two VNNI sets
- * nnkern.c has code for; on arm64 (plan 7.7) the dot product, over Armv8.0's NEON. nnkern/build.sh builds for those
+ * nnkern.c has code for; on arm64 (plan 7.7) the dot product, half-precision arithmetic and the 8-bit matrix product
+ * (plan 7.14), over Armv8.0's NEON. nnkern/build.sh builds for those
  * this CPU offers (its --isa names in parentheses); nn_isa_built() says which the library was compiled for (from the
  * compiler's predefined macros), nn_isa_cpu() which this CPU and its OS offer (nnkern/isa.h). luamemo/nn/kernels.lua
  * refuses a library that needs one the CPU lacks: run, it would die of SIGILL. Both functions, and nn_abi, are compiled
@@ -28,8 +29,18 @@ int nn_abi(void);
 #define NN_ISA_VNNI512 0x08u /* (vnni512) AVX512_VNNI */
 #define NN_ISA_AVXVNNI 0x10u /* (avxvnni) AVX-VNNI */
 #define NN_ISA_DOTPROD 0x20u /* (dotprod) arm64: FEAT_DotProd (SDOT / UDOT), Armv8.2's optional, Armv8.4's own */
+#define NN_ISA_FP16 0x40u    /* (fp16) arm64: FEAT_FP16 (arithmetic on halves), Armv8.2's optional */
+#define NN_ISA_I8MM 0x80u    /* (i8mm) arm64: FEAT_I8MM (SMMLA), Armv8.2's optional, Armv8.6's own */
 unsigned nn_isa_built(void);
 unsigned nn_isa_cpu(void);
+
+/* Which arithmetic nn_linear_q8_0 / _q5_0 / _q4_0 / _q4_0x8 / _iq4_nl / _iq4_nlx8 and nn_attention compute with (plan
+ * 7.14, the owner's decision of 2026-12-26). Exact: llama.cpp's x86-64 bits, as every other function here always gives
+ * them — on every build, and the only answer of a build without the fast path. Fast, the default of an arm64 build with
+ * both dotprod and fp16: sums made for that CPU (nnkern/fast_linear.h, fast_attn.h), the same numbers up to rounding —
+ * as far from x86's as llama.cpp's own ARM build is — and still the same bits for any number of threads.
+ * n ≥ 0: 1 asks for exact, 0 for fast, where the build has it; n < 0 asks. Returns 1 when exact is in force, else 0. */
+int nn_exact(int n);
 
 /* the thread pool (plan 7.3): n ≥ 1 computes with n threads (the caller's and n − 1 workers), n ≤ 0 asks; returns
  * the count in force. Any count gives the same bits. nn_threads_state is for the tests. */

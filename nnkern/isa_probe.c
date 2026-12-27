@@ -9,6 +9,7 @@ int main(void) {
     static const struct { unsigned bit; const char *name; } S[] = {
         { NN_ISA_V2, "v2" }, { NN_ISA_V3, "v3" }, { NN_ISA_V4, "v4" },
         { NN_ISA_VNNI512, "vnni512" }, { NN_ISA_AVXVNNI, "avxvnni" }, { NN_ISA_DOTPROD, "dotprod" },
+        { NN_ISA_FP16, "fp16" }, { NN_ISA_I8MM, "i8mm" },
     };
     const unsigned have = nn_isa_detect();
     const char *sep = "";

@@ -1,7 +1,7 @@
 -- luamemo.nn.bert — a BERT encoder from a GGUF file (plan Phase 6.7): what llama.cpp b11829 computes to embed a text
 -- with a "bert" model (MiniLM, bge, …): every token at once, attention in both directions, mean pooling. Lua decides,
--- the kernels compute (luamemo.nn.kernels: native or the pure-Lua twin, the same floats); weights are read in place
--- from the mapped file, never copied.
+-- the kernels compute (luamemo.nn.kernels: native or the pure-Lua twin: the same floats, on arm64 only with
+-- k.exact(true) — see kernels.lua); weights are read in place from the mapped file, never copied.
 --
 --   local m, why = bert.load(g, opts)    g: an open luamemo.nn.gguf file (kept open while m is used)
 --       opts.kernels: a luamemo.nn.kernels table (default kernels.load())

@@ -5,6 +5,8 @@
 --   * the pure-Lua kernels and the C library give the same logits, bit for bit, step after step and for a prompt's
 --     rows at once (KV f32, f16 and q8_0; every weight type the engine computes, the repacked ones included; 1–8
 --     threads)
+--   * the C library as it ships: on arm64 its fast path, every row within NT.FAST_COSINE of the exact logits; elsewhere
+--     the same bits; on any thread count its own bits. (Everything else here runs the library computing exactly)
 --   * a prompt (llama.cpp's batch path): every row and the last row alone against the reference and against the same
 --     tokens as steps; a one-token prompt is a step bit for bit; chunks of llama.UBATCH are the same bits as the chunks
 --     as separate calls; generation goes on from the prompt's cache; refusals change nothing
@@ -407,7 +409,7 @@ section("the logits agree with the float64 reference, and the reference can tell
         { "eps 1e-5 instead of the file's", { eps = 1e-5 } },
     }) do
         local w = worst_cosine(vals, ref_run(A_ref, A_TOKENS, wrong[2]), 19)
-        check(("the engine is far from a reference with %s (worst %.6f)"):format(wrong[1], w), w < 0.9999)
+        check(("the engine is far from a reference with %s (worst %.6f)"):format(wrong[1], w), w > -1 and w < 0.9999)
     end
     for _, kv in ipairs(KINDS.B) do
         local mb = assert(open_model(B_path, { kernels = K, kv = kv }))
@@ -529,12 +531,8 @@ section("a prompt: llama.cpp's batch path (rows at once), against the reference,
                 case[6][kv], w), w >= case[6][kv])
             -- the same tokens one at a time: another order of the same sums, so close but not the same bits
             local _, sv = run(assert(open_model(case[2], { kernels = K, kv = kv })), case[4])
-            local ws = 1
-            for r = 1, #vals do
-                local list = {}
-                for i = 0, case[5] - 1 do list[i + 1] = sv[r][i] end
-                ws = math.min(ws, cosine(vals[r], list, case[5]))
-            end
+            for r = 1, #sv do sv[r] = NT.floats_of(sv[r], case[5]) end
+            local ws = worst_cosine(vals, sv, case[5])
             check(("%s, KV %s: every row against the same tokens as steps, cosine ≥ 0.99999 (worst %.9f)"):format(
                 case[1], kv, ws), ws >= 0.99999)
             check(("%s, KV %s: the position after the prompt is its length"):format(case[1], kv), m.pos == #case[4])
@@ -627,6 +625,45 @@ section("a prompt: llama.cpp's batch path (rows at once), against the reference,
     llama.UBATCH = saved
     local ok, why = all_same(bp, bn)
     check("A, a prompt of 300 in a context of 300, chunks of 128, 4 threads: twin = C on every row", ok, why)
+end)
+
+-- The library as it ships (NT.native's S): on arm64 its fast path (plan 7.14), whose logits are only near the exact
+-- ones — elsewhere the same bits. Its own bits never depend on the thread count.
+section("the library as it ships: a prompt and the steps after it, near the exact logits, the same bits on any threads", function()
+    if not N then io.write("[SKIP] no native library: " .. (NAT.have_cc and NAT.out or "no C compiler") .. "\n") return end
+    local long = {}
+    for s = 1, 300 do long[s] = (s * 7) % 19 end
+    local differ = 0
+    for _, case in ipairs({ { "A", A_path, A_PROMPT, 19 }, { "B", B_path, B_PROMPT, 24 }, { "A, 300 tokens", A_path, long, 19 } }) do
+        for _, kv in ipairs(KINDS[case[1]:sub(1, 1)]) do
+            local function go(k)   -- the rows of the prompt, then of 3 steps: bits, floats
+                local m = assert(open_model(case[2], { kernels = k, kv = kv, ctx = #case[3] + 3 }))
+                local bits, vals = run_prompt(m, case[3], "all")
+                for _, t in ipairs({ 4, 1, 4 }) do
+                    local lg, v = m:step(t), ffi.new("float[?]", case[4])
+                    ffi.copy(v, lg, 4 * case[4])
+                    bits[#bits + 1], vals[#vals + 1] = bits_of(lg, case[4]), v
+                end
+                return bits, vals
+            end
+            local want_bits, want = go(N)
+            local got_bits, got = go(NAT.S)
+            for r = 1, #want do want[r] = NT.floats_of(want[r], case[4]) end
+            local worst = worst_cosine(got, want, case[4])
+            local same = all_same(want_bits, got_bits)
+            if not same then differ = differ + 1 end
+            check(("%s, KV %s: every row's cosine to the exact logits ≥ %s (worst %.9f)%s"):format(case[1], kv,
+                NT.FAST_COSINE, worst, NAT.fast and "" or ", and the same bits"), #got == #want
+                    and worst >= NT.FAST_COSINE and (NAT.fast or same))
+            for _, t in ipairs({ 3, 8 }) do
+                N.threads(t)
+                local bt = go(NAT.S)
+                N.threads(1)
+                check(("%s, KV %s, %d threads: the bits of 1 thread"):format(case[1], kv, t), all_same(got_bits, bt))
+            end
+        end
+    end
+    if NAT.fast then check("the fast path was taken: other bits than the exact ones in every run", differ == 2 * #KINDS.A + #KINDS.B, differ) end
 end)
 
 -- plan 7.12: ctx is a limit, never part of the arithmetic (llama.cpp rounds its own up to 256 positions). A context of

@@ -9,6 +9,8 @@
 --     half-precision table): input = token + type 0 + position, layer norms with bias, bidirectional attention,
 --     GELU FFN, residuals, mean pooling, L2. The reference can tell: one without the token type, without the
 --     position, with the epsilon at 1e-12 instead of the file's, or pooling the [CLS] row is far from the engine
+--   * the C library as it ships: on arm64 its fast path, every embedding within NT.FAST_COSINE of the exact one;
+--     elsewhere the same bits; on any thread count its own bits. (Everything else runs the library computing exactly)
 --   * every constant comes from the file's metadata
 --   * what the engine does not compute is refused by name: another architecture, pooling other than mean, causal
 --     attention, a fused attn_qkv, q/k norms, experts, a missing weight; bad ids are errors.
@@ -333,7 +335,7 @@ section("the embedding agrees with the float64 reference, and the reference can 
         { "eps 1e-12 instead of the file's", { eps = 1e-12 } }, { "the [CLS] row pooled", { cls = true } },
     }) do
         local c = cosine(e, reference(A_ref, TEXTS[3], wrong[2]), 32)
-        check(("the engine is far from a reference with %s (%.6f)"):format(wrong[1], c), c < 0.9999)
+        check(("the engine is far from a reference with %s (%.6f)"):format(wrong[1], c), c > -1 and c < 0.9999)
     end
     local mb = assert(open_model(B_path, { kernels = K }))
     local wb = 1
@@ -358,6 +360,33 @@ section("the twin and the C library: the same embedding, bit for bit", function(
     end
 end)
 
+-- The library as it ships (NT.native's S): on arm64 its fast path (plan 7.14), whose vectors are only near the exact
+-- ones — elsewhere the same bits. Its own bits never depend on the thread count.
+section("the library as it ships: near the exact embedding, the same bits on any threads", function()
+    if not N then io.write("[SKIP] no native library: " .. (NAT.have_cc and NAT.out or "no C compiler") .. "\n") return end
+    for _, case in ipairs({ { "A", A_path, TEXTS }, { "B", B_path, B_TEXTS } }) do
+        local mn = assert(open_model(case[2], { kernels = N }))
+        local ms = assert(open_model(case[2], { kernels = NAT.S }))
+        local dim, worst, same, threads, why = mn.dim, 1, true, true, nil
+        for i, ids in ipairs(case[3]) do
+            local e, s = mn:embed(ids), ms:embed(ids)
+            local got = bits_of(s, dim)
+            worst = math.min(worst, cosine(s, NT.floats_of(e, dim), dim))
+            same = same and same_bits(bits_of(e, dim), got)
+            for _, t in ipairs({ 3, 8 }) do
+                N.threads(t)
+                local ok, w = same_bits(got, bits_of(ms:embed(ids), dim))
+                N.threads(1)
+                if not ok then threads, why = false, ("text %d, %d threads: %s"):format(i, t, w) end
+            end
+        end
+        check(("%s: every text's cosine to the exact embedding ≥ %s (worst %.9f)%s"):format(case[1], NT.FAST_COSINE, worst,
+            NAT.fast and ", by other bits: the fast path was taken" or ", and the same bits"),
+            worst >= NT.FAST_COSINE and same == not NAT.fast)
+        check(case[1] .. ": 3 and 8 threads, the bits of 1 thread", threads, why)
+    end
+end)
+
 section("a model without token types: no type row is added", function()
     local o = {}
     for k, v in pairs(A_OPTS) do o[k] = v end
@@ -371,7 +400,7 @@ section("a model without token types: no type row is added", function()
         far = math.min(far, cosine(m:embed(ids), reference(ref, ids), 32))
     end
     check(("the reference without a type row: every text's cosine ≥ 0.99999 (worst %.9f); with one: far (%.6f)")
-        :format(worst, far), worst >= 0.99999 and far < 0.9999)
+        :format(worst, far), worst >= 0.99999 and far > -1 and far < 0.9999)
     if N then
         local mn = assert(open_model(path, { kernels = N }))
         check("the twin and the C library: the same bits", same_bits(bits_of(m:embed(TEXTS[3]), 32),

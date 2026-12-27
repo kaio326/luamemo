@@ -109,17 +109,21 @@ The write is not atomic. The tests are `eval/tests/test_nn_bench.lua`.
 a digest of what it computed). A round where it differs, or a run that prints none, fails the run; each variant's
 value is in the result for the caller to compare.
 
-### The engine's bits: `nn/kern_check.sh`, `nn/arch_check.sh`, `nn/pool_check.sh`
+### The engine's arithmetic: `nn/kern_check.sh`, `nn/arch_check.sh`, `nn/pool_check.sh`, `nn/quality_check.lua`
 
 The checks for a change to `nnkern/nnkern.c`, beside the test suite
-(`luajit eval/tests/run.lua --only nn_kernels,nn_llama,nn_bert,nn_fixture`). Each builds into a temporary directory
-with `nnkern/build.sh`'s own flags and exits 1 on any difference.
+(`luajit eval/tests/run.lua --only nn_kernels,nn_llama,nn_bert,nn_fixture`). The three scripts build into a temporary
+directory with `nnkern/build.sh`'s own flags and exit 1 on any difference. The library computes the same bits on every
+machine with one exception (plan 7.14): on arm64 with the dot product and half-precision arithmetic it starts on a fast
+path that rounds otherwise. There the checks compare both: the exact code (`nn_exact(1)`, in Lua `k.exact(true)`) bit
+for bit, the fast path within limits.
 
 | Script | What it proves | What it needs |
 |---|---|---|
 | `kern_check.sh` | ggml's bits: all 2^32 floats through the half conversions, quantised blocks, dots, matmuls, attention, softmax, SwiGLU, the Hadamard transform, layer norm and GELU. Not RMS norm, RoPE or the residual add: `test_nn_fixture` compares those with llama.cpp, as part of whole models | a built llama.cpp with its x86-64 AVX-512 CPU library (`LLAMA_DIR`, default `~/llama.cpp`); not in CI |
-| `arch_check.sh` | the same bits from the AVX-512, AVX2 and portable builds and from arm64 with and without its dot product | x86-64 Linux, an aarch64 cross compiler and `qemu-user` (CI job `arch-check`) |
+| `arch_check.sh` | the same bits from the AVX-512, AVX2 and portable builds and from four arm64 builds (the baseline, with the dot product, and the exact code of the two with a fast path); the fast path's kernels, and no others, differ, each within its tolerance | x86-64 Linux, an aarch64 cross compiler and `qemu-user` (CI job `arch-check`) |
 | `pool_check.sh` | the same bits at any thread count, and a thread pool that survives forks, two callers and exit | a C compiler (the suite runs it) |
+| `quality_check.lua` | on real models, the library as it ships is as good as its exact code: a text's perplexity within 1 %, the same top token at 93 % of the positions or more, embeddings at a cosine of 0.999 or more, the nearest text as near. Exit 4 past a limit; without a fast path every bit must be the same | GGUF files (CI job `speed-arm`, on `speed_models.lua`'s) |
 
 Run `kern_check.sh` also with `--portable`, `--avx2` and `--asan`, and `pool_check.sh` with `--tsan` and `--asan`; each
 script's header lists its options.
@@ -149,7 +153,8 @@ luajit eval/nn/speed_models.lua fetch ~/speed-models   # the pinned files: HTTPS
 luajit eval/nn/speed_bench.lua $(luajit eval/nn/speed_models.lua flags ~/speed-models) \
   --llama-ref /tmp/ref/llama_ref --threads 1,2,4,6 --expect-same --wait-load 300 --out speed.json > speed.md
 
-# before / after: two checkouts (each runs its own speed_run.lua), each with its own library or "pure"
+# before / after: two checkouts (each runs its own speed_run.lua), each with its own library, "pure", "exact" or
+# "exact:PATH" (the library's exact code: on arm64 the one to compare with "pure" or a checkout from before plan 7.14)
 luajit eval/nn/speed_bench.lua --llama q8=… --bert minilm=… --a ~/before --a-lib ~/before.so --b . --threads 1,2,4,6
 ```
 

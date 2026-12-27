@@ -1,6 +1,6 @@
-/* eval/nn/lin_types.h — every value type nnkern.c reads or writes and every nn_linear_* kernel, as data: the one table
- * of the dev checks that link no ggml (arch_check.c, pool_check.c). test_nn_kernels fails when nnkern.h exports a
- * linear kernel that is not listed here. */
+/* eval/nn/lin_types.h — every value type nnkern.c reads or writes and every nn_linear_* kernel, as data, and how K goes
+ * into each kind of cache: what the dev checks that link no ggml share (arch_check.c, pool_check.c). test_nn_kernels
+ * fails when nnkern.h exports a linear kernel that is not listed here. */
 #ifndef EVAL_NN_LIN_TYPES_H
 #define EVAL_NN_LIN_TYPES_H
 #include <stddef.h>
@@ -73,5 +73,15 @@ static inline const struct lin_type *lin_type(const char *name) {
 static inline size_t val_bytes(const char *name, size_t n) {
     const struct val_type *t = val_type(name);
     return n / (size_t)t->block * (size_t)t->bytes;
+}
+/* K of npos positions of width values as a cache of this kind (NN_KV_*) holds it, at Kc */
+static inline void store_k(int kind, const float *k, int npos, int width, void *Kc) {
+    switch (kind) {
+    case NN_KV_F32: memcpy(Kc, k, (size_t)npos * width * 4); return;
+    case NN_KV_F16: nn_quant_f16(k, npos, width, Kc); return;
+    case NN_KV_Q8_0: nn_quant_q8_0(k, npos, width, Kc); return;
+    }
+    fprintf(stderr, "lin_types.h: no kind of cache %d\n", kind);
+    exit(2);
 }
 #endif

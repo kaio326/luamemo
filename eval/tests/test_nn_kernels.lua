@@ -1,5 +1,5 @@
 -- eval/tests/test_nn_kernels.lua — luamemo.nn.kernels, nnkern/nnkern.c and its pure-Lua twin (plan Phases 6.6, 6.7,
--- 7.3, 7.4, 7.5, 7.7, 7.10, 7.11). Every weight type, linear kernel and kind of KV cache the modules
+-- 7.3, 7.4, 7.5, 7.7, 7.10, 7.11, 7.14). Every weight type, linear kernel and kind of KV cache the modules
 -- list is checked (a section fails when one is added to kernels.lua or tensor.lua and not to this file's lists).
 --
 -- The C library is built here (nnkern/build.sh, with the temp data dir) when a compiler is there, and the twin is
@@ -10,9 +10,12 @@
 -- length, SwiGLU, the residual add, attention over a cache stored position by position for 1–17 rows); NaN and
 -- infinity, values near zero. Small cases worked out by hand pin the layouts and the operations without either side.
 -- The instruction sets: the library needs only what this CPU offers, one built for a set it lacks is refused at load
--- (never run into SIGILL), and what runs before that answer is the architecture's baseline (x86-64; arm64 with no
--- dot-product instruction). On arm64 (CI's macOS and Linux runners) the same comparisons check its NEON paths
+-- (never run into SIGILL), what this CPU offers is what the system says (Linux's /proc/cpuinfo, macOS's sysctl), and
+-- what runs before that answer is the architecture's baseline (x86-64; arm64 with no dot-product, matrix-product or
+-- half-arithmetic instruction). On arm64 (CI's macOS and Linux runners) the same comparisons check its NEON paths
 -- against the twin; eval/nn/arch_check.sh compares an arm64 build with x86's under qemu.
+-- All of that is the library computing exactly (k.exact(true)). As it ships it is compared as well: on arm64 its fast
+-- path, near the twin within a tolerance; elsewhere the twin's bits.
 -- What both compute is ggml's arithmetic: eval/nn/kern_check.sh compares the C library with ggml itself (a dev check:
 -- CI has no llama.cpp; results in plan.md).
 --
@@ -76,11 +79,24 @@ local function same_bytes(a, b, n)
     for i = 0, n - 1 do if a[i] ~= b[i] then return false, i end end
     return true
 end
--- bit for bit (the sign of a zero and the one NaN included), compared as integers
-local function same_floats(a, b, n)
-    local ua, ub = ffi.cast("uint32_t *", a), ffi.cast("uint32_t *", b)
-    for i = 0, n - 1 do if ua[i] ~= ub[i] then return false, i end end
-    return true
+local same_floats = NT.same_floats
+local function is_nan(p, i) return ffi.cast("uint32_t *", p)[i] % 0x80000000 > 0x7f800000 end
+
+-- a KV cache of a kind: K and V from nval values each at vals and vals + nval, into Kh and Vh (an F32 cache is the
+-- values themselves) → Kc, Vc
+local function store_cache(kv, vals, nval, Kh, Vh)
+    if kv == "f32" then return vals, vals + nval end
+    K.quant(kernels.KV[kv].k, vals, 1, nval, Kh); K.quant("f16", vals + nval, 1, nval, Vh)
+    return Kh, Vh
+end
+-- where V holds position j of channel c, of `width` channels
+local function v_index(j, c, width)
+    local B = kernels.KV_BLOCK
+    return (math.floor(j / B) * width + c) * B + j % B
+end
+-- a NaN with a payload (sign set, low bit set) as value `at` of halves or of floats
+local function plant_nan(p, at, halves)
+    if halves then ffi.cast("uint16_t *", p)[at] = 0xfe01 else ffi.cast("uint32_t *", p)[at] = 0xffc00001 end
 end
 
 -- values of one of several shapes
@@ -259,7 +275,7 @@ section("instruction sets: a library needs what this CPU has, one for another CP
     local function subset(a, b) local sb = set_of(b); for x in a:gmatch("[^,]+") do if not sb[x] then return false end end; return true end
     check("kernels.isa_names: bits → names in order, an unknown bit by its value, none → \"\"",
         kernels.isa_names(0x07) == "v2,v3,v4" and kernels.isa_names(0x18) == "vnni512,avxvnni"
-            and kernels.isa_names(0x20) == "dotprod" and kernels.isa_names(0x42) == "v3,0x40"
+            and kernels.isa_names(0xe0) == "dotprod,fp16,i8mm" and kernels.isa_names(0x102) == "v3,0x100"
             and kernels.isa_names(0) == "")
     -- the logic, whatever this CPU: libraries of this ABI with every function, saying what they need and what the
     -- CPU has
@@ -281,12 +297,15 @@ section("instruction sets: a library needs what this CPU has, one for another CP
                 .. "rebuild"):format(mode), k == nil and (why or ""):find("does not have (v4)", 1, true)
                     and why:find("crash", 1, true) and why:find("nnkern/build.sh", 1, true), why)
         end
-        local k, why = kernels.load({ path = fake("isa_unknown", 0x43, 0x1f) })
+        local k, why = kernels.load({ path = fake("isa_unknown", 0x103, 0x1f) })
         check("a library needing a set no name has: refused, the bit named", k == nil
-            and (why or ""):find("(0x40)", 1, true), why)
+            and (why or ""):find("(0x100)", 1, true), why)
         local d, dwhy = kernels.load({ path = fake("isa_dotprod", 0x20, 0x00) })
         check("an arm64 library for dotprod on a CPU without it (a Cortex-A72's): refused, naming dotprod", d == nil
             and (dwhy or ""):find("(dotprod)", 1, true), dwhy)
+        d, dwhy = kernels.load({ path = fake("isa_i8mm", 0xe0, 0x60) })
+        check("an arm64 library for i8mm on a CPU with dotprod and fp16 only (a Neoverse-N1's): refused, naming i8mm",
+            d == nil and (dwhy or ""):find("(i8mm)", 1, true), dwhy)
         local ok = kernels.load({ path = fake("isa_fits", 0x0d, 0x1f) })
         check("a library needing less than the CPU has: loaded, both sets reported", ok ~= nil
             and ok.isa_built == "v2,v4,vnni512" and ok.isa_cpu == "v2,v3,v4,vnni512,avxvnni")
@@ -295,11 +314,15 @@ section("instruction sets: a library needs what this CPU has, one for another CP
     local x86, arm64 = jit.arch == "x64", jit.arch == "arm64"
     check("the native build needs only what this CPU offers (" .. N.isa_built .. " of " .. N.isa_cpu .. ")",
         subset(N.isa_built, N.isa_cpu))
-    check("… and is built for all of it (but AVX-VNNI or dotprod where the compiler lacks it): build.sh's probe and "
-        .. "nn_isa_cpu agree", N.isa_built == N.isa_cpu or N.isa_built .. ",avxvnni" == N.isa_cpu
-            or (N.isa_built == "" and N.isa_cpu == "dotprod"), N.isa_built .. " / " .. N.isa_cpu)
-    check("on x86-64 this CPU offers v2 at least, on arm64 at most dotprod (else on " .. jit.arch .. ": nothing beyond "
-        .. "the baseline)", x86 and set_of(N.isa_cpu).v2 or (arm64 and (N.isa_cpu == "" or N.isa_cpu == "dotprod"))
+    -- (a set the compiler does not know is left out with a line of build.sh's output naming it)
+    local whole = true
+    for x in N.isa_cpu:gmatch("[^,]+") do
+        whole = whole and (set_of(N.isa_built)[x] or built_out:find("built without " .. x, 1, true) ~= nil)
+    end
+    check("… and is built for all of it (but what build.sh says the compiler lacks): build.sh's probe and nn_isa_cpu agree",
+        whole, N.isa_built .. " / " .. N.isa_cpu .. ": " .. built_out)
+    check("on x86-64 this CPU offers v2 at least, on arm64 its own sets only (else on " .. jit.arch .. ": nothing beyond "
+        .. "the baseline)", x86 and set_of(N.isa_cpu).v2 or (arm64 and subset(N.isa_cpu, "dotprod,fp16,i8mm"))
             or (not x86 and not arm64 and N.isa_cpu == ""), N.isa_cpu)
     -- nn_isa_cpu against an answer it did not compute: Linux's /proc/cpuinfo flags (the kernel's own cpuid reading;
     -- it drops AVX / AVX-512 when it does not save their registers) — a wrong cpuid bit shows here in either
@@ -320,20 +343,40 @@ section("instruction sets: a library needs what this CPU has, one for another CP
         check("nn_isa_cpu is what Linux's /proc/cpuinfo flags say (" .. table.concat(list, ",") .. ")",
             flags ~= "" and N.isa_cpu == table.concat(list, ","), N.isa_cpu)
     end
-    -- (arm64 Linux: the kernel's Features line, asimddp the dot product — the same HWCAP bit, read another way)
+    -- (arm64 Linux: the kernel's Features line — asimddp the dot product, fphp and asimdhp half arithmetic, i8mm the
+    -- integer matrix products: the same HWCAP bits, read another way)
     if arm64 and jit.os == "Linux" then
         local feats = (H.slurp("/proc/cpuinfo") or ""):match("\nFeatures%s*:%s*([^\n]*)") or ""
-        local dp = (" " .. feats .. " "):find(" asimddp ", 1, true) ~= nil
-        check("nn_isa_cpu is what Linux's /proc/cpuinfo Features say (" .. (dp and "dotprod" or "none") .. ")",
-            feats ~= "" and N.isa_cpu == (dp and "dotprod" or ""), N.isa_cpu)
+        local function has(x) return (" " .. feats .. " "):find(" " .. x .. " ", 1, true) ~= nil end
+        local list = {}
+        if has("asimddp") then list[#list + 1] = "dotprod" end
+        if has("fphp") and has("asimdhp") then list[#list + 1] = "fp16" end
+        if has("i8mm") then list[#list + 1] = "i8mm" end
+        check("nn_isa_cpu is what Linux's /proc/cpuinfo Features say (" .. table.concat(list, ",") .. ")",
+            feats ~= "" and N.isa_cpu == table.concat(list, ","), N.isa_cpu)
+    end
+    -- (arm64 macOS: the sysctl command's answers; isa.h guesses for a name the system does not know, so a misspelt one
+    -- would say nothing — it must be known here, and be written in isa.h as here)
+    if arm64 and jit.os == "OSX" then
+        local isa_h, list, unknown = H.slurp("nnkern/isa.h") or "", {}, {}
+        for _, x in ipairs({ { "FEAT_DotProd", "dotprod" }, { "FEAT_FP16", "fp16" }, { "FEAT_I8MM", "i8mm" } }) do
+            local name = "hw.optional.arm." .. x[1]
+            local out, code = H.sh("sysctl -n " .. name .. " 2>&1")
+            if code ~= 0 or not out:match("^%s*[01]%s*$") or not isa_h:find('nn_isa_sysctl("' .. name .. '"', 1, true) then
+                unknown[#unknown + 1] = name .. ": " .. out
+            elseif out:find("1", 1, true) then list[#list + 1] = x[2] end
+        end
+        check("nn_isa_cpu is what macOS's sysctl says (" .. table.concat(list, ",") .. "), every name known",
+            #unknown == 0 and N.isa_cpu == table.concat(list, ","), N.isa_cpu .. "; " .. table.concat(unknown, "; "))
     end
     check("the portable build needs nothing", NP.isa_built == "", NP.isa_built)
     -- a real library for a set this CPU lacks — on CI's AVX2 machines a v4 one (real AVX-512 code loaded there and
     -- refused, the process alive), here (AVX-512 without AVX-VNNI) a v3 + AVX-VNNI one; on an arm64 CPU without the
-    -- dot product a dotprod one
+    -- dot product, half arithmetic or the matrix products one for the first of them it lacks
     if x86 or arm64 then
         local cpu, pick = set_of(N.isa_cpu), nil
-        local lists = x86 and { "v2", "v2,v3", "v2,v3,v4", "v2,v3,v4,vnni512", "v2,v3,avxvnni" } or { "dotprod" }
+        local lists = x86 and { "v2", "v2,v3", "v2,v3,v4", "v2,v3,v4,vnni512", "v2,v3,avxvnni" }
+            or { "dotprod", "dotprod,fp16", "dotprod,fp16,i8mm" }
         for _, list in ipairs(lists) do
             local last = list:match("([^,]+)$")
             if not cpu[last] and pick == nil then
@@ -360,11 +403,11 @@ section("instruction sets: a library needs what this CPU has, one for another CP
     local flags_ok = fcode == 0 and not f:find("-march=native", 1, true)
     if x86 then flags_ok = flags_ok and not f:find("-march", 1, true) and f:find("-mtune=native", 1, true) ~= nil end
     if arm64 then
-        local want = N.isa_built == "dotprod" and "-march=armv8-a+dotprod" or "-march=armv8-a"
-        flags_ok = flags_ok and f == want
+        -- (--flags' own output: with a compiler that lacks a set, build.sh's line about it comes first)
+        flags_ok = flags_ok and f:match("[^\n]*$") == "-march=armv8-a" .. N.isa_built:gsub("[^,]+", "+%0"):gsub(",", "")
     end
     check("build.sh --flags: this CPU's sets as explicit flags, never -march=native (x86-64: no -march at all, "
-        .. "-mtune=native; arm64: -march=armv8-a, +dotprod where the build has it)", flags_ok, f)
+        .. "-mtune=native; arm64: one -march=armv8-a with +<set> for each the build has)", flags_ok, f)
     local p = sh("--flags --portable")
     check("build.sh --flags --portable: none (arm64: -march=armv8-a, Armv8.0 even where the compiler's default is more, "
         .. "as Apple's)", p == (arm64 and "-march=armv8-a" or ""), p)
@@ -394,20 +437,24 @@ section("instruction sets: a library needs what this CPU has, one for another CP
         check("--isa v2 on " .. jit.arch .. ": refused (an x86-64 set)", c == 2 and o:find("x86-64", 1, true), o)
     end
     if arm64 then
-        local d = sh("--flags --isa dotprod")
-        check("--isa dotprod: -march=armv8-a+dotprod", d == "-march=armv8-a+dotprod", d)
+        local d = sh("--flags --isa dotprod,fp16")
+        check("--isa dotprod,fp16: -march=armv8-a+dotprod+fp16, one -march", d == "-march=armv8-a+dotprod+fp16", d)
     end
     local o, c = sh("--isa sse9")
     check("--isa with an unknown set: refused", c == 2 and o:find("unknown instruction set sse9", 1, true), o)
     -- what runs before the answer — nn_abi, nn_isa_built, nn_isa_cpu, the pool's destructor — is plain x86-64 in the
     -- native build: no VEX / EVEX instruction, no ymm / zmm / mask register, no BMI / LZCNT / POPCNT / MOVBE / SSSE3 /
-    -- SSE4 one (objdump: binutils comes with the compiler on Linux); on arm64, no SDOT / UDOT (the one set a build adds)
+    -- SSE4 one (objdump: binutils comes with the compiler on Linux); on arm64, no SDOT / UDOT, no SMMLA
+    -- and its kin, no arithmetic on a register of halves (what the sets a build adds bring)
     local BEFORE = { nn_abi = true, nn_isa_built = true, nn_isa_cpu = true, pool_unload = true, pool_stop = true }
     local BEYOND = { andn = 1, bextr = 1, blsi = 1, blsmsk = 1, blsr = 1, bzhi = 1, lzcnt = 1, tzcnt = 1, mulx = 1,
         pdep = 1, pext = 1, rorx = 1, sarx = 1, shlx = 1, shrx = 1, movbe = 1, popcnt = 1, pshufb = 1, ptest = 1,
         pmulld = 1, crc32 = 1 }
     local function is_bad(op, line)
-        if arm64 then return op == "sdot" or op == "udot" end
+        if arm64 then
+            return op:match("^[su]?[su]dot$") or op:match("mmla$") or op:match("^f") and line:find("%.[48]h") ~= nil
+                and not op:match("^fcvt[ln]")   -- (fcvtl / fcvtn, halves to floats and back, are Armv8.0's)
+        end
         return op:match("^v") or line:find("%%[yz]mm") or line:find("%%k[0-7]") or BEYOND[op]
     end
     local objdump = H.sh("command -v objdump") ~= ""
@@ -1842,11 +1889,6 @@ section("operations: the twin and the library agree bit for bit", function()
     -- 32, 64, 96 and 128 values, every cache × positions twice, the row counts in another order.
     differ, runs = 0, 0
     local planted, nan_out, uncausal = 0, 0, 0
-    local band = require("bit").band
-    local function is_nan(p, i)
-        local u = ffi.cast("uint32_t *", p)[i]
-        return band(u, 0x7f800000) == 0x7f800000 and band(u, 0x7fffff) ~= 0
-    end
     local MAXV, MAXR, MAXQ = kernels.kv_bytes("f32", 302, 2, 128) / 4, 37 * 6 * 302, 37 * 6 * 128
     local vals, Q, Kh, Vh = floats(2 * MAXV), floats(MAXQ), bytes(2 * MAXV), bytes(2 * MAXV)
     local Sa, Sb = floats(kernels.attn_scratch(302, 128)), floats(kernels.attn_scratch(302, 128))
@@ -1867,19 +1909,11 @@ section("operations: the twin and the library agree bit for bit", function()
         local nval = kernels.kv_bytes("f32", ctx, nkv, hd) / 4   -- (values of K, and of V: whole blocks)
         for i = 0, 2 * nval - 1 do vals[i] = normal() end
         for i = 0, n * nh * hd - 1 do Q[i] = normal() * (1 + it % 4) end
-        local Kc, Vc = vals, vals + nval
-        if kv ~= "f32" then
-            K.quant(kernels.KV[kv].k, vals, 1, nval, Kh); K.quant("f16", vals + nval, 1, nval, Vh)
-            Kc, Vc = Kh, Vh
-        end
-        -- (kv head 0, the last output, the last position: its block's index)
-        local B = kernels.KV_BLOCK
-        local nan_at = (math.floor((npos - 1) / B) * nkv * hd + hd - 1) * B + (npos - 1) % B
+        local Kc, Vc = store_cache(kv, vals, nval, Kh, Vh)
         local plant = it % 7 == 0
-        if plant then
+        if plant then   -- (kv head 0, the last output, the last position)
             planted = planted + 1
-            if kv ~= "f32" then ffi.cast("uint16_t *", Vc)[nan_at] = 0xfe01
-            else ffi.cast("uint32_t *", Vc)[nan_at] = 0xffc00001 end
+            plant_nan(Vc, v_index(npos - 1, hd - 1, nkv * hd), kv ~= "f32")
         end
         local scale = f32(1 / math.sqrt(hd))
         local causal = it % 13 >= 6   -- (7 of 13 runs causal; 13 is prime to every other period here)
@@ -1987,14 +2021,8 @@ section("operations: the twin and the library agree bit for bit", function()
                 local nval = kernels.kv_bytes("f32", 64, 1, hd) / 4
                 for i = 0, 2 * nval - 1 do vals[i] = normal() end
                 for i = 0, n * hd - 1 do Q[i] = normal() end
-                local Kc, Vc = vals, vals + nval
-                if kv == "f16" then
-                    K.quant("f16", Kc, 1, nval, Kh); K.quant("f16", Vc, 1, nval, Vh)
-                    Kc, Vc = Kh, Vh
-                    ffi.cast("uint16_t *", Kc)[at * hd + hd - 1] = 0xfe01
-                else
-                    ffi.cast("uint32_t *", Kc)[at * hd + hd - 1] = 0xffc00001
-                end
+                local Kc, Vc = store_cache(kv, vals, nval, Kh, Vh)
+                plant_nan(Kc, at * hd + hd - 1, kv == "f16")
                 K.attention(kv, false, Q, n, 1, 1, hd, Kc, Vc, 64, 50, 64, 1, Sa, qa, nil, Aa)
                 for _, lib in ipairs(LIBS) do
                     lib[2].attention(kv, false, Q, n, 1, 1, hd, Kc, Vc, 64, 50, 64, 1, Sb, qb, nil, Ab)
@@ -2061,6 +2089,172 @@ section("operations: the twin and the library agree bit for bit", function()
     check("gelu: all 65,536 halves as floats and 4,000 random values", same_floats(ga, gb, nh + 4000))
     ffi.copy(gb, gx, 4 * (nh + 4000)); N.gelu(gb, nh + 4000, gb)
     check("gelu in place: the same bits", same_floats(ga, gb, nh + 4000))
+end)
+
+-- ── the library as it ships (plan 7.14) ──────────────────────────────────────────────────────────────────────────
+-- An arm64 library built with dotprod and fp16 starts on its fast path: matmuls over Q8_0 input and attention whose
+-- sums are made in that CPU's order, so near the twin's results and not their bits. Every section above compares N,
+-- which computes exactly; these four compare S, the library as a user runs it. Elsewhere S has the twin's bits, and the
+-- same calls check that. (eval/nn/arch_check.sh does the same in C under qemu, over more shapes.)
+local S, FAST = NAT.S, NAT.fast
+local function no_library()
+    if not N then io.write("[SKIP] no native library: " .. (have_cc and built_out or "no C compiler") .. "\n") end
+    return not N
+end
+
+-- got (n rows of w floats) against want: bits first, a NaN only where want has one and as 0x7fc00000 → the largest
+-- |difference| over the row's largest |value|, the values whose bits differ
+local function distance(want, got, n, w)
+    local uw, ug = ffi.cast("uint32_t *", want), ffi.cast("uint32_t *", got)
+    local worst, differ = 0, 0
+    for r = 0, n - 1 do
+        local top, err = 0, 0
+        for i = r * w, r * w + w - 1 do
+            if uw[i] ~= ug[i] then
+                differ = differ + 1
+                if uw[i] == 0x7fc00000 or ug[i] % 0x80000000 >= 0x7f800000 then err = math.huge
+                else err = math.max(err, math.abs(want[i] - got[i])) end
+            end
+            if uw[i] % 0x80000000 < 0x7f800000 then top = math.max(top, math.abs(want[i])) end
+        end
+        if err > 0 then worst = math.max(worst, top > 0 and err / top or math.huge) end
+    end
+    return worst, differ
+end
+-- run(kernels, out) (n rows of w floats) with the twin, then with S on 1, 2, 3 and 8 threads, added to t =
+-- { worst, differ = distance's two over every run, agree = the thread counts gave the same bits }
+local function tally() return { worst = 0, differ = 0, agree = true } end
+local function ship(t, run, n, w)
+    local want, got, more = floats(n * w), floats(n * w), floats(n * w)
+    run(K, want)
+    run(S, got)
+    for _, threads in ipairs({ 2, 3, 8 }) do
+        N.threads(threads)
+        ffi.fill(more, 4 * n * w, 0xff)
+        run(S, more)
+        t.agree = t.agree and same_floats(got, more, n * w)
+    end
+    N.threads(1)
+    local worst, differ = distance(want, got, n, w)
+    t.worst, t.differ = math.max(t.worst, worst), t.differ + differ
+end
+-- (worst ≤ tol; tol 0: the twin's bits. A fast path that was not taken shows as equal bits)
+local function verdict(what, t, tol)
+    local near = FAST and tol > 0
+    check(("%s: %s; the same bits on 1, 2, 3 and 8 threads"):format(what, near
+        and ("within %.0e of the twin (worst %.1e), by other bits"):format(tol, t.worst) or "the twin's bits"),
+        t.agree and (near and t.worst <= tol and t.differ > 0 or not near and t.differ == 0), ("%d differ"):format(t.differ))
+end
+-- caches of 302 positions and queries for them: 2 heads of up to 128 values, a kv head each
+local SHIP_CTX = 302
+local function ship_cache(kv, hd)
+    local nval = kernels.kv_bytes("f32", SHIP_CTX, 2, hd) / 4
+    local c = { kv = kv, hd = hd, Q = floats(37 * 2 * hd), scratch = floats(kernels.attn_scratch(SHIP_CTX, hd)) }
+    local vals = floats(2 * nval)
+    fill(vals, 2 * nval, "normal")
+    fill(c.Q, 37 * 2 * hd, "normal")
+    c.K, c.V = store_cache(kv, vals, nval, bytes(2 * nval), bytes(2 * nval))
+    return c
+end
+local function attend(c, causal, n, npos)   -- → run(kernels, out): n rows of 2 · hd outputs
+    local npad = math.min(SHIP_CTX, math.ceil(npos / 256) * 256)
+    return function(k, out)
+        k.attention(c.kv, causal, c.Q, n, 2, 1, c.hd, c.K, c.V, SHIP_CTX, npos, npad, 1 / math.sqrt(c.hd), c.scratch,
+            nil, nil, out)
+    end
+end
+
+section("the library as it ships: k.exact", function()
+    check("the twin is exact, and nothing changes it", K.exact() and K.exact(true) and K.exact(false) and K.exact())
+    for _, bad in ipairs({ 1, 0, "yes", {} }) do
+        local ok, err = pcall(K.exact, bad)
+        check("k.exact(" .. type(bad) .. "): refused", not ok and tostring(err):find("true, false or nothing", 1, true), err)
+    end
+    if no_library() then return end
+    local isa = "," .. N.isa_built .. ","
+    check("a library starts on the fast path when it was built with dotprod and fp16, else exact ("
+        .. (FAST and "fast" or "exact") .. ", " .. N.isa_built .. ")",
+        FAST == (isa:find(",dotprod,", 1, true) ~= nil and isa:find(",fp16,", 1, true) ~= nil))
+    check("the switch: false takes the fast path where there is one, true the exact code, no argument only asks",
+        N.exact(false) == not FAST and N.exact() == not FAST and N.exact(true) and N.exact())
+    check("the portable build has the exact code only", NP.exact() and NP.exact(false) and NP.exact())
+end)
+
+section("the library as it ships: matmuls, fast over Q8_0 input", function()
+    if no_library() then return end
+    for i, wt in ipairs(LINEARS) do
+        local t = tally()
+        -- (rows: a step, parts of a tile of 4, more than a run; 296 outputs of 512 values: split among the threads, 24:
+        -- one tile and more; 1,056 values: past the 32 blocks a tile is packed in)
+        for c, s in ipairs({ { 1, 512, 296 }, { 1, 1056, 24 }, { 2, 512, 296 }, { 5, 1056, 24 }, { 9, 512, 296 }, { 67, 96, 40 } }) do
+            local rows, d_in, d_out = s[1], s[2], s[3]
+            if kernels.block(wt) == 256 then d_in = math.ceil(d_in / 256) * 256 end
+            local X, W, bias = linear_case(wt, rows, d_in, d_out, 4 * (c % 3), "normal", (c + i) % 2 == 0)
+            ship(t, function(k, out) k.linear(wt, X, rows, d_in, W, d_out, bias, out) end, rows, d_out)
+        end
+        verdict("linear " .. wt, t, kernels.VEC[wt] == "q8_0" and 5e-6 or 0)
+    end
+end)
+
+section("the library as it ships: attention, fast from 4 rows of heads of a multiple of 8 values", function()
+    if no_library() then return end
+    local TOL = { f32 = 1e-5, f16 = 5e-2, q8_0 = 2e-2 }   -- (an F16 cache: half arithmetic, on random values that cancel)
+    for name in pairs(kernels.KV) do check("a tolerance for the cache kind " .. name, TOL[name] ~= nil) end
+    for _, kv in ipairs({ "f32", "f16", "q8_0" }) do
+        local fast, slow = tally(), tally()
+        for _, hd in ipairs(kv == "q8_0" and { 32, 64, 128 } or { 8, 24, 64, 128 }) do
+            for i, npos in ipairs({ 37, 130, 256, 299, 302 }) do
+                local c = ship_cache(kv, hd)
+                local n = ({ 4, 5, 16, 32, 36 })[i]
+                ship(fast, attend(c, i % 2 == 0, n, npos), n, 2 * hd)
+                ship(slow, attend(c, i % 2 == 1, 1 + i % 3, npos), 1 + i % 3, 2 * hd)
+            end
+        end
+        if kv ~= "q8_0" then ship(slow, attend(ship_cache(kv, 18), true, 16, 130), 16, 36) end
+        verdict("attention, " .. kv .. " cache, 4 to 36 rows", fast, TOL[kv])
+        verdict("attention, " .. kv .. " cache, 1 to 3 rows" .. (kv ~= "q8_0" and " and heads of 18 values" or ""), slow, 0)
+    end
+end)
+
+-- a NaN with a payload in a weight's scale, in K and in V: the outputs that are NaN are the twin's, each the one NaN
+-- luamemo writes; one past the positions a call sees reaches nothing
+section("the library as it ships: NaN payloads", function()
+    if no_library() then return end
+    local bad = {}
+    local function nans(what, run, n, w, want_some)
+        local a, b, some = floats(n * w), floats(n * w), false
+        run(K, a); run(S, b)
+        for i = 0, n * w - 1 do
+            local nan = is_nan(b, i)
+            some = some or nan
+            if is_nan(a, i) ~= nan or nan and ffi.cast("uint32_t *", b)[i] ~= 0x7fc00000 then bad[#bad + 1] = what; return end
+        end
+        if some ~= want_some then bad[#bad + 1] = what .. (some and ": a NaN" or ": no NaN") end
+    end
+    for _, wt in ipairs(LINEARS) do
+        for _, rows in ipairs(kernels.VEC[wt] == "q8_0" and { 1, 5 } or {}) do
+            local X, W = linear_case(wt, rows, 64, 16, 0, "normal")
+            plant_nan(W, 0, true)   -- (repacked or not, a weight's first two bytes are a scale)
+            nans(("%s, %d rows"):format(wt, rows), function(k, out) k.linear(wt, X, rows, 64, W, 16, nil, out) end, rows, 16, true)
+        end
+    end
+    local hd = 32
+    for _, kv in ipairs({ "f32", "f16", "q8_0" }) do
+        for _, case in ipairs({ { "V, a position seen", 36, true }, { "V, past the positions", 37, false } }) do
+            local c = ship_cache(kv, hd)
+            plant_nan(c.V, v_index(case[2], hd + 5, 2 * hd), kv ~= "f32")
+            nans(kv .. " cache, " .. case[1], attend(c, true, 8, 37), 8, 2 * hd, case[3])
+        end
+        if kv ~= "q8_0" then   -- (a Q8_0 K keeps the exact scores)
+            for _, case in ipairs({ { "K, a position seen", 3, true }, { "K, past the positions", 37, false } }) do
+                local c = ship_cache(kv, hd)
+                plant_nan(c.K, case[2] * 2 * hd + 7, kv == "f16")
+                nans(kv .. " cache, " .. case[1], attend(c, false, 8, 37), 8, 2 * hd, case[3])
+            end
+        end
+    end
+    check("NaN payloads in a scale, K and V: NaN where the twin's outputs are, as 0x7fc00000; past the positions seen: none",
+        #bad == 0, table.concat(bad, "; "))
 end)
 
 -- LuaJIT reads a float NaN whose payload bits reach its tag space (a negative NaN with mantissa bits 19–21 set, as a
