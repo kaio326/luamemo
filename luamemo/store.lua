@@ -103,15 +103,57 @@ function M.table_name() return TBL end
 -- Validate a numeric weight against [lo, hi].  Delegates to util.
 local clamp_check = util.clamp_check
 -- Every title / body is stored scrubbed (util.redact_secrets); so are the strings in tags
--- and metadata (scrub_all: a copy, nested tables too, their metatables — JSON nulls and
--- arrays — kept).
+-- and metadata, field names too (scrub_all: a copy, nested tables too, their metatables,
+-- which mark lists, kept). `name`: the field that holds v, for a list's items the list's.
 local scrub = util.redact_secrets
-local function scrub_all(v, depth)
-    if type(v) == "string" then return scrub(v) end
-    if type(v) ~= "table" or (depth or 0) > 16 then return v end
+local function scrub_all(v, name)
+    if type(v) == "string" then return scrub(v, name) end
+    if type(v) ~= "table" then return v end
     local out = {}
-    for k, x in pairs(v) do out[k] = scrub_all(x, (depth or 0) + 1) end
+    for k, x in pairs(v) do
+        if type(k) == "string" then out[scrub(k)] = scrub_all(x, k) else out[k] = scrub_all(x, name) end
+    end
     return setmetatable(out, getmetatable(v))
+end
+
+-- How many objects and lists metadata may have in one another. An answer puts a memory
+-- into objects of its own: with metadata near json.MAX_DEPTH, every search that found the
+-- memory failed.
+local METADATA_LEVELS = 16
+local function deeper_than(levels, t)
+    if levels == 0 then return true end
+    for _, v in pairs(t) do
+        if type(v) == "table" and deeper_than(levels - 1, v) then return true end
+    end
+    return false
+end
+local TOO_DEEP = ("metadata: at most %d objects and lists in one another"):format(METADATA_LEVELS)
+
+-- Tags are a list of words. (By pairs: ipairs sees nothing of an object, which would pass.)
+local function are_tags(v)
+    if type(v) ~= "table" then return false end
+    for k, t in pairs(v) do
+        if type(k) ~= "number" or (type(t) ~= "string" and type(t) ~= "number") then return false end
+    end
+    return true
+end
+
+--- The tags and metadata of a memory copied from another database (an org's central, memo org
+--- adopt), as this store keeps a memory's own. One such memory must not stop the copy of the
+--- others, so nothing is refused: tags that are no list of words and each field of the metadata
+--- that is too deep are left out, the rest is scrubbed.
+--- → tags, metadata (copies), how many were left out
+function M.kept_fields(tags, metadata)
+    local meta, left_out = {}, 0
+    if not are_tags(tags) then
+        if type(tags) == "table" then left_out = 1 end
+        tags = {}
+    end
+    for k, v in pairs(type(metadata) == "table" and metadata or {}) do
+        if type(v) == "table" and deeper_than(METADATA_LEVELS - 1, v) then left_out = left_out + 1
+        else meta[k] = v end
+    end
+    return scrub_all(tags), scrub_all(meta), left_out
 end
 
 -- A memory's fields as the store takes them, checked where they come in: MCP arguments
@@ -128,16 +170,11 @@ local function _clean(a)
             return nil, k .. " must be text, not " .. (type(v) == "table" and "an object or a list" or type(v))
         end
     end
-    if out.tags ~= nil then
-        local ok = type(out.tags) == "table"
-        for _, t in ipairs(ok and out.tags or {}) do
-            if type(t) ~= "string" and type(t) ~= "number" then ok = false end
-        end
-        if not ok then return nil, "tags must be a list of words" end
-    end
+    if out.tags ~= nil and not are_tags(out.tags) then return nil, "tags must be a list of words" end
     if out.metadata ~= nil and (type(out.metadata) ~= "table" or out.metadata[1] ~= nil) then   -- (a list is no object)
         return nil, "metadata must be an object"
     end
+    if out.metadata ~= nil and deeper_than(METADATA_LEVELS, out.metadata) then return nil, TOO_DEEP end
     return out
 end
 
@@ -253,14 +290,14 @@ local function _vec_params(vec)
 end
 
 -- Embed a row's text → vec, truncated | false, true, warning | nil, err.
--- `false`: the embedder rejected the text as too long even shortened (luamemo.embed):
--- the row is still stored — without a vector, searchable by its words — never lost.
+-- `false`: the embedder has no vector for this text, now or later (too long even shortened, or
+-- its answer has a value that is no number; luamemo.embed): the row is still stored — without a
+-- vector, searchable by its words — never lost, and a copy of many rows does not stop at it.
+local function _no_vector(err) return "stored without a vector (found by its words only): " .. tostring(err) end
 local function _embed_row(text)
     local vec, err, truncated, why = embed.embed(text)
     if vec then return vec, truncated and true or false end
-    if why == "too_long" then
-        return false, true, "stored without a vector (found by its words only): " .. tostring(err)
-    end
+    if why then return false, true, _no_vector(err) end
     return nil, err
 end
 M._embed_row = _embed_row
@@ -399,7 +436,7 @@ function M.write(args)
 
     local vec, truncated, warning = _embed_row(title .. "\n" .. body)
     if vec == nil then return nil, truncated end
-    vec = vec or nil   -- false → no vector (too long); the row is kept
+    vec = vec or nil   -- false → no vector for this text; the row is kept
     local dok, dimerr = _check_dim(vec)
     if not dok then return nil, "write: " .. dimerr end
 
@@ -632,9 +669,9 @@ function M.write_many(rows_in, opts)
             local r = ar.result
             if ar.ok and r and r.vec then
                 vecs[j] = { vec = r.vec, truncated = r.truncated }
-            elseif ar.ok and r and r.why == "too_long" then
+            elseif ar.ok and r and r.why then
                 -- kept without a vector (see _embed_row)
-                embed_queue[j].warning = "stored without a vector (found by its words only): " .. tostring(r.err)
+                embed_queue[j].warning = _no_vector(r.err)
                 noembed_rows[#noembed_rows + 1] = embed_queue[j]
             else
                 local errmsg = (time_left() <= 0 and M.OUT_OF_TIME) or (r and r.err)
@@ -813,7 +850,7 @@ function M.write_many(rows_in, opts)
         end
     end
 
-    -- no_embed rows (and rows too long for the embedder): insert with no vector, no dedup.
+    -- no_embed rows (and rows the embedder has no vector for): insert with no vector, no dedup.
     for _, item in ipairs(noembed_rows) do
         local i, args_i = item.i, item.args
         prepared[i] = {
@@ -1065,7 +1102,7 @@ function M.update(id, patch)
         local vec, vtrunc
         vec, vtrunc, warning = _embed_row(title .. "\n" .. body)
         if vec == nil then return nil, vtrunc end
-        vec = vec or nil   -- false → no vector (too long); the new text is kept
+        vec = vec or nil   -- false → no vector for this text; the new text is kept
         local dok, dimerr = _check_dim(vec, patch._reembed)   -- re-embedding may switch the size
         if not dok then return nil, "update: " .. dimerr end
         local blob, norm = _vec_params(vec)
@@ -1285,7 +1322,7 @@ function M.sync_where(args, rows, deadline)
         local same = there[key(row.kind or "fact", scrub(row.title or ""), scrub(row.body or ""))] or {}
         local found
         for i, r in ipairs(same) do
-            -- (a text too long for the embedder is stored without a vector, was_truncated set)
+            -- (a text the embedder has no vector for is stored without one, was_truncated set)
             local as_wanted
             if row.no_embed then as_wanted = r.has_vector == 0
             else as_wanted = r.has_vector == 1 or r.was_truncated == 1 end
@@ -1370,7 +1407,8 @@ end
 --- spaces match, else nil → embedded here. opts.force rewrites an unchanged row.
 --- opts.known: the caller's replica_index entry for this central id ({ id, us },
 --- or false = not in the replica) — saves the per-row lookup during a pull.
---- Returns local_id, "inserted"|"updated"|"unchanged" — or nil, err.
+--- Returns local_id, "inserted"|"updated"|"unchanged", how many of its fields were left out
+--- (kept_fields; nil when unchanged) — or nil, err.
 function M.replica_upsert(scope, item, vec, cap, opts)
     opts = opts or {}
     if not policy.replica(scope) then
@@ -1395,7 +1433,7 @@ function M.replica_upsert(scope, item, vec, cap, opts)
         return tonumber(existing.id), "unchanged"
     end
 
-    -- Untrusted wire data: JSON null decodes to a sentinel table, so coerce.
+    -- Untrusted wire data: any JSON value can come, a null too (json.null, which is no nil), so coerce.
     local function str(v, dflt) return type(v) == "string" and v or dflt end
     local title, body = str(item.title, ""), str(item.body, "")
     local truncated = false
@@ -1403,7 +1441,7 @@ function M.replica_upsert(scope, item, vec, cap, opts)
     if not vec then
         local v, vtrunc = _embed_row(title .. "\n" .. body)
         if v == nil then return nil, "replica_upsert: embed failed: " .. tostring(vtrunc) end
-        vec, truncated = v or nil, vtrunc   -- v == false: too long, kept text-only
+        vec, truncated = v or nil, vtrunc   -- v == false: no vector for this text, kept text-only
     end
     -- The replica follows the configured embedder even while the database still
     -- holds vectors of another size: its rows can only change through sync, so a
@@ -1412,8 +1450,7 @@ function M.replica_upsert(scope, item, vec, cap, opts)
     local dok, dimerr = _check_dim(vec, true)
     if not dok then return nil, "replica_upsert: " .. dimerr end
 
-    local meta = {}
-    for k, v in pairs(type(item.metadata) == "table" and item.metadata or {}) do meta[k] = v end
+    local tags, meta, left_out = M.kept_fields(item.tags, item.metadata)
     meta.lm_org_id, meta.lm_org_updated_us = key, ("%d"):format(us)
     local tier = util.clamp_tier(item.tier)
     local imp  = math.max(0.0, math.min(10.0, tonumber(item.importance) or 1.0))
@@ -1430,10 +1467,10 @@ function M.replica_upsert(scope, item, vec, cap, opts)
         .. "emb_norm = excluded.emb_norm, importance = excluded.importance, decay_rate = excluded.decay_rate, "
         .. "was_truncated = excluded.was_truncated, tier = excluded.tier, created_at = excluded.created_at, "
         .. "updated_at = excluded.updated_at RETURNING id",
-        scope, str(item.kind, "fact"), title, body, db.json(type(item.tags) == "table" and item.tags or {}),
+        scope, str(item.kind, "fact"), title, body, db.json(tags),
         db.json(meta), blob, norm, imp, dr, truncated and 1 or 0, tier, c_us, us)
     if not row then return nil, "replica_upsert: db error: " .. tostring(qerr) end
-    return tonumber(row.id), existing and "updated" or "inserted"
+    return tonumber(row.id), existing and "updated" or "inserted", left_out
 end
 
 --- Delete replica rows (local ids) that left the org. Replica capability only.
@@ -1804,7 +1841,7 @@ function M.reembed_scope(scope, opts)
         local vec, verr = _embed_row(o.body or "")
         if vec == nil then
             errors[#errors + 1] = { id = o.id, err = "observation: " .. tostring(verr) }
-        else   -- (false: too long even shortened — no vector, rather than the stale one)
+        else   -- (false: no vector for this text, rather than the stale one)
             local blob, norm = _vec_params(vec or nil)
             db.run("UPDATE lm_observations SET embedding = ?, emb_norm = ? WHERE id = ?", blob, norm, o.id)
             observations = observations + 1
@@ -2152,8 +2189,8 @@ function M.resolve_scopes(ctx)
     return out
 end
 
--- The lowest tier agents see unless they ask for less (tier 0 is raw session events): memory_search, memory_recent and the
--- learned reranker's training all use this one value.
+-- The lowest tier shown unless a lower one is asked for (tier 0 is raw session events): memory_search, memory_recent,
+-- memo search and the learned reranker's training all use this one value.
 M.DEFAULT_TIER_MIN = 1
 
 --- How many candidates search fetches for the reranker (top_n: default MEMO_RERANK_TOP_N, at most 100). Training builds the same pool.
@@ -2323,7 +2360,7 @@ function M.search(args)
     else
         -- Lazy-require to avoid a circular dependency at module load.
         local rerank = require("luamemo.rerank")
-        local rok, reranked = pcall(rerank.rerank, q, rows, {
+        local rok, reranked, why = pcall(rerank.rerank, q, rows, {
             limit             = limit,
             rerank_scope      = scope,   -- primary scope → per-scope learned weights (Phase 11)
             rerank_weights    = args.rerank_weights,
@@ -2336,8 +2373,11 @@ function M.search(args)
         })
         -- Rerank is best-effort: on adapter failure — an error returned, or raised (a
         -- model's malformed answer) — fall back to the baseline ranking so search()
-        -- never fails or returns nothing because of it.
-        if not rok then io.stderr:write("[luamemo] rerank failed (baseline order kept): ", tostring(reranked), "\n") end
+        -- never fails or returns nothing because of it. Said in both cases: a reranker that
+        -- failed at every search looked like one that changes nothing.
+        if not (rok and reranked) then
+            io.stderr:write("[luamemo] rerank failed (baseline order kept): ", tostring(rok and why or reranked), "\n")
+        end
         final_rows = (rok and reranked) or _trim(rows, limit)
     end
 

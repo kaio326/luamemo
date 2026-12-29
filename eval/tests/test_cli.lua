@@ -63,6 +63,15 @@ local tier = tonumber(m.tier)
 check("search --tier-min / --tier-max bound the tier", tier ~= nil
     and #results(("--tier-min %d --tier-max %d"):format(tier, tier)) == 1
     and #results(("--tier-max %d"):format(tier - 1)) == 0, tier)
+memo(("write --scope %s --kind fact --title 'raw note' --body 'what was said in passing about the ferry' --tier 0"):format(SCOPE))
+local function raw_note(flags)
+    for _, r in ipairs((memo(("search 'said in passing about the ferry' --scope %s %s"):format(SCOPE, flags)) or {}).results or {}) do
+        if r.title == "raw note" then return true end
+    end
+    return false
+end
+check("search leaves tier 0 out, unless --tier-min 0 or --tier-max 0 asks for it", not raw_note("")
+    and raw_note("--tier-min 0") and raw_note("--tier-max 0"))
 local plain, raw = results("")[1] or {}, results("--ignore-decay 1")[1] or {}
 check("search --ignore-decay 1 drops the importance × decay weight", tonumber(plain.weight) ~= 1
     and tonumber(raw.weight) == 1, ("%s / %s"):format(tostring(plain.weight), tostring(raw.weight)))
@@ -222,14 +231,13 @@ local REPO = (sh("pwd")):gsub("%s+$", "")
 local LUA_DIR = ((sh("command -v " .. q(H.lua_bin()))):gsub("%s+$", "")):match("^(.*)/") or "/usr/bin"
 local base = os.tmpname(); os.remove(base)
 local proj, home, marks = base .. "-proj", base .. "-home", base .. "-marks"
-os.execute(("mkdir -p %q %q %q %q %q"):format(proj .. "/luamemo/cli", proj .. "/cjson", home, marks,
-    proj .. "/socket"))
+os.execute(("mkdir -p %q %q %q %q"):format(proj .. "/luamemo/cli", home, marks, proj .. "/socket"))
 local function decoy(path, name)
     local f = assert(io.open(proj .. "/" .. path, "w"))
     f:write(("io.open(%q, 'w'):close()\nreturn {}\n"):format(marks .. "/" .. name)); f:close()
 end
 decoy("luamemo/init.lua", "luamemo"); decoy("luamemo/cli/api.lua", "api")
-decoy("cjson/safe.lua", "cjson"); decoy("socket.lua", "socket")
+decoy("luamemo/json.lua", "json"); decoy("socket.lua", "socket")
 local ENV = ("env -i HOME=%q PATH=%q MEMO_DB=%q MEMO_EMBEDDER=hash"):format(home,
     LUA_DIR .. ":" .. H.sys_path(), base .. ".db")
 for _, c in ipairs({ "brief", "search anything", "recent", "config list", "ping" }) do
@@ -451,6 +459,190 @@ else
     os.remove(base .. "-init.lua")
 end
 os.execute(("rm -rf %q %q %q %q %q"):format(home, bin, p1, p2, base .. "-model"))
+end)
+
+section("calibrate --reranker: the user's own rerank server", function()
+io.write("\n--- memo calibrate --reranker ---\n")
+local REPO, base = (sh("pwd")), (sh("mktemp -d"))
+local home, proj = base .. "/home", base .. "/proj"
+os.execute(("mkdir -p %q %q"):format(home, proj))
+-- A stand-in for TEI: /rerank finds the text with the answer; /start reads only the first 1,500 characters of each;
+-- /keyed wants a key. It logs what it was sent.
+local KEY = "k-only-for-the-server-77"
+local server = H.http_server(("local KEY = %q\n"):format(KEY) .. [[
+return function(req)
+    local asked = json.decode(req.body) or {}
+    local path, texts, longest, out = req.path:match("^[^?]*"), asked.texts or {}, 0, {}
+    for _, text in ipairs(texts) do longest = math.max(longest, #text) end
+    log(("%s auth=%s texts=%d longest=%d model=%s"):format(req.path, tostring(req.headers.authorization), #texts, longest,
+        tostring(asked.model)))
+    if path == "/keyed" and req.headers.authorization ~= "Bearer " .. KEY then return 401, "who are you?" end
+    if path ~= "/rerank" and path ~= "/start" and path ~= "/keyed" then return 404, "" end
+    for i, text in ipairs(texts) do
+        if path == "/start" then text = text:sub(1, 1500) end
+        out[i] = { index = i - 1, score = text:find("staging database listens on port 5433", 1, true) and 0.9 or 0.1 }
+    end
+    return 200, json.encode(out)
+end
+]])
+local URL = server.url
+local env = H.memo_env(home, proj)
+local rc = home .. "/.luamemorc"
+local function memo(args) return H.memo_in(env, proj, args .. " 2>&1") end
+local CAL = "calibrate --no-mcp --no-plugin --no-agent --no-git --no-comments --allow-hash --no-gguf "
+local function cal(url, more) return memo(CAL .. ("--reranker '%s' %s"):format(url, more or "")) end
+local logged = 0
+local function sent()   -- the requests since the last look
+    local lines, n = {}, 0
+    for line in server.log():gmatch("[^\n]+") do n = n + 1; if n > logged then lines[#lines + 1] = line end end
+    logged = n
+    return lines
+end
+local out, code = cal(URL .. "/rerank", "--probe-only")
+check("--probe-only: checked, said, nothing saved", code == 0
+    and out:find("puts the right one of 20 test memories first", 1, true) ~= nil
+    and out:find("Not switched on in this run", 1, true) ~= nil and H.slurp(rc) == nil, out:sub(-900))
+local seen = sent()
+check("… with texts as long as the longest a search sends, 20 of them, four times", #seen == 4
+    and (tonumber(seen[1]:match("longest=(%d+)")) or 0) >= 6000 and seen[1]:find("texts=20 ", 1, true) ~= nil, seen[1])
+out = H.memo_in(env .. " MEMO_RERANK_TOP_N=30", proj, CAL .. ("--probe-only --reranker '%s/rerank?api_key=abc123'"):format(URL))
+seen = sent()
+check("… as many as MEMO_RERANK_TOP_N says, and a key in the address is not shown", #seen == 4
+    and seen[1]:find("texts=30 ", 1, true) ~= nil and out:find("up to 30 of them", 1, true) ~= nil
+    and out:find("right one of 30 test memories", 1, true) ~= nil and out:find("api_key=***", 1, true) ~= nil
+    and not out:find("abc123", 1, true), out:sub(-900))
+out, code = cal(URL .. "/rerank", "--dry-run")
+check("--dry-run: checked, nothing saved", code == 0 and #sent() == 4
+    and out:find("Not switched on in this run", 1, true) ~= nil and H.slurp(rc) == nil, out:sub(-900))
+out, code = cal(URL .. "/start", "--probe-only")
+check("a server that reads only the start of a memory does not pass", code == 0
+    and out:find("Not switched on: it answered, but did not put the right one", 1, true) ~= nil, out:sub(-900))
+out, code = cal(URL .. "/nothing")
+check("a server that fails: the reason, nothing saved, and calibrate goes on", code == 0
+    and out:find("Not switched on: cross_encoder.rerank", 1, true) ~= nil and out:find("Ingesting codebase", 1, true) ~= nil
+    and out:find("the address must be the whole one", 1, true) ~= nil and H.slurp(rc) == nil, out:sub(-1500))
+out = cal(URL .. "/keyed", "--probe-only")
+check("a server that wants a key: how to give it one, not a word about the address", H.slurp(rc) == nil
+    and out:find("Not switched on: cross_encoder.rerank: HTTP 401", 1, true) ~= nil
+    and not out:find("the address must be", 1, true), out:sub(-1500))
+check("… the address first, or the key would go to the server that is set now",
+    out:find("memo secret-store NAME; memo config set MEMO_RERANK_URL " .. q(URL .. "/keyed")
+        .. " --user; memo config set MEMO_RERANK_HEADERS", 1, true) ~= nil, out:sub(-1500))
+out, code = cal(URL .. "/rerank")
+local saved = H.slurp(rc) or ""
+check("one that passes is switched on in ~/.luamemorc, for every project", code == 0
+    and H.rc_get(saved, "MEMO_RERANK_URL") == URL .. "/rerank" and H.rc_get(saved, "MEMO_RERANK_ADAPTER") == "cross_encoder"
+    and H.rc_get(saved, "MEMO_RERANK_ENABLED") == "true" and H.rc_get(saved, "MEMO_RERANK_TIMEOUT_MS") == "10000"
+    and not (H.slurp(proj .. "/.luamemorc") or ""):find("RERANK", 1, true), out:sub(-1500))
+check("… with the note that it is the user's own risk, what is sent, and how to switch it off",
+    out:find("at your own risk", 1, true) ~= nil and out:find("your question and up to 20 of them", 1, true) ~= nil
+    and out:find("memo config set MEMO_RERANK_ENABLED false --user", 1, true) ~= nil, out:sub(-1500))
+
+-- Switched on, it is for searches of memories: not for the code map, the weight sweep or a correction's lookup.
+for i = 1, 6 do memo(("write --scope repo:rr --kind fact --title 'note %d' --body 'the %dth thing is about topic %d'"):format(i, i, i * 7919)) end
+H.put(proj, "src/a.lua", "local M = {}\nfunction M.deploy_now() end\nfunction M.deploy_later() end\nreturn M\n")
+memo("index ingest --root . --scope codeindex:rr")
+sent()
+memo("search 'thing about a topic' --scope repo:rr")
+local n_search = #sent()
+memo("index search deploy --scope codeindex:rr"); memo("index explore deploy --scope codeindex:rr")
+local n_code = #sent()
+local swept = memo("tune-weights --scope repo:rr --samples 5")
+local n_sweep = #sent()
+local sensed = sh(("cd %q && printf '%%s' %s | %s %q sense --scope repo:rr --min-similarity 0"):format(proj, q(json.encode({
+    { role = "assistant", text = "I wrote it down." },
+    { role = "user", text = "No, that is wrong: the 3th thing is about topic 23757, never do that again." } })), env, REPO .. "/cli/memo"))
+check("a search of memories is reranked, one of the code map is not", n_search == 1 and n_code == 0,
+    n_search .. " and " .. n_code)
+check("memo tune-weights and memo sense do not rerank either", n_sweep == 0 and #sent() == 0
+    and swept:find("best", 1, true) ~= nil and (tonumber(sensed:match('"signals": (%d+)')) or 0) > 0, swept .. sensed)
+
+-- A key is sent only to the server it was set for.
+local keyfile = home .. "/key.txt"
+H.write_file(keyfile, KEY)
+memo(("secret-store rr --file %q"):format(keyfile)); os.remove(keyfile)
+memo([[config set MEMO_RERANK_HEADERS '{"Authorization":"Bearer {secret:rr}"}' --user]])
+local before = H.slurp(rc)
+local other = (URL:gsub("127%.0%.0%.1", "localhost")) .. "/keyed"
+out, code = cal(other)
+check("headers set for another server: not one request, nothing changed, and what to do", code == 0 and #sent() == 0
+    and H.slurp(rc) == before and out:find("nothing was sent: MEMO_RERANK_HEADERS (Authorization) was set for", 1, true) ~= nil
+    and out:find("memo config unset MEMO_RERANK_HEADERS", 1, true) ~= nil
+    and out:find("memo config set MEMO_RERANK_URL " .. q(other), 1, true) ~= nil, out:sub(-1500))
+out = cal(other .. "?api_key=abc123")
+check("… and no command to copy that would save a masked address", #sent() == 0
+    and out:find("memo config set MEMO_RERANK_URL ADDRESS", 1, true) ~= nil and not out:find("abc123", 1, true), out:sub(-1500))
+memo("config set MEMO_RERANK_TIMEOUT_MS 20000 --user")
+H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")
+memo("config set MEMO_RERANK_ENABLED false")
+out, code = cal(URL .. "/keyed")
+seen = sent()
+saved = H.slurp(rc) or ""
+check("the same server, a key from the vault: used, and in no output or file", code == 0 and #seen == 4
+    and seen[1]:find("Bearer " .. KEY, 1, true) ~= nil and H.rc_get(saved, "MEMO_RERANK_URL") == URL .. "/keyed"
+    and not (out .. saved .. (H.slurp(proj .. "/.luamemorc") or "")):find(KEY, 1, true), out:sub(-1500))
+check("a timeout the user set stays", H.rc_get(saved, "MEMO_RERANK_TIMEOUT_MS") == "20000", saved)
+check("a project that switches it off itself: said, for that setting alone",
+    out:find("This project's .luamemorc sets MEMO_RERANK_ENABLED too", 1, true) ~= nil
+    and not out:find("sets MEMO_RERANK_URL", 1, true), out:sub(-1500))
+memo("config unset MEMO_RERANK_ENABLED")
+
+-- Another server is another address, port or scheme; and it is ~/.luamemorc, every project's, that is judged.
+local second = H.http_server([[return function(req) log(tostring(req.headers.authorization)); return 200, "[]" end]] .. "\n")
+local B, HEADERS = second.url .. "/rerank", [[MEMO_RERANK_HEADERS '{"Authorization":"Bearer {secret:rr}"}']]
+local function refused(url, why)
+    before = H.slurp(rc)
+    out = cal(url)
+    return out:find("nothing was sent: MEMO_RERANK_HEADERS (Authorization) " .. (why or "was set for"), 1, true) ~= nil
+        and second.log() == "" and #sent() == 0 and H.slurp(rc) == before
+end
+check("another port is another server, and so is another scheme", refused(B)
+    and refused((URL:gsub("^http:", "https:")) .. "/keyed"), out:sub(-1500))
+memo("config set MEMO_RERANK_URL " .. B)
+check("a project with an address of its own: the key of ~/.luamemorc's server does not go there", refused(B), out:sub(-1500))
+memo("config set MEMO_RERANK_HEADERS '{}'")
+check("… nor is that server put beside the key for the other projects", refused(B), out:sub(-1500))
+memo("config unset MEMO_RERANK_URL"); memo("config unset MEMO_RERANK_HEADERS --user"); memo("config set " .. HEADERS)
+check("a project with a key of its own for the shared server: not sent to a new one", refused(B)
+    and out:find("memo config unset MEMO_RERANK_HEADERS\n", 1, true) ~= nil, out:sub(-1500))
+memo("config unset MEMO_RERANK_URL --user")
+check("… nor when ~/.luamemorc has no address", refused(B, "is set, and no"), out:sub(-1500))
+memo("config unset MEMO_RERANK_HEADERS")
+
+-- A key beside no address: whose it is, is not guessed. With the address set, in the order the help gives, it is used.
+memo("config unset MEMO_RERANK_TIMEOUT_MS --user"); memo("config set " .. HEADERS .. " --user")
+memo("config set MEMO_RERANK_URL " .. URL .. "/keyed")
+check("a key of ~/.luamemorc whose server only the project names: not sent to another", refused(B, "is set, and no"), out:sub(-1500))
+memo("config unset MEMO_RERANK_URL")
+check("a key beside no address at all: not sent, and the command that says it is this server's", refused(B, "is set, and no")
+    and out:find("for this server too:   memo config set MEMO_RERANK_URL " .. q(B) .. " --user", 1, true) ~= nil, out:sub(-1500))
+second.stop()
+
+-- What a project sets for itself is not every project's: not its timeout, not its model's name. Here it sets them all.
+local OWN = { "MEMO_RERANK_ENABLED true", "MEMO_RERANK_ADAPTER cross_encoder", "MEMO_RERANK_URL http://127.0.0.1:9/its-own",
+    "MEMO_RERANK_MODEL its-own", "MEMO_RERANK_HEADERS '{\"X-Its-Own\":\"1\"}'", "MEMO_RERANK_TIMEOUT_MS 5000",
+    "MEMO_RERANK_TOP_N 100", "MEMO_RERANK_EPSILON 0.1" }
+local own_names = {}
+for i, own in ipairs(OWN) do memo("config set " .. own); own_names[i] = own:match("^%S+") end
+memo(("config set MEMO_RERANK_URL %s/keyed --user"):format(URL))
+out, code = cal(URL .. "/keyed")
+seen, saved = sent(), H.slurp(rc) or ""
+check("the address first, then the key: used, and switched on", code == 0 and #seen == 4
+    and seen[1]:find("Bearer " .. KEY, 1, true) ~= nil and H.rc_get(saved, "MEMO_RERANK_ENABLED") == "true", out:sub(-1500))
+check("a project's own timeout stays its own, and its model's name is not what the server is asked with",
+    H.rc_get(saved, "MEMO_RERANK_TIMEOUT_MS") == "10000" and seen[1]:find("texts=20 ", 1, true) ~= nil
+    and seen[1]:find("model=nil", 1, true) ~= nil, tostring(seen[1]) .. saved)
+check("every reranker setting of the project's own is named: here those count",
+    out:find("This project's .luamemorc sets " .. table.concat(own_names, ", ") .. " too: here", 1, true) ~= nil, out:sub(-900))
+for _, name in ipairs(own_names) do memo("config unset " .. name) end
+os.remove(rc)
+out, code = cal("127.0.0.1/rerank")
+check("--reranker without an http(s) address is refused before anything is done", code == 1
+    and out:find("--reranker needs the server's http(s):// address", 1, true) ~= nil and H.slurp(rc) == nil, out)
+out = H.memo_in(env, proj, "calibrate --no-mcp --no-plugin --no-agent --no-git --no-comments --allow-hash --no-gguf --probe-only 2>&1")
+check("without the flag calibrate looks for no reranker", not out:lower():find("rerank", 1, true), out)
+server.stop()
+os.execute(("rm -rf %q"):format(base))
 end)
 
 section("calibrate: the generic MCP entries", function()
@@ -726,6 +918,170 @@ check("an update is scrubbed too", require("luamemo.db").value("SELECT body FROM
 local _, c2 = sh(("%s %s./cli/memo write --scope %s --title"):format(ENV, H.timeout(20), q(WS)))
 check("a flag without its value → exit 2 with a message (it looped forever)", c2 == 2, c2)
 require("luamemo.db").run("DELETE FROM lm_memories WHERE scope = ?", WS)
+end)
+
+section("memo COMMAND --help: every command, every flag", function()
+io.write("\n--- memo COMMAND --help ---\n")
+local home = (sh("mktemp -d"))
+local proj = home .. "/proj"
+os.execute(("mkdir -p %q"):format(proj))
+local env = H.memo_env(home, proj)
+local src = H.slurp("cli/memo")
+
+-- The commands and what runs them, from memo's own dispatcher.
+local subs = {}
+for line in src:match('\ncase "%$sub" in\n(.-)\nesac'):gmatch("[^\n]+") do
+    local name, rest = line:match("^    ([%l%-]+)%)(.*)$")
+    if name then
+        subs[#subs + 1] = { name = name, bash = rest:match("cmd_[%l_]+"), lua = rest:match("cmd_local_lua ([%l]+)") }
+        if name == "ping" then subs[#subs].lua = "ping" end
+    end
+end
+check("the dispatcher's commands are read", #subs >= 38, #subs)
+
+-- Flags a command takes that are not for people, with the reason.
+local INTERNAL = {
+    ["calibrate --scan"]         = "cli/memo's own second call",
+    ["calibrate --since-commit"] = "cli/memo's own second call",
+    ["calibrate --write"]        = "cli/memo's own call: where the recommendation goes",
+    ["calibrate --save"]         = "cli/memo's own call for --reranker: not a trial run",
+    ["serve --max-requests"]     = "test_federation_server's: stop after N requests",
+    ["index --quiet"]            = "the background refresh's",
+    ["agent --quiet"]            = "calibrate's call: its own last line comes later",
+    ["org --scope"]              = "calibrate's call of memo org link: the project's scope",
+    ["org --project"]            = "calibrate's call of memo org link and adopt (directives --project is described)",
+    ["search --q"]               = "the query's name inside memo",
+    ["search --query"]           = "the query, given without a flag",
+    ["promote --from-scope"]     = "--from's name inside memo",
+    ["promote --to-scope"]       = "--to's name inside memo",
+}
+-- Commands that take no flag: with one that is not listed here, a way of reading flags is not seen by this test.
+local NO_FLAGS = { get = true, gguf = true, doctor = true, ["secret-list"] = true, ["secret-delete"] = true }
+-- The flags a piece of source compares its arguments with, or keeps in a table (flags.dry_run; the names given to
+-- parse(argv, {…}) and parse_flags(argv, {…})).
+local function flags_of(text, into)
+    local function add(name) into["--" .. name:gsub("_", "-")] = true end
+    for line in ("\n" .. text):gmatch("\n([^\n]*)") do
+        if not line:match("^%s*[%-#]%-? ") then
+            local pattern = line:match("^%s*(%-%-?[%l%-|]*[%l*])%)")   -- a bash case: --a|--b)
+            for flag in (pattern or ""):gmatch("%-%-[%l][%l%-]*") do into[flag] = true end
+            for flag in line:gmatch('== "(%-%-[%l][%l%-]*)"') do into[flag] = true end
+        end
+    end
+    if text:find("flags[key] = val", 1, true) then
+        for name in text:gmatch("%f[%w]flags%.([%l_]+)") do add(name) end
+    end
+    for names in text:gmatch("parse[_%l]*%(argv, (%b{})") do
+        for name in names:gmatch('([%l][%l_]*) = [%l"]') do add(name) end
+        for name in names:gmatch('%["([%l%-]+)"%] = ') do add(name) end
+    end
+    return into
+end
+-- Some commands take any --name (build_json, or a case --*): what they mean something for is what luamemo.ops reads.
+local ops_src = H.slurp("luamemo/ops.lua")
+local function ops_fields(fn, into)
+    local body = ops_src:match("\nfunction M%." .. fn .. "%(.-\nend\n")
+    for name in body:gmatch("%f[%w]p%.([%l_]+)") do into["--" .. name:gsub("_", "-")] = true end
+    for name in body:gmatch('p%["([%l_]+)"%]') do into["--" .. name:gsub("_", "-")] = true end
+end
+local OPS = { write = "write_fields", search = "search", recent = "recent", update = "update", promote = "promote",
+    summarize = "summarize", consolidate = "consolidate", digest = "digest" }
+-- Flags whose help says what they do without naming them where it says so.
+local SAID = {
+    ["update --title"] = "the flags are those of write", ["update --body"] = "the same", ["update --kind"] = "the same",
+    ["update --importance"] = "the same", ["update --decay-rate"] = "the same",
+    ["delete --metadata-filter"] = "the same as --meta",
+    ["nudge --record"] = "internal: what the hook starts", ["nudge --fired"] = "the same", ["nudge --reasons"] = "the same",
+}
+local silent, missing, listed, unread, others, n_flags = {}, {}, {}, {}, {}, 0
+for _, s in ipairs(subs) do
+    local out, code = H.memo_in(env, proj, s.name .. " --help")
+    if code ~= 0 or not out:find("memo " .. s.name, 1, true) then silent[#silent + 1] = s.name .. " (exit " .. code .. ")" end
+    for line in out:gmatch("[^\n]+") do   -- (commands that share a paragraph: export and import, the secret-*)
+        local other = line:match("^  memo ([%l%-]+)")
+        if other and other ~= s.name and not (other:match("^secret%-") and s.name:match("^secret%-"))
+            and not ((other == "export" or other == "import") and (s.name == "export" or s.name == "import")) then
+            others[#others + 1] = s.name .. ": " .. other
+        end
+    end
+    local flags = {}
+    if s.bash and s.bash ~= "cmd_local_lua" then
+        local body = src:match("\n" .. s.bash .. "%(%) {\n(.-)\n}") or ""
+        flags_of(body, flags)
+        local takes_any = body:find("build_json ", 1, true) ~= nil
+        for rest in body:gmatch("\n%s*%-%-%*%)([^\n]*)") do takes_any = takes_any or not rest:find("unknown arg", 1, true) end
+        if takes_any and not OPS[s.name] then unread[#unread + 1] = s.name end
+    end
+    local module = s.lua or s.name
+    flags_of(H.slurp("luamemo/cli/" .. module .. ".lua") or "", flags)
+    if OPS[s.name] then ops_fields(OPS[s.name], flags) end
+    if next(flags) == nil and not NO_FLAGS[s.name] then unread[#unread + 1] = s.name end
+    for flag in pairs(flags) do
+        n_flags = n_flags + 1
+        local at, named, described = 1, false, false   -- (the whole flag: --org is not --org-url)
+        while not described do
+            local a, b = out:find(flag, at, true)
+            if not a then break end
+            at = b + 1
+            if not out:sub(at, at):find("[%l%-]") then
+                named = true
+                -- Where flags are only listed: in [ ], before or after a |, before a [, after a ·, on the line that
+                -- names the command, and alone on a line.
+                local line, rest = out:sub(1, a - 1):match("[^\n]*$"), out:sub(at):match("^[^\n]*")
+                described = not (line:find("[%[|]%s*$") or line:find("^%s*memo ") or line:find("^usage: ")
+                    or line:find("^%s*|") or rest:find("^ ?%u*%s+[|%[]") or line:find("^%s*$") and rest:find("^ ?[%u|]*%s*$")
+                    or line:find(" · [%l ]*$"))
+            end
+        end
+        local name = s.name .. " " .. flag
+        if flag ~= "--help" and not INTERNAL[name] then
+            if not named then missing[#missing + 1] = name
+            elseif not described and flag ~= "--scope" and not SAID[name] then listed[#listed + 1] = name end
+        end
+    end
+end
+table.sort(missing); table.sort(listed)
+check("every command answers --help with its own usage, exit 0", #silent == 0, table.concat(silent, ", "))
+check("… which names every flag the command takes (" .. n_flags .. ")", n_flags > 170 and #missing == 0,
+    table.concat(missing, ", "))
+check("… and says what each is for, not only that it is there", #listed == 0, table.concat(listed, ", "))
+check("… of every command, however it reads its flags", #unread == 0, table.concat(unread, ", "))
+check("… and is no other command's", #others == 0, table.concat(others, ", "))
+local left = (sh(("find %q -type f"):format(home)))
+check("… and none of them did anything: no database, no settings file", left == "", left)
+
+-- --help after a name or an ID: these two did their work and dropped the rest of the line.
+H.memo_in(env, proj, "calibrate --allow-hash --no-gguf --no-mcp --no-plugin --no-agent --no-git --no-comments")
+local id = tonumber(((json.decode((H.memo_in(env, proj, "write --scope s --kind fact --title t --body b"))) or {}).memory or {}).id)
+H.write_file(home .. "/v", "value")
+H.memo_in(env, proj, ("secret-store keep-me --file %q"):format(home .. "/v"))
+local _, c1 = H.memo_in(env, proj, ("delete %d --help"):format(id or 0))
+local _, c2 = H.memo_in(env, proj, "secret-delete keep-me --help")
+local still, names = H.memo_in(env, proj, ("get %d"):format(id or 0)), (H.memo_in(env, proj, "secret-list"))
+check("memo delete ID --help and memo secret-delete NAME --help delete nothing", c1 == 2 and c2 == 1
+    and still:find('"title": "t"', 1, true) ~= nil and names:find("keep-me", 1, true) ~= nil, still .. names)
+
+-- calibrate measures the machine: a project's files never change what it recommends, its flags do. On a machine of the
+-- test's own: Docker and a graphics card, no embedding service (a real one has other hints, or none).
+local tools = home .. "/tools"
+for name, text in pairs({ curl = "exit 7", docker = '[ "$1" = info ] && echo 27.0 && exit 0; exit 1',
+        ["nvidia-smi"] = 'echo "Test Card, 8000"' }) do
+    H.put(tools, name, "#!/bin/sh\n" .. text .. "\n")
+    os.execute(("chmod +x %q"):format(tools .. "/" .. name))
+end
+for _, d in ipairs({ "locales", "i18n", "lang", "translations" }) do os.execute(("mkdir -p %q"):format(proj .. "/" .. d)) end
+local function hint(flag)
+    local text, status = H.memo_in(env .. (" PATH=%q"):format(tools .. ":" .. os.getenv("PATH")), proj,
+        "calibrate --probe-only --allow-hash --no-gguf " .. flag)
+    return status == 0 and text:find("fits multilingual / long rows but none is running", 1, true) ~= nil, text
+end
+local none, none_text = hint("")
+local multi, multi_text = hint("--multilingual")
+local long, long_text = hint("--long")
+check("calibrate: folders named locales or i18n are not taken for --multilingual", not none
+    and none_text:find("Test Card", 1, true) ~= nil, none_text)
+check("… --multilingual itself is heard, and so is --long", multi and long, multi_text .. long_text)
+os.execute(("rm -rf %q"):format(home))
 end)
 
 section("secret-store off command lines; index ingest where the brief looks", function()

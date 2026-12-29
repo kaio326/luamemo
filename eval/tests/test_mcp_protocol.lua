@@ -46,6 +46,9 @@ local function exchange(msgs, env)
     return by, lines, stderr
 end
 
+-- What a tool's answer says.
+local function text_of(m) return ((((m or {}).result or {}).content or {})[1] or {}).text or "" end
+
 local GUIDE = assert(H.slurp("mcp/instructions.md"))
 
 section("modern (2026-07-28): stateless, _meta on every request", function()
@@ -119,6 +122,8 @@ end
 local r = exchange({ init("2099-01-01", 1) })
 check("a version it doesn't speak → its newest legacy one (the client decides)",
     ((r[1] or {}).result or {}).protocolVersion == "2025-11-25", json.encode(r[1]))
+local n = exchange({ '{"jsonrpc":"2.0","id":1,"method":"initialize","params":null}' })
+check("params that are null → as if there were none", ((n[1] or {}).result or {}).protocolVersion == "2025-11-25", json.encode(n[1]))
 local inst = (((r[1] or {}).result or {}).instructions) or ""
 local canon = GUIDE:gsub("<!%-%-.-%-%->\n?", ""):gsub("\n\n\n+", "\n\n"):gsub("^%s+", ""):gsub("%s+$", "")
 check("instructions are mcp/instructions.md, comments left out", inst == canon, inst:sub(1, 200))
@@ -211,7 +216,7 @@ end)
 
 section("the text a model reads: no needless escapes", function()
 io.write("\n--- result text ---\n")
--- lua-cjson writes "/" as "\/" (a character per path / URL separator, for nothing), and
+-- "/" was written as "\/" once (a character per path / URL separator, for nothing), and
 -- the index tools' prose went out inside JSON ("\n" for every line break).
 local body = [[paths like luamemo/cli/api.lua and a literal C:\/odd stay as written]]
 local r = exchange({
@@ -220,7 +225,6 @@ local r = exchange({
     { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "index_search",
         arguments = { query = "anything", scope = "codeindex:proto-none" } } },
 })
-local function text_of(m) return ((((m or {}).result or {}).content or {})[1] or {}).text or "" end
 local wt = text_of(r[1])
 check("JSON results keep \"/\" as it is, and decode back to the exact text",
     wt:find("luamemo/cli/api.lua", 1, true) ~= nil and ((json.decode(wt) or {}).memory or {}).body == body, wt)
@@ -295,19 +299,24 @@ local batch = json.decode(text(mb[3])) or {}
 check("memory_write items: a duplicate within the batch is a success, merged_into the item it joined",
     batch.ok == true and batch.failed == 0 and (batch.results or {})[2] and batch.results[2].merged_into == 1
     and batch.results[2].id == batch.results[1].id, text(mb[3]))
--- Without lua-cjson (optional; the bundled dkjson then parses) a deeply nested line raised
--- "stack overflow" out of the main loop: the server exited, later calls went unanswered.
-local stub = os.tmpname(); os.remove(stub)
-os.execute(("mkdir -p %q"):format(stub .. "/cjson"))
-local sf = assert(io.open(stub .. "/cjson/safe.lua", "w")); sf:write('error("no lua-cjson here")'); sf:close()
-local deep = exchange({
-    '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":' .. ("["):rep(6000) .. ("]"):rep(6000) .. "}}",
-    { jsonrpc = "2.0", id = 2, method = "ping" },
-}, ("LUA_PATH=%q"):format(stub .. "/?.lua;;"))
-os.execute(("rm -rf %q"):format(stub))
-check("dkjson: a 6,000-deep line is a parse error, and the server goes on (the next call answered)",
-    deep.noid and deep.noid.error and deep.noid.error.code == -32700 and deep[2] and deep[2].result ~= nil,
-    json.encode({ deep.noid, deep[2] }))
+-- A deeply nested line once raised "stack overflow" out of the main loop: the server exited, later calls went
+-- unanswered. And of two messages on one line the second was lost without a word.
+for label, line in pairs({
+    ["a 6,000-deep line"] = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":' .. ("["):rep(6000) .. ("]"):rep(6000) .. "}}",
+    ["two messages on one line"] = '{"jsonrpc":"2.0","id":1,"method":"ping"}{"jsonrpc":"2.0","id":3,"method":"ping"}',
+}) do
+    local got = exchange({ line, { jsonrpc = "2.0", id = 2, method = "ping" } })
+    check(label .. " is a parse error, and the server goes on (the next call answered)",
+        got.noid and got.noid.error and got.noid.error.code == -32700 and got[1] == nil and got[2] and got[2].result ~= nil,
+        json.encode({ got.noid or json.null, got[2] or json.null }))
+end
+-- An empty list in the metadata came back as an empty object.
+local kept = exchange({
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_write","arguments":{"title":"lists",'
+        .. '"body":"an empty list stays one","scope":"proto:list","metadata":{"refs":[],"opts":{},"n":[1]},"verbose":true}}}',
+})
+check("metadata: an empty list stays a list, an empty object an object",
+    text(kept[1]):find('"refs":[]', 1, true) ~= nil and text(kept[1]):find('"opts":{}', 1, true) ~= nil, text(kept[1]))
 -- Wrong-typed fields from an agent: an object / null as the title or body crashed deep in
 -- the store (a bare "Internal error"), a string as metadata surfaced a raw SQLite message.
 -- Now each is a tool error that says what is wrong; a number is taken as text.
@@ -399,6 +408,51 @@ check("tags and metadata values are scrubbed (nested too); lists stay lists",
     json.encode(mem.tags) == '["deploy","[redacted]"]' and md.db == "postgres://app:***@db/x"
     and (md.nested or {}).auth == "Bearer [redacted]" and json.encode(md.list) == '["a","[redacted]"]',
     json.encode(mem))
+-- A value was looked at without the name of its field, which says what it is; a key as the name was kept.
+m = exchange({ { jsonrpc = "2.0", id = 1, method = "tools/call", params = { name = "memory_write",
+    arguments = { title = "fields", body = "their names", scope = "proto:meta", verbose = true,
+        metadata = { password = "hunter2hunter2", db = { api_key = { "abc123def456" }, port = "port5432x" },
+                     [gh] = "deploy key" } } } },
+    { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "memory_write",
+        arguments = { title = "an object as tags", body = "no", scope = "proto:meta", tags = { a = "b" } } } } })
+md = ((json.decode(text_of(m[1])) or {}).memory or {}).metadata or {}
+check("metadata: a password is known by its field's name, and a key as a name is scrubbed",
+    json.encode(md, true) == '{"[redacted]":"deploy key","db":{"api_key":["[redacted]"],"port":"port5432x"},'
+    .. '"password":"[redacted]"}', json.encode(md, true))
+check("tags given as an object are refused", text_of(m[2]):find("tags must be a list", 1, true) ~= nil, text_of(m[2]))
+end)
+
+-- Metadata of about 1,000 objects in one another was stored, and every search that found the memory failed (the answer
+-- puts it into objects of its own); and what lay deeper than 17 was stored with its secrets in plain text.
+section("deep metadata: bounded, and scrubbed as deep as it goes", function()
+local gh = "ghp_" .. ("a1B2"):rep(9)
+local function call(id, levels, title)          -- memory_write with metadata of `levels` objects, a secret in the last
+    return ('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"memory_write","arguments":{"title":"%s",'
+        .. '"body":"about the harbour crane","scope":"proto:deep","metadata":%s"%s"%s}}}'):format(id, title,
+        ('{"a":'):rep(levels), gh, ("}"):rep(levels))
+end
+local function search(id)
+    return { jsonrpc = "2.0", id = id, method = "tools/call", params = { name = "memory_search",
+        arguments = { query = "harbour crane", scope = "proto:deep" } } }
+end
+local r = exchange({ call(1, 16, "sixteen"), call(2, 17, "seventeen"), call(3, 950, "very many"),
+    { jsonrpc = "2.0", id = 4, method = "tools/call", params = { name = "memory_write", arguments = {
+        items = { { title = "in a list of items", body = "harbour crane too", scope = "proto:deep",
+            metadata = json.decode(('{"a":'):rep(17) .. "1" .. ("}"):rep(17)) } } } } }, search(5) })
+check("16 objects in one another are stored", (r[1] or {}).error == nil and not (r[1].result or {}).isError, json.encode(r[1]))
+local refused = true
+for i = 2, 4 do
+    if (r[i] or {}).error or not text_of(r[i]):find("at most 16 objects", 1, true) then refused = false end
+end
+check("17, 950, and 17 in `items`: refused, saying how many may be", refused, text_of(r[2]) .. " | " .. text_of(r[4]))
+local found = text_of(r[5])
+check("a search finds the first alone, its secret redacted at the last level", (r[5] or {}).error == nil
+    and found:find("sixteen", 1, true) ~= nil and not found:find("seventeen", 1, true) and not found:find("very many", 1, true)
+    and found:find('"a":"[redacted]"', 1, true) ~= nil and not found:find(gh, 1, true), found:sub(1, 300))
+local id = tonumber(found:match('"id":(%d+)'))
+local u = exchange({ ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_update","arguments":{"id":%d,'
+    .. '"metadata":%s1%s}}}'):format(id or 0, ('{"b":'):rep(17), ("}"):rep(17)) })
+check("memory_update refuses it too", id ~= nil and text_of(u[1]):find("at most 16 objects", 1, true) ~= nil, text_of(u[1]))
 end)
 
 finish()

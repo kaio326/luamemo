@@ -466,7 +466,7 @@ section("memo model", function()
     out, code = H.memo_in(env, proj, "model frobnicate")
     check("an unknown command: exit 2", code == 2, out)
     out, code = H.memo_in(env, proj, "model --help")
-    check("--help: the usage", code == 0 and out:find("memo model [status | install [NAME] [--quiet]]", 1, true) ~= nil, out)
+    check("--help: the usage", code == 0 and out:find("memo model +%[status | install %[NAME%] %[%-%-quiet%]%]") ~= nil, out)
     for _, bad in ipairs({ "install a b", "install --bogus", "install tiny-model --quiet --quiet", "status x" }) do
         out, code = H.memo_in(env, proj, "model " .. bad)
         check("model " .. bad .. ": a usage error, exit 2", code == 2, out)

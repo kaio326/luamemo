@@ -179,6 +179,12 @@ local function cert_names_host(cert, host)
     return false, (#names > 0 and table.concat(names, ", ") or "no name at all")
 end
 
+-- A connection's error as text. On TLS, time running out is called "wantread" / "wantwrite" (LuaSec): a timeout too.
+local function transport_why(err)
+    err = tostring(err)
+    return (err == "wantread" or err == "wantwrite") and "timeout" or err
+end
+
 --- A socket.http `create` function whose connections are TLS, verified.
 local function tls_create(ssl)
     local socket = require("socket")
@@ -204,7 +210,7 @@ local function tls_create(ssl)
                         .. "own CA or a self-signed certificate, set MEMO_CA_FILE to that certificate (PEM)")
                         :format(host, tostring(herr))
                 end
-                return nil, "https: TLS handshake with " .. host .. " failed: " .. tostring(herr)
+                return nil, "https: TLS handshake with " .. host .. " failed: " .. transport_why(herr)
             end
             local named, has = cert_names_host(s:getpeercertificate(), host)
             if not named then
@@ -328,7 +334,7 @@ local function try_socket(url, opts)
     end
     if not r1 then
         -- Transport-level failure: r2 is the error ("timeout", "connection refused").
-        return nil, nil, "http: " .. tostring(r2 or "request failed (network error)") .. " — " .. safe_url
+        return nil, nil, "http: " .. transport_why(r2 or "request failed (network error)") .. " — " .. safe_url
     end
     local code = tonumber(r2)
     if not code then
@@ -388,9 +394,11 @@ function M.request_async(url, opts, wait_fn)
 
     -- DNS lookup is synchronous in plain Lua — unavoidable without a
     -- non-blocking resolver.  For local embedder URLs the OS caches the result.
+    -- An IP address is taken as it is: luasocket's dns.toip asks for its NAME first, and where the
+    -- network has none (most do not) every request waited 5 s and failed.
     local sock_mod = require("socket")
-    local ip, dns_err = sock_mod.dns.toip(host)
-    if not ip then
+    local addrs, dns_err = require("luamemo.netguard").resolve(host)
+    if not addrs then
         return nil, nil, "http.request_async: DNS failed for " .. host .. ": " .. tostring(dns_err)
     end
 
@@ -399,7 +407,7 @@ function M.request_async(url, opts, wait_fn)
 
     -- Initiate connect; "timeout" is expected when the kernel is setting up
     -- the TCP handshake in the background.
-    local _, cerr = sock:connect(ip, port)
+    local _, cerr = sock:connect(addrs[1], port)
     if cerr and cerr ~= "timeout" then
         sock:close()
         return nil, nil, "http.request_async: connect error: " .. cerr

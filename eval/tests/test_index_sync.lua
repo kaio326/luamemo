@@ -339,11 +339,13 @@ section("F", function()
     check("a row now wanted without a vector is written anew", is(r, 1, 0, 1, 2)
         and H.count("SELECT count(*) FROM lm_memories WHERE scope = ? AND embedding IS NULL", S) == 1, show(r, e))
 
-    -- A text the embedder refuses as too long is stored without a vector: that is its row, not one to write each time.
-    local long = { row("long", 1) }
-    H.with(embed, "embed", function() return nil, "too long", false, "too_long" end, store.sync_where, W, long)
-    r, e = store.sync_where(W, long)
-    check("a row too long to embed is kept", is(r, 0, 0, 0, 1), show(r, e))
+    -- A text the embedder has no vector for is stored without one: that is its row, not one to write each time.
+    for _, why in ipairs({ "too_long", "no_vector" }) do
+        local without = { row(why, 1) }
+        H.with(embed, "embed", function() return nil, "no vector", false, why end, store.sync_where, W, without)
+        r, e = store.sync_where(W, without)
+        check("a row without a vector is kept: " .. why, is(r, 0, 0, 0, 1), show(r, e))
+    end
 
     -- A secret in a text is stored redacted; the row is still found again.
     local secret = { row("key ghp_" .. ("a1B2"):rep(9), 1) }

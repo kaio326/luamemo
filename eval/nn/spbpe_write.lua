@@ -37,7 +37,6 @@ local PIPELINE = assert(json.decode("{" .. W.PIPELINE .. "}"))
 local WIDE = 2 ^ 32              -- above every id: a merge's left and right part in one number
 
 local function absent(v) return v == nil or v == json.null end
-local function is_table(v) return type(v) == "table" and v ~= json.null end      -- (dkjson's null is a table)
 
 -- Why the file is not one spbpe.lua computes | nil. (The normalizer, the pre-tokenizer, which may be missing, and the
 -- decoder must be PIPELINE's; of the rest, what would change the ids.)
@@ -62,7 +61,7 @@ local function unsupported(t)
     if not absent(m.continuing_subword_prefix) or not absent(m.end_of_word_suffix) then
         return "its model marks the parts of words"
     end
-    if not is_table(m.vocab) or not is_table(m.merges) then return "it holds no vocabulary or no merges" end
+    if type(m.vocab) ~= "table" or type(m.merges) ~= "table" then return "it holds no vocabulary or no merges" end
 end
 
 -- The tokens' texts in id order, and where each starts: at[id], at[#texts] the end | nil, why
@@ -145,10 +144,8 @@ function W.tables(t, marks)
     end
     if marks.bos ~= nil and not is_id(marks.bos) then return refuse(("the BOS %s is not a token id"):format(tostring(marks.bos))) end
 
-    -- (written by hand: the two JSON libraries order the fields differently, and the same input must give the same bytes)
-    local function ids(list) return "[" .. table.concat(list, ",") .. "]" end
-    local head = ('{"format":"%s","special":%s,"ends":%s%s}'):format(spbpe.FORMAT, ids(special), ids(marks.ends),
-        marks.bos and ',"bos":' .. marks.bos or "")
+    -- (sorted: the same input gives the same bytes)
+    local head = json.encode({ format = spbpe.FORMAT, special = json.list(special), ends = json.list(marks.ends), bos = marks.bos }, true)
     local m, text = #merges.right, table.concat(texts)
     return {
         { name = "tokenizer.at", dtype = "U32", shape = { n + 1 }, bytes = u32(at, 0, n + 1) },

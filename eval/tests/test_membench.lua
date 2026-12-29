@@ -23,7 +23,7 @@
 package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package.path
 require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 local pass = 0
 local fail = 0
@@ -170,7 +170,7 @@ else
     local raw = fh and fh:read("*a") or ""
     if fh then fh:close() end
     os.remove(out_path)
-    local res, jerr = cjson.decode(raw)
+    local res, jerr = json.decode(raw)
     check("runner wrote parseable JSON", type(res) == "table", tostring(jerr))
     res = type(res) == "table" and res or {}
 

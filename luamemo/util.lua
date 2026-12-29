@@ -1,6 +1,8 @@
 -- luamemo.util
 -- Shared helpers used across multiple modules.
 
+local char, floor = string.char, math.floor
+
 local M = {}
 
 --- Truncate a string to at most n bytes (on a character boundary: cut_utf8), appending a
@@ -18,6 +20,14 @@ function M.cut_utf8(s, n)
     if #s <= n then return s end
     while n > 0 and s:byte(n + 1) >= 0x80 and s:byte(n + 1) < 0xC0 do n = n - 1 end
     return s:sub(1, n)
+end
+
+--- The character with the number `cp` (0 to 0x10FFFF), as UTF-8.
+function M.utf8_char(cp)
+    if cp < 0x80 then return char(cp) end
+    if cp < 0x800 then return char(0xC0 + floor(cp / 64), 0x80 + cp % 64) end
+    if cp < 0x10000 then return char(0xE0 + floor(cp / 4096), 0x80 + floor(cp / 64) % 64, 0x80 + cp % 64) end
+    return char(0xF0 + floor(cp / 262144), 0x80 + floor(cp / 4096) % 64, 0x80 + floor(cp / 64) % 64, 0x80 + cp % 64)
 end
 
 --- `s` as valid UTF-8: every byte that isn't part of a well-formed character (RFC 3629:
@@ -356,11 +366,23 @@ local function secret_value(v)
         and not v:match("^[%a_][%w_]*[_%.][%w_%.]*$")
 end
 
-function M.redact_secrets(s)
+-- An assignment: its name, and its value up to a blank, a quotation mark, a bracket or a separator.
+local NAME, VALUE = "([%w_%-%.]+)", "([^%s\"'`,;&<>(){}%[%]]+)"
+local function secret_assignment(name, value)
+    return secret_value(value) and name_in(name:lower(), SECRET_NAMES)
+end
+
+-- `name` (metadata): the field that holds `s`. {"password": "…"} is an assignment too, but its
+-- value comes here alone. Both are read as beside a "=" in a text (the last word of the name, the
+-- value after blanks and a quotation mark), and all of the value is then replaced.
+function M.redact_secrets(s, name)
     if type(s) ~= "string" or s == "" then return s end
+    -- (The end of the name decides; over a whole one of any length the search would take its length squared.)
+    local field = name and name:sub(-64):match(NAME .. "[\"']?%s*$")
+    if field and secret_assignment(field, s:match("^%s*[\"']?" .. VALUE) or "") then return "[redacted]" end
     s = scrub_tokens(s)
-        :gsub("%f[%w_%-%.]([%w_%-%.]+)([\"']?%s*[:=]%s*[\"']?)([^%s\"'`,;&<>(){}%[%]]+)", function(name, sep, v)
-            if secret_value(v) and name_in(name:lower(), SECRET_NAMES) then return name .. sep .. "[redacted]" end
+        :gsub("%f[%w_%-%.]" .. NAME .. "([\"']?%s*[:=]%s*[\"']?)" .. VALUE, function(word, sep, v)
+            if secret_assignment(word, v) then return word .. sep .. "[redacted]" end
         end)
     return (M.redact_url(s))
 end

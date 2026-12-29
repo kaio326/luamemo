@@ -194,7 +194,7 @@ second pass that re-scores the hybrid top N against the query.
 ```bash
 memo config set MEMO_RERANK_ADAPTER noop
 memo config set MEMO_RERANK_TOP_N 20         # results the reranker sees (a cost cap)
-memo config set MEMO_RERANK_ENABLED true     # every search (a call can still turn it off)
+memo config set MEMO_RERANK_ENABLED true     # every search of memories (a call can still turn it off)
 ```
 
 Or per search: `memo search … --rerank on` / `memory_search` with `rerank: true`.
@@ -236,21 +236,44 @@ MEMO_NO_MAINTENANCE=1 MEMO_DB=bench luajit eval/longmemeval_run.lua --embedder o
   embedder**: with bge-m3 the word-overlap pass shuffles good candidates down
   (R@1 −7.5 points measured).
 
-### Cross-encoders — a measured negative result
+### Cross-encoders — a clear gain on long memories, when they read them whole
 
-`cross_encoder` was benched with `bge-m3` embeddings and the `bge-reranker-v2-m3`
-reranker (n = 200, `longmemeval_s`):
+`cross_encoder` with `bge-reranker-v2-m3` (TEI, RTX 2060), top 20, on LoCoMo (493
+questions, December 2026). The table shows how often the right memory comes first, and
+in the top 5:
 
-| Config | R@1 | R@5 | MRR |
+| Embedder | No reranker | It reads 1,500 characters | It reads 6,000 characters |
 |---|---:|---:|---:|
-| bge-m3, no rerank | 0.800 | 0.935 | 0.862 |
-| bge-m3, rerank `noop`, top 20 | 0.725 | 0.925 | 0.809 |
-| **bge-m3 + bge-reranker-v2-m3, top 20** | **0.800** | **0.935** | **0.862** |
+| hash | 46.0 % | 52.5 % | **75.7 %** |
+| bge-m3 | 60.0 % | 54.0 % | **77.7 %** |
+| EmbeddingGemma 2 | 62.9 % · 83.2 % | 54.0 % · 73.6 % | **77.9 % · 93.3 %** |
 
-**No gain**: the reranker is fine-tuned from the same base as the embedder and
-agrees with its order point for point, at +0.43 s per query. A cross-encoder from
-a **different** model family (Cohere Rerank, Jina Reranker on top of bge-m3) may
-help — not yet measured.
+- **How much it reads decides.** LoCoMo's memories are long (half are over 2,600
+  characters) and 37 % of the answers start after the first 1,500. A reranker that does not
+  see the answer moves the right memory down. luamemo sends 6,000 characters of each memory.
+- **Short memories gain little.** On 40 real searches over memories of about 1,000
+  characters no difference was beyond chance.
+- **Cost:** 1.7 s a search with these long memories on that card. Reading 1,500 characters
+  first and 6,000 only when unsure was measured too: as slow for the same result.
+
+An earlier version of this page said that this reranker brings nothing. In those runs every
+rerank had failed, and the table compared the search with itself.
+
+**It is not part of luamemo.** A rerank server and its model are third-party software that
+you run yourself, at your own risk, and every search of your memories sends it your question
+and up to 20 of them (`MEMO_RERANK_TOP_N`). `memo calibrate --reranker URL` asks yours a test
+question, times it with long memories, and switches it on for all your projects only when the
+answer is right and takes at most 3 seconds. A server that wants a key or a model's name: set
+`MEMO_RERANK_URL` to its address, then `MEMO_RERANK_HEADERS` (the key as `{secret:NAME}`) and
+`MEMO_RERANK_MODEL`, all with `--user`, and run it after that. If another server was set before,
+run `memo config unset MEMO_RERANK_HEADERS --user` first: the headers go to whichever server
+`MEMO_RERANK_URL` names. Off again: `memo config set MEMO_RERANK_ENABLED false --user`.
+
+**A language model as the reranker** did not help. On 43 of the questions `gemma4:e4b` through
+Ollama put the right memory first 46.5 % of the time with the 500 characters luamemo sends it
+(69.8 % without it), at 9 seconds a search. In a test with 6,000 characters it was 60.5 %, at
+24 seconds, a difference from no reranker that may be chance. In a quarter of its answers it
+gave all 20 memories a score of 0. The `openai` adapter was not measured.
 
 ---
 
@@ -279,6 +302,6 @@ time grows with the memories searched, not with the database.
 | 2 | Scope writes properly | Large | Free |
 | 3 | `since` / `until` | Large, when the question has a period | Trivial |
 | 4 | Tune the blend (`memo tune-weights`) | Medium | Trivial |
-| 5 | A reranker | Medium (+12 points R@1 with `noop` on nomic) | Trivial |
+| 5 | A reranker | Medium with `noop` (+12 points R@1 on nomic); large on long memories with a cross-encoder of your own (+15 to +30) | Trivial; a server to run |
 
 Work top-down. Don't tune a lever below one you haven't done yet.

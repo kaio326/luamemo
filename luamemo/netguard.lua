@@ -134,7 +134,8 @@ function M.is_ip(s) return M.classify(s) ~= nil end
 function M.is_local(ip) return M.LOCAL[M.classify(ip) or ""] == true end
 function M.is_public(ip) return M.classify(ip) == "public" end
 
---- All addresses of `host` (IPv4 and IPv6). Literal IPs are returned as-is.
+--- All addresses of `host`, the IPv4 ones first (a machine without IPv6 often still resolves such addresses), each kind
+--- in the system's order. Literal IPs are returned as-is.
 function M.resolve(host)
     if type(host) ~= "string" or host == "" then return nil, "empty host" end
     host = host:gsub("^%[", ""):gsub("%]$", "")
@@ -153,7 +154,13 @@ function M.resolve(host)
         end
     end
     if #out == 0 then return nil, "cannot resolve " .. host end
-    return out
+    local v4, v6 = {}, {}
+    for _, a in ipairs(out) do
+        local list = a:find(":", 1, true) and v6 or v4
+        list[#list + 1] = a
+    end
+    for _, a in ipairs(v6) do v4[#v4 + 1] = a end
+    return v4
 end
 
 --- http(s)://host[:port][/path] | http(s)://[v6][:port][/path] → scheme, host,

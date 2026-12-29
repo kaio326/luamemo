@@ -66,7 +66,9 @@ upgrade.
 A dev's first project of an org records its database as the org's on this machine
 (with the embedder it was built with); later projects of the org join it, each keeping
 its own `repo:<project>` scope. A project that already has memories is offered a copy
-into it (`memo org adopt`; the old database is never modified). Org memories can carry
+into it (`memo org adopt`; the old database is never modified). In the copy, what looks like
+a credential in tags or metadata is `[redacted]`: before you delete the old database, move
+passwords you kept there to the vault (`memo secret-store`). Org memories can carry
 a project tag: `memory_search` with `project = "api"` narrows the `org:` scope to that
 project's memories plus the org-wide ones.
 
@@ -84,7 +86,11 @@ A dev refreshes the replica at session start (`memo brief`), on an org-scope sea
 once it is stale (`MEMO_ORG_SYNC_TTL`, 15 min), or with `memo org sync`. Pulls are
 paged, resumable and time-boxed; a versioned manifest keeps the replica exact. The
 central's vectors are reused when both sides embed alike, else rows are re-embedded
-locally. A failed pull keeps the last replica.
+locally. A failed pull keeps the last replica. A field the store does not keep (metadata
+nested deeper than 16 levels, tags that are no list of words) is left out of the copy.
+`memo org pull` and `memo org sync` say how many they left out of the memories they brought;
+a pull at session start or before a search says nothing (`memo org pull --full` copies
+everything again and counts them all).
 
 ## Up (feedback)
 

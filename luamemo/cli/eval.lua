@@ -52,6 +52,36 @@ usage: memo eval status [--json] [--data DIR]
               default mine,hash
   rerankers:  noop, learned, cross_encoder, ollama:<model> (e.g. ollama:gemma4:e4b)
   prompts:    auto — the embedder's task prompts (MEMO_EMBED_PROMPTS); a label of their own
+  flags (their defaults are in the usage above, or named here):
+    --data DIR          where the datasets are (default ~/.local/share/luamemo/eval-data)
+    --json              the same as JSON, for a program
+    install --from      take the kit from a checkout of luamemo, not from the release
+    fetch --yes         also when it is more than 50 MB
+    run --tier          which benchmarks, when none is named (default quick)
+    run --embedder      which embedders, one after the other
+    run --n             only the first N questions (locomo: conversations); not for personalization,
+                        session, perf, learned and maintenance; such a run is not kept
+    run --rerank        the best hits are ordered again by this reranker
+    run --prompts       with the task prompts, or as each embedder is without them
+    run --out           where the results and the logs go (default: a new directory in
+                        ~/.local/share/luamemo/eval-results)
+    run --keep-db       leave the scratch databases there too
+    run --no-smoke      without the short check of the runners before the first benchmark
+    history --embedder  only these embedders' results
+  build-corpus (it takes hours; run again, it goes on where it stopped):
+    --stage             one step: build (default) reads the sources, rescan reads their documents
+                        again, dedupe takes out exact repeats, queries makes labelled questions,
+                        paraphrase has a language model reword some, simulate plays a history of
+                        searches; all: build, queries, paraphrase and simulate
+    --out               the corpus's file, named bench….db
+    --target, --seed    how many entries; the number the random choices start from (default 1)
+    --embedder          what it is embedded with (default gguf)
+    --only, --no-notes  only these sources; without the notes agents wrote
+    --queries           how many questions
+    --paraphrase-n      how many of them are reworded; --max-seconds: stop rewording after N seconds
+    --limit             simulate at most N searches
+    --heavy-cycles, --heavy-min  a scope with at least --heavy-min questions is asked them
+                        --heavy-cycles times
 ]=]
 
 -- Where the release's assets are (tests point it at a file:// directory).
@@ -1192,6 +1222,7 @@ end
 
 function M.main(argv)
     local cmd = argv[1] or "status"
+    if cmd == "-h" or cmd == "--help" then io.write(USAGE); return 0 end
     local opts, pos = {}, {}
     local i = 2
     while i <= #argv do

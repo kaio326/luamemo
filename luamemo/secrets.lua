@@ -598,10 +598,7 @@ function M.execute_with_secret(name, opts)
     -- keeps the name so the certificate can be verified against it.
     local pinned_ip
     if scheme == "http" and not netguard.is_ip(host) then
-        for _, ip in ipairs(ips or {}) do
-            if not ip:find(":", 1, true) then pinned_ip = ip; break end
-        end
-        pinned_ip = pinned_ip or (ips and ips[1])
+        pinned_ip = ips and ips[1]
     end
 
     local h, serr = _default:_db()

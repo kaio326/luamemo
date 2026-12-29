@@ -363,6 +363,14 @@ section("B. a confirmation count that cannot be read stops the model", function(
     local rows, lines = H.failing_sql("query", COUNT, function() return search(S, q, true, model({ score = -5 })) end)
     check("search keeps its plain order rather than ranking without the signal", ids(rows) == plain_order)
     check("… and says the rerank failed", table.concat(lines):find("rerank failed", 1, true) ~= nil, table.concat(lines))
+    -- A reranker that answers "nil, why" was not reported: one that failed at every search looked like one of no use.
+    lines = {}
+    local args = { query = q, scope = S, rerank = true, rerank_adapter = "cross_encoder" }
+    for k, v in pairs(SEARCH) do args[k] = v end
+    local said = H.with(io, "stderr", { write = function(_, ...) lines[#lines + 1] = table.concat({ ... }) end }, store.search, args)
+    check("a reranker that returns an error: the plain order, and the error said", ids(said) == plain_order
+        and table.concat(lines):find("rerank failed (baseline order kept): cross_encoder.rerank: rerank_url not set", 1, true) ~= nil,
+        table.concat(lines))
     local d = H.failing_sql("query", COUNT, function() return promote.run(S, {}) end)
     check("training stops too, and says why", d.decision == "skip" and tostring(d.reason):find("example build failed", 1, true) ~= nil, tostring(d.reason))
     local probes = require("luamemo.probes")

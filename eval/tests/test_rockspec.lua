@@ -50,22 +50,30 @@ check("the directories it copies exist (mcp/ with instructions.md)", #absent == 
 check("bin: memo", env.build.install.bin.memo == "cli/memo")
 end)
 
-section("optional dependencies stay optional", function()
--- lua-cjson is optional (luamemo.json falls back to the bundled dkjson): a module that
--- loads it directly fails on a machine without it (0.5.0's clean-machine CI run found
--- the learned reranker and projection trainers doing so).
-local p = io.popen("git ls-files -co --exclude-standard -- '*.lua' | xargs grep -ln 'require *(\\?[\"'\\'']cjson' 2>/dev/null")
-local hits = {}
-for f in p:lines() do if f ~= "luamemo/json.lua" then hits[#hits + 1] = f end end
-p:close()
-check("nothing but luamemo/json.lua loads cjson", #hits == 0, table.concat(hits, ", "))
--- …and the fallback encodes as lua-cjson does (the bundled dkjson, changed for it).
-local dk = require("luamemo.vendor.dkjson")
-local arr = setmetatable({}, { __jsontype = "array" })
-check("bundled dkjson: {n = 7} → {\"n\":7}, {} → {}, a marked empty array → [], {1,2} → [1,2]",
-    dk.encode({ n = 7 }) == '{"n":7}' and dk.encode({}) == "{}" and dk.encode({ tools = {} }) == '{"tools":{}}'
-    and dk.encode(arr) == "[]" and dk.encode({ 1, 2 }) == "[1,2]",
-    table.concat({ dk.encode({ n = 7 }), dk.encode({}), dk.encode(arr) }, " "))
+section("one JSON reader and writer", function()
+-- Another library reads other texts than luamemo.json does (that once lost and changed data), and it is not installed
+-- everywhere (0.5.0's clean-machine CI run found the trainers loading lua-cjson).
+local quote = require("luamemo.util").shell_quote
+local function loads(modules) return [[require[ (,]*["'](]] .. modules .. ")" end   -- (also pcall(require, "…"))
+local function files_that_load(modules)
+    local out, seen = H.sh("git ls-files -co --exclude-standard -z -- '*.lua' cli mcp hooks | xargs -0 grep -slE " .. quote(loads(modules))), {}
+    for f in out:gmatch("[^\n]+") do seen[#seen + 1] = f; seen[f] = true end
+    return seen
+end
+local OTHERS = "(luamemo\\.vendor\\.)?(cjson|dkjson)"
+local missed = {}
+for _, form in ipairs({ 'require("%s")', 'pcall(require, "%s")', "require '%s'", "pcall(require,'%s')" }) do
+    for _, module in ipairs({ "cjson", "cjson.safe", "dkjson", "luamemo.vendor.dkjson" }) do
+        local line = form:format(module)
+        if H.sh("printf '%s\\n' " .. quote(line) .. " | grep -cE " .. quote(loads(OTHERS))):sub(1, 1) ~= "1" then missed[#missed + 1] = line end
+    end
+end
+check("the search knows every way a module is loaded here", #missed == 0, table.concat(missed, "; "))
+local ours = files_that_load("luamemo\\.json")
+check("… and goes over the library, the server and the tests", ours["mcp/server.lua"] and ours["luamemo/transfer.lua"]
+    and ours["eval/tests/test_json.lua"], table.concat(ours, ", "):sub(1, 300))
+local hits = files_that_load(OTHERS)
+check("nothing loads lua-cjson or dkjson: luamemo.json is the only one", #hits == 0, table.concat(hits, ", "))
 end)
 
 section("the CHANGELOG", function()

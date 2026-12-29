@@ -109,8 +109,7 @@ searches and writes on its own — the tool descriptions tell it when.
 | luasocket (luasec for `https://`) | | embedder and API calls, federation |
 | bash, jq, git | jq 1.6 or newer | `memo` and `memo calibrate` |
 
-Optional: `lua-cjson` 2.1.0.6 or newer (faster JSON; a pure-Lua fallback is
-bundled), [universal-ctags](https://github.com/universal-ctags/ctags) (code-map
+Optional: [universal-ctags](https://github.com/universal-ctags/ctags) (code-map
 symbols for languages beyond Lua, Python and JS/TS), and for the in-process GGUF
 embedder either nothing (`memo gguf install` downloads the release's prebuilt runtime
 for Linux x86_64 and macOS arm64, checked against a checksum the rock ships) or a C
@@ -203,7 +202,7 @@ LoCoMo, MemBench and LongMemEval `_s` (its search blend became 0.5 / 0.5), in De
 | LoCoMo (1,986) | 45.7 / 69.0 / 82.6 | 49.1 / 73.7 / 84.5 | 59.0 / 84.6 / 93.1 | 53.2 / 79.3 / 88.4 | 58.5 / 84.6 / 92.3 |
 | ConvoMem (2,478) | 82.9 / 96.5 / 96.5 | 82.4 / 96.5 / 96.5 | 91.8 / 96.5 / 96.5 | 90.9 / 96.5 / 96.5 | 92.5 / 96.5 / 96.5 |
 | MemBench (8,500) | 42.8 / 73.0 / 83.8 | 51.7 / 81.2 / 89.7 | not measured | not measured | not measured |
-| LongMemEval `_s` (500) | 55.2 / 73.6 / 83.4 | 72.6 / 91.0 / 94.4 | not measured | not measured | not measured |
+| LongMemEval `_s` (500) | 55.2 / 73.8 / 83.2 | 71.8 / 90.8 / 94.8 | not measured | not measured | not measured |
 
 - **The embedder is the dominant lever.** EmbeddingGemma, which runs in-process with
   no service, comes within a point of bge-m3's R@1 and cuts LoCoMo's miss rate (the

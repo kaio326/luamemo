@@ -307,7 +307,7 @@ end
 header("Cross Encoder")
 
 do
-    local cjson = require("luamemo.json")
+    local json = require("luamemo.json")
 
     -- A stand-in luamemo.http, injected BEFORE (re)loading the adapter (it
     -- captures the module at load time); the real one is restored at the end.
@@ -329,7 +329,7 @@ do
     -- Test 1: TEI native shape
     fake_response = {
         status = 200,
-        body = cjson.encode({
+        body = json.encode({
             { index = 2, score = 0.91 },
             { index = 0, score = 0.62 },
             { index = 1, score = 0.05 },
@@ -339,18 +339,18 @@ do
     check("cross_encoder TEI: no error",       err == nil, tostring(err))
     check("cross_encoder TEI: result count=3", out ~= nil and #out == 3,
         tostring(out and #out))
-    check("cross_encoder TEI: row1.index=2",  out ~= nil and out[1] ~= nil and out[1].index == 2,
+    check("cross_encoder TEI: its text 2, counted from 0, is hit 3",  out ~= nil and out[1] ~= nil and out[1].index == 3,
         tostring(out and out[1] and out[1].index))
     check("cross_encoder TEI: row1.score≈0.91",
         out ~= nil and out[1] ~= nil and math.abs(out[1].score - 0.91) < 1e-6,
         tostring(out and out[1] and out[1].score))
-    check("cross_encoder TEI: row2.index=0",  out ~= nil and out[2] ~= nil and out[2].index == 0,
+    check("cross_encoder TEI: … and its text 0 is hit 1",  out ~= nil and out[2] ~= nil and out[2].index == 1,
         tostring(out and out[2] and out[2].index))
 
     -- Test 2: Cohere/Jina shape
     fake_response = {
         status = 200,
-        body = cjson.encode({
+        body = json.encode({
             results = {
                 { index = 1, relevance_score = 0.88 },
                 { index = 2, relevance_score = 0.40 },
@@ -361,7 +361,7 @@ do
     check("cross_encoder Cohere: no error",        err == nil, tostring(err))
     check("cross_encoder Cohere: result count=2",  out ~= nil and #out == 2,
         tostring(out and #out))
-    check("cross_encoder Cohere: row1.index=1",    out ~= nil and out[1] ~= nil and out[1].index == 1,
+    check("cross_encoder Cohere: its text 1 is hit 2",    out ~= nil and out[1] ~= nil and out[1].index == 2,
         tostring(out and out[1] and out[1].index))
     check("cross_encoder Cohere: row1.score≈0.88",
         out ~= nil and out[1] ~= nil and math.abs(out[1].score - 0.88) < 1e-6,
@@ -401,38 +401,192 @@ end
 header("Ollama reranker")
 
 do
-    local cjson = require("luamemo.json")
+    local json = require("luamemo.json")
     local sent, reply
     local real_http = package.loaded["luamemo.http"]
     package.loaded["luamemo.http"] = {
-        request = function(_, o) sent = cjson.decode(o.body); return 200, reply, nil end,
+        request = function(_, o) sent = json.decode(o.body); return 200, reply, nil end,
     }
     package.loaded["luamemo.rerankers.ollama"] = nil
     local rerank = require("luamemo.rerank")
     rerank.stats(true)
     local hits = { { id = 1, title = "a", body = "deploys go through staging" }, { id = 2, title = "b", body = "lunch" } }
-    reply = cjson.encode({ response = cjson.encode({ scores = { { index = 2, score = 0.9 }, { index = 1, score = 0.1 } } }),
+    reply = json.encode({ response = json.encode({ scores = { { index = 2, score = 0.9 }, { index = 1, score = 0.1 } } }),
         prompt_eval_count = 100, eval_count = 20 })
     local out = rerank.rerank("where do deploys go", hits, { rerank_adapter = "ollama",
         rerank_url = "http://x/api/generate", rerank_model = "gemma4:e4b" })
     check("ollama: the request asks for JSON without thinking (think = false), the model named",
-        sent and sent.think == false and sent.format == "json" and sent.model == "gemma4:e4b", cjson.encode(sent))
+        sent and sent.think == false and sent.format == "json" and sent.model == "gemma4:e4b", json.encode(sent))
     check("ollama: the scores reorder the hits", out and out[1].id == 2 and out[2].id == 1)
-    reply = cjson.encode({ response = "not json", prompt_eval_count = 50, eval_count = 5 })
+    reply = json.encode({ response = "not json", prompt_eval_count = 50, eval_count = 5 })
     local kept = rerank.rerank("q", hits, { rerank_adapter = "ollama", rerank_url = "http://x/api/generate" })
     check("ollama: a reply that isn't the JSON fails the rerank (nil)", kept == nil)
     local s = rerank.stats()
     check("rerank stats: both calls timed, the model's tokens counted (prompt + generated), one failed",
-        #s.ms == 2 and s.tokens[1] == 120 and s.tokens[2] == 55 and s.failed == 1, cjson.encode(s))
+        #s.ms == 2 and s.tokens[1] == 120 and s.tokens[2] == 55 and s.failed == 1, json.encode(s))
     package.loaded["eval.metrics"] = nil
     local rs = require("eval.metrics").rerank_summary()
     check("metrics.rerank_summary: ms mean / p90, tokens mean, failures",
         rs.rerank_ms_mean and rs.rerank_ms_p90 and rs.rerank_tokens_mean == 87.5 and rs.rerank_failed == 1,
-        cjson.encode(rs))
+        json.encode(rs))
     rerank.stats(true)
     check("metrics.rerank_summary: nothing reranked → {}", next(require("eval.metrics").rerank_summary()) == nil)
     package.loaded["luamemo.http"] = real_http
     package.loaded["luamemo.rerankers.ollama"] = nil
+end
+
+-- =========================================================================
+-- A null where a server's answer should have something: a bad answer with a reason, no error raised past the caller
+-- =========================================================================
+header("Null answers")
+
+do
+    local H, json = require("eval.tests._harness"), require("luamemo.json")
+    local NULLS = { "null", '{"data":null}', '{"data":[null]}', '{"embeddings":null}', '{"embedding":null}', '{"vector":null}',
+                    '{"choices":null}', '{"choices":[null]}', '{"choices":[{"message":null}]}', '{"response":null}', "[null]" }
+    local wrong, answers
+    local function asked(name, fn, ...)
+        local ok, got, why = pcall(fn, ...)
+        if not ok or got ~= nil or type(why) ~= "string" then
+            wrong = wrong or ("%s: %s → %s"):format(name, answers, tostring(ok and got or got))
+        end
+    end
+    local modules, http = {}, { request = function() return 200, answers, nil end }
+    -- (rerankers through luamemo.rerank, which looks at what the adapter gives; its copy here loads its adapters anew)
+    for _, name in ipairs({ "summarizers.openai", "summarizers.ollama", "rerankers.openai", "rerankers.ollama",
+                            "rerankers.cross_encoder", "rerank", "embed" }) do
+        local before = package.loaded["luamemo." .. name]
+        package.loaded["luamemo." .. name] = nil
+        H.with(package.loaded, "luamemo.http", http, function() modules[name] = require("luamemo." .. name) end)
+        package.loaded["luamemo." .. name] = before
+    end
+    local notes = { { id = 1, title = "a", body = "one" } }
+    local function reranked(adapter)
+        return H.with(package.loaded, "luamemo.rerankers." .. adapter, modules["rerankers." .. adapter], function()
+            return modules.rerank.rerank("q", notes, { rerank_adapter = adapter, rerank_url = "http://x/api" })
+        end)
+    end
+    for _, text in ipairs(NULLS) do
+        answers = text
+        for _, name in ipairs({ "openai_compatible", "voyage", "cohere", "generic", "ollama", "tei", "deepseek", "anthropic" }) do
+            asked(name, require("luamemo.adapters." .. name).parse_response, json.decode(text), {})
+        end
+        for _, name in ipairs({ "summarizers.openai", "summarizers.ollama" }) do
+            asked(name, modules[name].summarize, notes, { summarizer_url = "http://x/api" })
+        end
+        for _, name in ipairs({ "openai", "ollama", "cross_encoder" }) do asked(name, reranked, name) end
+    end
+    check("every embedding, summary and rerank adapter: nil and a reason for each null", wrong == nil, wrong)
+    -- The whole way of an answer from TEI and from Cohere / Jina. Their index 0 failed every rerank that scored all the
+    -- texts (the search then kept its order), and an answer without it moved the wrong memories up.
+    notes = { { id = 1, title = "a", body = "one" }, { id = 2, title = "b", body = "two" }, { id = 3, title = "c", body = "three" } }
+    local orders = {}
+    for i, text in ipairs({ '[{"index":2,"score":0.9},{"index":0,"score":0.6},{"index":1,"score":0.1}]',
+            '{"results":[{"index":2,"relevance_score":0.9},{"index":0,"relevance_score":0.6},{"index":1,"relevance_score":0.1}]}',
+            '{"results":[{"index":1,"relevance_score":0.9}]}' }) do
+        answers = text
+        local out, why = reranked("cross_encoder")
+        local ids = {}
+        for j, r in ipairs(out or {}) do ids[j] = r.id end
+        orders[i] = out and table.concat(ids, ",") or why
+    end
+    check("cross_encoder: a service's texts, counted from 0, are the memories it scored",
+        table.concat(orders, " | ") == "3,1,2 | 3,1,2 | 2,1,3", table.concat(orders, " | "))
+    -- What the server is sent: 6,000 characters of a memory (at 1,500 reranking lost to no reranking on long ones), and
+    -- TEI told to cut a text over its model's limit instead of refusing them all.
+    do
+        local sent
+        local far = { { id = 1, title = "t", body = ("x"):rep(5900) .. "THE ANSWER" .. ("y"):rep(3000) } }
+        local spy = { request = function(_, opts) sent = json.decode(opts.body); return 200, '[{"index":0,"score":1}]' end }
+        local before = package.loaded["luamemo.rerankers.cross_encoder"]
+        package.loaded["luamemo.rerankers.cross_encoder"] = nil
+        H.with(package.loaded, "luamemo.http", spy, function()
+            require("luamemo.rerankers.cross_encoder").rerank("q", far, { rerank_url = "http://x/rerank" })
+        end)
+        package.loaded["luamemo.rerankers.cross_encoder"] = before
+        local text = ((sent or {}).texts or {})[1] or ""
+        check("cross_encoder sends the first 6,000 characters of a memory, and truncate", #text >= 6000 and #text <= 6010
+            and text:find("THE ANSWER", 1, true) ~= nil and sent.truncate == true, #text)
+        -- calibrate's limit: the median of three searches after a first, untimed one
+        local P = require("luamemo.cli.probe")
+        local util, clock, calls = require("luamemo.util"), 0, 0
+        local function timed(times, cfg)
+            clock, calls = 0, 0
+            local slow = { rerank = function(_, hits)
+                calls = calls + 1; clock = clock + times[calls] * 1000
+                for _, h in ipairs(hits) do if h.body:find("staging database listens on", 1, true) then return { h } end end
+            end }
+            return H.with(package.loaded, "luamemo.rerank", slow, function()
+                return H.with(util, "now_us", function() return clock end, function() return P.rerank_ready(cfg or {}) end)
+            end)
+        end
+        local fast = timed({ 20000, 900, 2900, 9000 })
+        check("calibrate --reranker: a slow first call (the model loads) and one outlier do not count", fast.ready
+            and fast.ms == 2900 and calls == 4, tostring(fast.ms))
+        local slow = timed({ 100, 3100, 3200, 100 })
+        check("… over 3 s a search it stays off, and the time is said", not slow.ready and slow.ms == 3100
+            and slow.reason:find("takes 3.1 s", 1, true) ~= nil, slow.reason)
+        check("… two slow answers settle it: a third is not waited for", calls == 3, calls)
+        local own = timed({ 100, 2000, 2100, 100 }, { rerank_timeout_ms = 1500 })
+        check("… and so does one over the user's own timeout: a search would stop waiting", not own.ready
+            and own.reason:find("the limit is 1.5 s, your MEMO_RERANK_TIMEOUT_MS", 1, true) ~= nil, own.reason)
+        check("… a longer one does not raise the limit", not timed({ 100, 3100, 3200, 100 }, { rerank_timeout_ms = 60000 }).ready
+            and timed({ 100, 2000, 2100, 100 }, { rerank_timeout_ms = 60000 }).ready)
+
+        -- What a failure is answered with, through the adapter itself: its texts are what the hint goes by.
+        local function said(status, body, err)
+            local r = H.with(http, "request", function() return status, body, err end, function()
+                return H.with(package.loaded, "luamemo.rerankers.cross_encoder", modules["rerankers.cross_encoder"], function()
+                    return H.with(package.loaded, "luamemo.rerank", modules.rerank, function()
+                        return P.rerank_ready({ rerank_url = "http://x/rerank" })
+                    end)
+                end)
+            end)
+            return r.ready == false and r.reason or "ready"
+        end
+        local HINTS = { key = "it wants a key", address = "the address must be the whole one", slow = "no answer in 30 s",
+                        running = "is the server running" }
+        local wrong_hint = {}
+        for _, c in ipairs({
+            { "key", 401, "who?" }, { "key", 403, "no" }, { "address", 404, "" }, { "address", 405, "" }, { "none", 500, "oops" },
+            { "none", 429, "later" }, { "address", 200, "<html>" }, { "address", 200, '{"hello":1}' },
+            { "slow", nil, nil, "http: timeout — http://x/rerank" }, { "running", nil, nil, "http: connection refused — http://x/rerank" },
+        }) do
+            local text, got = said(c[2], c[3], c[4]), {}
+            for name, words in pairs(HINTS) do if text:find(words, 1, true) then got[#got + 1] = name end end
+            if (table.concat(got, "+") ~= (c[1] == "none" and "" or c[1])) then wrong_hint[#wrong_hint + 1] = c[1] .. ": " .. text end
+        end
+        check("a failed check says what to do about it, and only what fits the failure", #wrong_hint == 0, table.concat(wrong_hint, "\n"))
+    end
+    -- A null among the scores: the server's own, and a model's answer inside the server's.
+    wrong = nil
+    for name, text in pairs({ cross_encoder = '{"results":[null]}', ollama = json.encode({ response = '{"scores":[null]}' }),
+            openai = json.encode({ choices = { { message = { content = '{"scores":[null]}' } } } }) }) do
+        answers = text
+        asked(name, reranked, name)
+    end
+    answers = '[{"index":0,"score":1},null]'
+    asked("cross_encoder", reranked, "cross_encoder")
+    check("a null among a reranker's scores: nil and a reason", wrong == nil, wrong)
+    local _, null_why = reranked("cross_encoder")
+    answers = '[{"index":0,"score":1}]'
+    check("… for the null, not for what stands before it", tostring(null_why):find("result 2 has no index", 1, true) ~= nil
+        and reranked("cross_encoder") ~= nil, null_why)
+    -- A null in a vector was stored as 0. Through luamemo.embed, which looks at every server's vector.
+    local embed = modules.embed
+    embed.configure({ embedder_url = "http://x/api", embedder_adapter = "ollama", embedder_model = "m", embed_dim = 3 })
+    local function place(vector)
+        answers = '{"embedding":' .. vector .. "}"
+        local v, err, _, why = embed.embed("a text")
+        return v == nil and why == "no_vector" and tostring(err):match("no usable number at place (%d+)") or json.encode(v)
+    end
+    local places = {}
+    for i, v in ipairs({ "[null,1,2]", "[1,2,null]", "[null,null,null]", '[1,"2",3]', "[1,2,[3]]", "[true,1,2]", "[1,1e39,2]",
+                         "[1,-1e39,2]" }) do places[i] = place(v) end
+    check("a vector with something else than numbers a float can hold is refused, with the place",
+        table.concat(places, " ") == "1 3 1 2 3 1 2 2", table.concat(places, " "))
+    check("… one of numbers is taken as it is", place("[1,-0.5,3.4028234e38]") == "[1,-0.5,3.4028234e+38]",
+        place("[1,-0.5,3.4028234e38]"))
 end
 
 -- =========================================================================
@@ -620,6 +774,26 @@ do
     check("redact_secrets: password= / API_KEY= / JSON \"secret\" values that mix letters and digits",
         rs('password=hunter2hunter OPENAI_API_KEY="abc123def456" "secret": "s3cr3tvalue"')
         == 'password=[redacted] OPENAI_API_KEY="[redacted]" "secret": "[redacted]"')
+    -- The value of a metadata field, with the field's name: replaced where `name=value` in a text would be.
+    local fields_ok = true
+    for value, gone in pairs({ hunter2hunter = true, ["abc123def456, the old one"] = true, short1 = false, onlyletters = false,
+            ["expires in 30 days"] = false, ["${PASSWORD_1}"] = false, ["{secret:github1}"] = false, ["config.pass1"] = false }) do
+        if (rs(value, "db.Password") == "[redacted]") ~= gone or rs(value, "note") ~= value
+            or (rs("password=" .. value) ~= "password=" .. value) ~= gone then fields_ok = value end
+    end
+    check("redact_secrets: a field's value, by the rule for a text", fields_ok == true, fields_ok)
+    -- Names and values as people write them: what a text has redacted beside a "=", a field has too, and nothing else.
+    local differ = {}
+    for _, name in ipairs({ "password", "Database Password", "aws/secret", "password ", "DB_PASSWORD", '"token"', "secrets", "the note",
+            "password hint", "x-api-key", "clientsecret", "" }) do
+        for _, value in ipairs({ "hunter2hunter2", " hunter2hunter2", "'hunter2hunter2'", '"hunter2hunter2"', "$HUNTER_22", "(hunter2)" }) do
+            local as_text = name .. "=" .. value
+            if (rs(as_text) ~= as_text) ~= (rs(value, name) == "[redacted]") then differ[#differ + 1] = as_text end
+        end
+    end
+    check("redact_secrets: a field and its value are read as in a text", #differ == 0, table.concat(differ, " · "))
+    t0 = os.clock(); rs("hunter2hunter2", ("a"):rep(1048576) .. "!")
+    check("redact_secrets: a field's name of any length costs nothing", os.clock() - t0 < 0.1, os.clock() - t0)
     check("redact_secrets: URL credentials (redact_url)",
         rs("postgres://bob:pa55word@db/x") == "postgres://bob:***@db/x")
     local keep = "commit 5219bac0f3e1d2c4b5a6978877665544332211aa uuid 123e4567-e89b-12d3-a456-426614174000 "

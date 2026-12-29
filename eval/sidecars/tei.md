@@ -50,6 +50,21 @@ curl -s -X POST http://127.0.0.1:8082/rerank \
 
 ## Wiring into `luamemo`
 
+The server and its model are third-party software, not part of luamemo: you use them at
+your own risk. The simplest way checks and times the server first, and switches it on for
+all your projects when it passes:
+
+```bash
+memo calibrate --reranker http://127.0.0.1:8082/rerank
+```
+
+(A server that wants a key or a model's name, as the hosted ones below: set
+`MEMO_RERANK_URL` to its address, then `MEMO_RERANK_HEADERS` and `MEMO_RERANK_MODEL`, all with
+`--user`, and run it after that. If another server was set before, run
+`memo config unset MEMO_RERANK_HEADERS --user` first, or its key goes to the new one.)
+
+By hand, for one project:
+
 ```bash
 memo config set MEMO_RERANK_ADAPTER cross_encoder
 memo config set MEMO_RERANK_URL http://127.0.0.1:8082/rerank
@@ -69,8 +84,9 @@ the API key with `memo secret-store cohere` and set
 - **Image size:** ~1.6 GB (CPU), ~3.2 GB (GPU).
 - **Model weights:** `bge-reranker-v2-m3` is ~2.3 GB on disk
   (same architecture as bge-m3; multilingual, 8192-token context).
-- **Latency:** GPU ~5–20 ms per (query, 20 candidates) batch on
-  RTX 2060; overhead per query vs. no-rerank measured at ~0.43 s.
+- **Latency:** on an RTX 2060, a search of 20 long memories (LoCoMo, up to
+  6,000 characters each) takes 1.7 s, one of 2,500 characters each 0.8 s. The CPU
+  was not measured.
 - **VRAM:** ~2.3 GB on GPU (float16), same as bge-m3 embedder.
 
 ## Bench results (Phase 16.3, 2026-05-06)
@@ -85,16 +101,10 @@ Bench executed. `bge-m3` (TEI, port 8081) + `bge-reranker-v2-m3`
 |-------------------------------------|--------:|------:|------:|------:|------:|------:|
 | TEI bge-m3, no rerank               |  1508 s | 0.800 | 0.935 | 0.965 | 0.995 | 0.862 |
 | TEI bge-m3, rerank=noop top_n=20    |  1492 s | 0.725 | 0.925 | 0.975 | 0.995 | 0.809 |
-| TEI bge-m3 + cross_encoder top_n=20 |  1594 s | 0.800 | 0.935 | 0.965 | 0.995 | 0.862 |
 
-**Result: NEUTRAL — cross-encoder matched no-rerank exactly.**
-Zero improvement over bge-m3 no-rerank. The reranker and embedder
-share the same bge-m3 base; they carry the same information and
-agree on ordering. Adapter remains shipped for non-same-family
-pairings (Cohere Rerank v3, Jina Reranker v2, domain-fine-tuned),
-but is not recommended with `bge-m3` + `bge-reranker-v2-m3`.
-
-See `eval/results/longmemeval.md` § Phase 16.3 for full analysis.
+The cross-encoder's row was withdrawn on 2026-12-29: every rerank had failed, and
+nothing said so (`eval/results/longmemeval.md`, Phase 16.3). Measured anew:
+[RETRIEVAL_TUNING.md](../../RETRIEVAL_TUNING.md).
 
 ---
 

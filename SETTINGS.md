@@ -151,7 +151,7 @@ for the few settings marked below where a mistake must stop luamemo instead.
 
 | Setting | Accepts | Default | Meaning |
 |---|---|---|---|
-| `MEMO_RERANK_ENABLED` | true / false | `false` | Rerank every search (a call can still turn it off). |
+| `MEMO_RERANK_ENABLED` | true / false | `false` | Rerank every search of memories, not of the code map (a call can still turn it off). |
 | `MEMO_RERANK_ADAPTER` | `noop` · `ollama` · `openai` · `cross_encoder` · `learned` | `noop` | Reranker: noop (word overlap), ollama, openai, cross_encoder (TEI / Cohere / Jina), learned (from use: with MEMO_FEEDBACK_ENABLED, memo maintain trains it in the background and promotes a model only if it beats the current ranking on held-out data and finds at least as many memories first by their own titles; until then the order is untouched). |
 | `MEMO_RERANK_URL` | text | — | Reranker endpoint. |
 | `MEMO_RERANK_MODEL` | text | — | Reranker model. |

@@ -32,7 +32,7 @@ local SERVER_DIR   -- this script's directory (mcp/: instructions.md is next to 
 do
     -- The module paths keep absolute entries only (the root below is added after):
     -- LuaJIT's defaults begin with ./?.lua and ./?.so — the working directory, which
-    -- for an MCP server is the user's project — so a luamemo/init.lua (or cjson.lua, …)
+    -- for an MCP server is the user's project — so a luamemo/init.lua (or socket.lua, …)
     -- there would run in luamemo's place.
     for _, k in ipairs({ "path", "cpath" }) do
         local kept = {}
@@ -221,7 +221,8 @@ local function rows_out(rows, verbose)
     return list(out)
 end
 -- What a write / update answers (the agent sent the text): the row's handle, and the store's `warning` when it kept or
--- changed the row otherwise (no vector: too long for the embedder; something derived from it could not be removed or moved).
+-- changed the row otherwise (no vector: too long for the embedder, or its answer was unusable; something derived from it
+-- could not be removed or moved).
 local function ack(r)
     return { id = r.id, scope = r.scope, kind = r.kind, title = r.title, tier = r.tier, warning = r.warning }
 end
@@ -446,21 +447,11 @@ Tools.memory_update = {
 local DELETE_TOKEN_SECS = 300
 local _delete_key
 
-local function canonical(v)
-    if type(v) ~= "table" then return json.encode(v) end
-    local keys = {}
-    for k in pairs(v) do keys[#keys + 1] = tostring(k) end
-    table.sort(keys)
-    local parts = {}
-    for _, k in ipairs(keys) do parts[#parts + 1] = json.encode(k) .. ":" .. canonical(v[k]) end
-    return "{" .. table.concat(parts, ",") .. "}"
-end
-
 local function delete_token(filter, count, expires)
     local sodium = require("luamemo.native.sodium")
     _delete_key = _delete_key or sodium.random_bytes(32)
     local db_id = require("luamemo.db").value("SELECT value FROM lm_meta WHERE key = 'db_id'")
-    local mac = sodium.hmac_sha256(_delete_key, table.concat({ tostring(db_id), canonical(filter),
+    local mac = sodium.hmac_sha256(_delete_key, table.concat({ tostring(db_id), json.encode(filter, true),
         tostring(count), tostring(expires) }, "\n"))
     return ("%s.%d.%d"):format(util.to_hex(mac):sub(1, 32), count, expires)
 end
@@ -1192,16 +1183,6 @@ local function send(msg)
     io.stdout:flush()
 end
 
--- A tool's result as the text the model reads. lua-cjson writes every "/" as "\/" (paths
--- and URLs cost a character each, for nothing); undone here. Only when the encoder
--- escapes all of them: then a "\" before "/" is always that escape (a "\" of the text is
--- "\\"), so nothing else changes. dkjson leaves "/" alone.
-local ESCAPES_SLASH = json.encode("/") == '"\\/"'
-local function encode_result(result)
-    local text = json.encode(result)
-    return ESCAPES_SLASH and (text:gsub("\\/", "/")) or text
-end
-
 -- ===========================================================================
 -- MCP method handlers
 -- ===========================================================================
@@ -1352,7 +1333,7 @@ Methods["tools/call"] = function(params, _)
     end
 
     -- A tool that answers in prose (memory_brief, index_*) returns a string: sent as it is.
-    local text = type(result) == "string" and result or encode_result(result)
+    local text = type(result) == "string" and result or json.encode(result)
     return {
         isError = false,
         content = { { type = "text", text = text } },

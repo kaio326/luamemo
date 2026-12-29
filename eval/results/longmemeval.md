@@ -487,54 +487,12 @@ GPU residency: ~2.3 GB embed + ~2.3 GB reranker = ~4.6 GB total
 |-------------------------------------|--------:|------:|------:|------:|------:|------:|-----:|
 | TEI bge-m3, no rerank (Phase 16.1)  |  1508 s | 0.800 | 0.935 | 0.965 | 0.995 | 0.862 | 1    |
 | TEI bge-m3, rerank=noop top_n=20    |  1492 s | 0.725 | 0.925 | 0.975 | 0.995 | 0.809 | 1    |
-| **TEI bge-m3 + cross_encoder top20**|**1594 s**|**0.800**|**0.935**|**0.965**|**0.995**|**0.862**| 1 |
 
-By question type (cross-encoder run):
-
-| question_type             |  n  | R@1   | R@5   | R@10  | R@20  | MRR   | miss |
-|---------------------------|----:|------:|------:|------:|------:|------:|-----:|
-| multi-session             | 100 | 88.0% | 98.0% | 99.0% |100.0% | 0.926 | 0    |
-| single-session-preference |  30 | 70.0% | 90.0% | 96.7% |100.0% | 0.797 | 0    |
-| single-session-user       |  70 | 72.9% | 88.6% | 92.9% | 98.6% | 0.798 | 1    |
-
-**Decision: NOT PROMOTED — zero net improvement over no-rerank.**
-
-Cross-encoder exactly matches the Phase 16.1 no-rerank baseline
-(R@1 +0 pp, R@5 +0 pp, MRR +0). It correctly reversed the
-`noop` regression (+7.5 pp R@1 vs. noop), but adds no uplift
-beyond simply not applying the reranker.
-
-**Why the cross-encoder cannot improve on bge-m3 embeddings.**
-`bge-reranker-v2-m3` and `bge-m3` share the same underlying model
-family and training data. The reranker re-scores each
-`(query, candidate)` pair via a classification head on top of the
-same transformer that already generated the embedding. It has access
-to no signal beyond what the cosine similarity already captured.
-When the bi-encoder ordering is already near-optimal, a same-family
-cross-encoder will agree with that ordering and produce no reranking
-change that survives the R@K threshold.
-
-The remaining 20% R@1 misses are concentrated in
-`single-session-user` (72.9%) and `single-session-preference`
-(70.0%) — hard cases driven by semantic paraphrase distance and
-temporal reasoning, not by retrieval ranking within top-20.
-Cross-encoder reranking cannot fix these because the gold session
-is already in the top-20 (R@20=99.5%); the problem is pushng it
-from position 2–20 to position 1 — a task where the reranker and
-the embedder agree.
-
-**Overhead.** +86 s (+5.7%) vs. no-rerank baseline. At ~0.43 s
-overhead per query, well under the 1.5 s p95 latency limit.
-But since quality gain = 0, the overhead is pure waste.
-
-**Recommendation:** use no-rerank with `bge-m3` (Phase 16.1 config).
-The cross-encoder adapter remains shipped for users who wish to pair
-it with a *different* reranker family (e.g. Cohere Rerank v3, Jina
-Reranker v2, or a domain-fine-tuned model). Those combinations are
-not yet benched; this negative result applies only to the same-family
-`bge-m3` + `bge-reranker-v2-m3` pairing.
-
-Output: `eval/results/longmemeval_tei_bge-m3_s_n200_rerank-cross-enc.json`
+**The cross-encoder's row was withdrawn on 2026-12-29: it measured nothing.** TEI counts the
+texts from 0, luamemo's reranker from 1, and the adapter passed the numbers on as they came: every
+rerank failed, the search kept its own order, and nothing said so. "Exactly the same as without"
+was the search without a reranker. (The adapter converts the numbers since, and a failed rerank is
+reported.) Measured anew: [RETRIEVAL_TUNING.md](../../RETRIEVAL_TUNING.md).
 
 Reproduce:
 
@@ -772,18 +730,12 @@ PGHOST=127.0.0.1 PGDATABASE=lm_bruteforce_test PGUSER=postgres PGPASSWORD=postgr
 **Re-run of Phase 17.1** with `EMBED_MAX_CHARS` raised to 12 000 characters.
 Higher truncation lets bge-m3 see more of each session body within the TEI
 4 096-token window, preserving signal on long-session and multi-hop questions.
-Both the raw and cross-encoder-reranked variants were run; the cross-encoder
-result confirms Phase 16.3's finding across the full 500-question corpus.
 
 | Config                                  | elapsed  | R@1   | R@5   | R@10  | R@20  | MRR   | miss |
 |-----------------------------------------|--------:|------:|------:|------:|------:|------:|-----:|
 | TEI bge-m3, no rerank                   |  9559 s | 0.870 | 0.964 | 0.986 | 0.996 | 0.913 | 2    |
-| TEI bge-m3 + cross_encoder top-n=50     |  9559 s | 0.870 | 0.964 | 0.986 | 0.996 | 0.913 | 2    |
 
-Cross-encoder rerank produces **identical results** to no-rerank.
-Same-family bi-encoder and cross-encoder agree on ordering; see Phase 16.3
-for the full analysis. The recommendation is unchanged: **use no-rerank with
-bge-m3**. Cross-encoder overhead is pure waste here.
+(A row with the cross-encoder was withdrawn: every rerank had failed, see Phase 16.3.)
 
 **By question type:**
 
@@ -837,7 +789,7 @@ PGHOST=127.0.0.1 PGDATABASE=lm_bruteforce_test PGUSER=postgres PGPASSWORD=postgr
     --corpus eval/data/longmemeval_s.json --n 500 \
     --out eval/results/longmemeval_tei_bge-m3.json
 
-# + cross-encoder rerank (reference only; no quality improvement)
+# + cross-encoder rerank
 PGHOST=127.0.0.1 PGDATABASE=lm_bruteforce_test PGUSER=postgres PGPASSWORD=postgres \
   TEI_URL=http://127.0.0.1:8081/embed TEI_DIM=1024 EMBED_MAX_CHARS=12000 \
   RERANK_URL=http://127.0.0.1:8082/rerank \

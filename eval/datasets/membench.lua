@@ -32,7 +32,7 @@
 --   (RecMultiSession excluded)
 --   Total: 7×1000 + 3×500 = 8500
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 -- All category file names (without .json) in MemData/FirstAgent/.
 local ALL_CATS = {
@@ -90,7 +90,7 @@ function M.load(data_dir, opts)
         else
             local raw = fh:read("*a")
             fh:close()
-            local file_data, jerr = cjson.decode(raw)
+            local file_data, jerr = json.decode(raw)
             if not file_data then
                 io.stderr:write("membench: bad JSON in " .. path .. ": " .. tostring(jerr) .. "\n")
             else

@@ -53,7 +53,7 @@
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package.path
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 -- ---------------------------------------------------------------------------
 -- Argument parsing
@@ -288,6 +288,6 @@ if not out_fh then
     io.stderr:write("cannot write output: " .. tostring(out_err) .. "\n")
     os.exit(1)
 end
-out_fh:write(cjson.encode(result))
+out_fh:write(json.encode(result))
 out_fh:close()
 print("\nWrote: " .. args.out)

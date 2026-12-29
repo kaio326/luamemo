@@ -921,6 +921,7 @@ function M.search(query, opts)
         hybrid_weights  = opts.hybrid_weights or { vector = 0.3, fts = 0.7 },
         skip_temporal   = true,
         skip_observations = true,
+        rerank          = false,   -- MEMO_RERANK_ENABLED is for memories: on code no gain was measured, only the wait
     }
     if opts.path_filter then
         search_args.metadata_filter = { path = opts.path_filter }
@@ -988,6 +989,7 @@ function M.explore(query, opts)
         hybrid_weights  = { vector = 0.3, fts = 0.7 },
         skip_temporal   = true,
         skip_observations = true,
+        rerank          = false,   -- as in M.search
     })
     if not matched then return nil, "explore: search failed: " .. tostring(serr) end
 

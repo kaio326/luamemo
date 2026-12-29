@@ -42,6 +42,7 @@
 
 local bit = require("bit")
 local common = require("luamemo.nn.bpe_common")
+local utf8 = require("luamemo.util").utf8_char
 
 local band, bor = bit.band, bit.bor
 local byte, char, sub = string.byte, string.char, string.sub
@@ -130,16 +131,6 @@ local function decode(s, cps)
         i = i + w
     end
     return n
-end
-
-local function utf8(cp)
-    if cp < 0x80 then return char(cp) end
-    if cp < 0x800 then return char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64) end
-    if cp < 0x10000 then
-        return char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
-    end
-    return char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64, 0x80 + math.floor(cp / 64) % 64,
-                0x80 + cp % 64)
 end
 
 -- GPT-2's bytes_to_unicode: each byte → a printable code point's UTF-8, and back.

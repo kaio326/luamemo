@@ -5,6 +5,7 @@
 --   3. POST body round-trips
 --   4. max_bytes → the body cut at that size, and a 4th result saying so
 --   5. connection refused → nil status + a transport error message
+--   6. the non-blocking request: an IP address is connected to without asking for its name
 --
 -- Needs luasocket (a luamemo dependency). No DB.
 -- Run: luajit eval/tests/run.lua --only http
@@ -22,67 +23,18 @@ local function eq(a, b, label)
     if a == b then pass(label) else fail(label .. " — got " .. tostring(a) .. " expected " .. tostring(b)) end
 end
 
-local q = require("luamemo.util").shell_quote
-
--- Background server: answers N requests by path (/ok → 200, /missing → 404,
--- /boom → 500, /echo → 200 with the request body), writes its port to a file.
-local portfile = os.tmpname()
-local server = [[
-local socket = require("socket")
-local srv = assert(socket.bind("127.0.0.1", 0))
-local _, port = srv:getsockname()
-local f = assert(io.open(PORTFILE, "w")); f:write(port); f:close()
-srv:settimeout(10)
-for _ = 1, 5 do
-    local c = srv:accept()
-    if not c then break end
-    c:settimeout(5)
-    local line = c:receive("*l") or ""
-    local path = line:match("^%u+ (%S+)") or "/"
-    local len = 0
-    while true do
-        local h = c:receive("*l")
-        if not h or h == "" then break end
-        local n = h:lower():match("^content%-length:%s*(%d+)")
-        if n then len = tonumber(n) end
-    end
-    local body = len > 0 and c:receive(len) or ""
-    local code, reason, out = 200, "OK", "ok"
-    if path == "/missing" then code, reason, out = 404, "Not Found", "no such thing"
-    elseif path == "/boom" then code, reason, out = 500, "Internal Server Error", "kaboom"
-    elseif path == "/echo" then out = body
-    elseif path == "/big" then out = ("z"):rep(100000) end
-    c:send(("HTTP/1.1 %d %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"):format(code, reason, #out, out))
-    c:close()
+-- Answers by path: /ok → 200, /missing → 404, /boom → 500, /echo → 200 with the request's body, /big → 100,000 bytes.
+local server = require("eval.tests._harness").http_server([[
+return function(req)
+    if req.path == "/missing" then return 404, "no such thing"
+    elseif req.path == "/boom" then return 500, "kaboom"
+    elseif req.path == "/echo" then return 200, req.body
+    elseif req.path == "/big" then return 200, ("z"):rep(100000) end
+    return 200, "ok"
 end
-]]
--- The interpreter is the lowest negative arg index (options like -e sit between).
-local lua_bin = "luajit"
-if arg then
-    local i = -1
-    while arg[i - 1] do i = i - 1 end
-    lua_bin = arg[i] or lua_bin
-end
--- (`lua -e CODE FILE` would run FILE as a script, so the port file path is
--- baked into the server source instead of passed as an argument.)
-server = ("local PORTFILE = %q\n"):format(portfile) .. server
-os.execute(("%s -e %s >/dev/null 2>&1 &"):format(lua_bin, q(server)))
-
-local port
-for _ = 1, 50 do
-    local f = io.open(portfile, "r")
-    local p = f and f:read("*a")
-    if f then f:close() end
-    if p and p ~= "" then port = tonumber(p); break end
-    os.execute("sleep 0.1")
-end
-os.remove(portfile)
-if not port then
-    fail("test server did not start")
-    io.write(("\n=== HTTP results: %d passed, %d failed ===\n"):format(PASS, FAIL))
-    os.exit(1)
-end
-local base = "http://127.0.0.1:" .. port
+]])
+local base = server.url
+local port = tonumber(base:match(":(%d+)$"))
 
 io.write("\n--- luamemo.http status codes (luasocket path) ---\n")
 
@@ -110,9 +62,35 @@ eq(stb, 200, "GET /big with max_bytes → status 200")
 eq(#(bodyb or ""), 1000, "… the body is cut at max_bytes (the rest read and dropped)")
 eq(cut, true, "… and the 4th result says it was cut")
 
+io.write("\n--- the non-blocking request's address ---\n")
+-- luasocket's dns.toip asks for an address's name, and fails where the network has none: every memory written in a
+-- batch through an embedder at such an address was refused, after 5 s each. (127.0.0.1 has a name everywhere, so the
+-- lookup is made to fail here.)
+local dns = require("socket").dns
+local real_toip = dns.toip
+dns.toip = function() return nil, "host not found" end
+for host, label in pairs({ ["127.0.0.1"] = "an IP address", localhost = "a name" }) do
+    local async = require("luamemo.async")
+    local res = async.run_all({ function()
+        local s, b, e = http.request_async(("http://%s:%d/echo"):format(host, port), { method = "POST", body = "hello" }, async.wait)
+        return { s = s, b = b, e = e }
+    end }, 5000)[1]
+    eq(res.ok and res.result.s, 200, label .. " → status 200" .. (res.ok and res.result.e and " (" .. res.result.e .. ")" or ""))
+    eq(res.ok and res.result.b, "hello", label .. " → the body")
+end
+dns.toip = real_toip
+
+-- The order every caller relies on (http, the secrets' pinned address, the org client's list): IPv4 first.
+local real_info = dns.getaddrinfo
+dns.getaddrinfo = function()
+    return { { addr = "2001:db8::1" }, { addr = "192.0.2.7" }, { addr = "2001:db8::2" }, { addr = "192.0.2.7" }, { addr = "192.0.2.5" } }
+end
+eq(table.concat(require("luamemo.netguard").resolve("some.name") or {}, " "), "192.0.2.7 192.0.2.5 2001:db8::1 2001:db8::2",
+    "a name's addresses: IPv4 first, else the system's order, each once")
+dns.getaddrinfo = real_info
+
 io.write("\n--- transport failure ---\n")
--- The server has exited after 5 requests, so its port now refuses connections.
-os.execute("sleep 0.2")
+server.stop()   -- its port now refuses connections
 local stc, _, errc = http.request(base .. "/ok", { method = "GET", timeout_ms = 2000 })
 eq(stc, nil, "closed port → nil status")
 if errc and errc:find("refused", 1, true) then pass("closed port → error says 'refused'")

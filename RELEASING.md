@@ -17,8 +17,8 @@ Every step can be checked locally first.
    bash eval/release/smoke.sh luamemo-X.Y.Z-1.rockspec     # the rock, installed and used
    bash eval/release/source_build.sh ~/llama.cpp           # the GGUF shim built from source
    ```
-5. Commit, push, and wait for **CI** to pass. CI runs the suite on Ubuntu, with and
-   without lua-cjson, plus the smoke test. A macOS job also runs, but it doesn't
+5. Commit, push, and wait for **CI** to pass. CI runs the suite on Ubuntu,
+   plus the smoke test. A macOS and an arm64 Linux job also run, but they don't
    block yet. The `GGUF shim from source` job (llama.cpp built as `memo calibrate`
    says, then `gguf/build.sh`) runs on Ubuntu **and macOS, and both block**.
 

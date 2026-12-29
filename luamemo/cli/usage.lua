@@ -291,7 +291,6 @@ function M.run(argv)
         elseif a == "--days" then opts.days = tonumber(argv[i + 1]); i = i + 2
         elseif a == "--gap" then opts.gap = tonumber(argv[i + 1]); i = i + 2
         elseif a == "--json" then as_json = true; i = i + 1
-        elseif a == "-h" or a == "--help" then io.write(USAGE); return
         else io.stderr:write(USAGE); os.exit(2) end
     end
     if (opts.days and opts.days <= 0) or (opts.gap and opts.gap <= 0) then die("--days and --gap take a positive number") end

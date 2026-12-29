@@ -29,16 +29,10 @@ local M = {}
 M.LIMIT = 10
 M.KS = { 1, 5, 10, 20 }
 
--- lua-cjson writes "/" as "\/"; the server undoes it (mcp/server.lua encode_result), so
--- the bytes here do too — only with that encoder, as there.
-local ESCAPES_SLASH = json.encode("/") == '"\\/"'
-
 --- Bytes of one row as the agent receives it (compact JSON) plus the comma after it.
 function M.row_bytes(row)
     local ok, s = pcall(json.encode, ops.compact_row(row, ops.BODY_CAP))
-    if not ok or type(s) ~= "string" then return 0 end
-    if ESCAPES_SLASH then s = s:gsub("\\/", "/") end
-    return #s + 1
+    return ok and #s + 1 or 0
 end
 
 --- A new accumulator. opts.limit: the result set an agent gets (default M.LIMIT);

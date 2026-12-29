@@ -124,9 +124,9 @@ function Tok:piece(id, special)
     return self._byte_of[id] or (t:gsub(SPACE, " "))
 end
 
--- A JSON value as a list of different token ids → { [id] = true } | nil. (dkjson's null is a table.)
+-- A JSON value as a list of different token ids → { [id] = true } | nil.
 local function id_set(v, n)
-    if type(v) ~= "table" or v == json.null then return nil end
+    if type(v) ~= "table" then return nil end
     local set = {}
     for k, id in pairs(v) do
         if type(k) ~= "number" or type(id) ~= "number" or id < 0 or id >= n or id ~= math.floor(id) or set[id] then

@@ -87,14 +87,12 @@ local function central_bases()
     end
     local portpart = (port ~= "") and (":" .. port) or ""
     local tail = portpart .. (rest:gsub("/+$", "")) .. (c.org_prefix or "/federation")
-    local v4, v6 = {}, {}
-    for _, ip in ipairs(ips) do
-        if ip:find(":", 1, true) then v6[#v6 + 1] = scheme .. "://[" .. ip .. "]" .. tail
-        else v4[#v4 + 1] = scheme .. "://" .. ip .. tail end
+    local bases = {}
+    for i, ip in ipairs(ips) do
+        bases[i] = scheme .. "://" .. (ip:find(":", 1, true) and "[" .. ip .. "]" or ip) .. tail
     end
-    for _, b in ipairs(v6) do v4[#v4 + 1] = b end
-    _bases[ck] = { bases = v4, host = host .. portpart, expires = os.time() + M.RESOLVE_TTL }
-    return v4, host .. portpart
+    _bases[ck] = { bases = bases, host = host .. portpart, expires = os.time() + M.RESOLVE_TTL }
+    return bases, host .. portpart
 end
 
 -- One HTTP exchange (trying the next address only on a transport failure).
@@ -370,9 +368,10 @@ local function apply_rows(scope, rows, vectors, force, stats, counter, deadline,
             return ("%d:%d"):format(math.floor(tonumber(last.updated_us) or 0), math.floor(tonumber(last.id) or 0))
         end
         local oid = tonumber(item.id)
-        local id, action = s.replica_upsert(scope, item, vectors and item.vector or nil, cap,
+        local id, action, left_out = s.replica_upsert(scope, item, vectors and item.vector or nil, cap,
             { force = force, known = oid and idx[oid] or false })
         if not id then error(action, 0) end
+        stats.left_out = stats.left_out + (left_out or 0)
         if oid then idx[oid] = { id = tonumber(id), us = tonumber(item.updated_us) } end
         if action == "unchanged" then stats.unchanged = stats.unchanged + 1
         else stats[counter] = stats[counter] + 1 end
@@ -418,6 +417,7 @@ function M.pull(opts)
     local sig_state = resync and ("resync:" .. sig_key) or sig_key
 
     local stats = { org_scope = scope, upserted = 0, unchanged = 0, repaired = 0, deleted = 0,
+                    left_out = 0,   -- fields of memories the store does not keep (store.kept_fields)
                     pages = 0, weights = 0, vectors_reused = vectors, full = resync }
     local idx = store().replica_index(scope)
     -- An incremental pull tells the central what its replica holds (a digest):

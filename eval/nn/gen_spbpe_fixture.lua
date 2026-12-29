@@ -33,7 +33,6 @@ local corpus = require("eval.nn.bpe_corpus")
 local pins = require("eval.nn.pins")
 local writer = require("eval.nn.spbpe_write")
 local SPACE = require("luamemo.nn.spbpe").SPACE
-local quoted = require("luamemo.vendor.dkjson").quotestring
 local q = util.shell_quote
 
 local args = pins.args("luajit eval/nn/gen_spbpe_fixture.lua --tokenizer GEMMA_TOKENIZER.json --python PYTHON [--check-only]",
@@ -139,7 +138,19 @@ for t in pairs(token) do rest[#rest + 1] = t end
 table.sort(rest)
 for _, t in ipairs(lib.shuffle(rest, lib.rng(20261227))) do add(t) end
 
--- ── written in a fixed layout (luamemo.json's two backends order keys differently, and --check-only compares bytes) ──
+-- ── written with a few entries to a line, so a diff stays readable ───────────────────────────────────────────────
+-- A token as JSON, a character that does not show or turns the text around as its escape (the file is in the repository).
+local HIDDEN = { "\194[\128-\159\173]", "\226\128[\140-\143\168-\175]", "\226\129[\160-\175]", "\239\187\191", "\239\191[\176-\191]" }
+local function quoted(t)
+    local s = json.encode(t)
+    for _, hidden in ipairs(HIDDEN) do
+        s = s:gsub(hidden, function(char)
+            local a, b, c = char:byte(1, 3)
+            return ("\\u%04x"):format(c and a % 16 * 4096 + b % 64 * 64 + c % 64 or a % 32 * 64 + b % 64)
+        end)
+    end
+    return s
+end
 local function lines(l, one)                        -- (some to a line: a diff stays readable)
     local out = {}
     for i, v in ipairs(l) do out[i] = one(v, i) .. (i < #l and "," or "") .. (i % 8 == 0 and "\n" or " ") end

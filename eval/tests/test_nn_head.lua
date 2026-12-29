@@ -150,7 +150,7 @@ section("a bad file is refused with a reason", function()
         { "dimension", variant(function(t) t.dim = 0 end) },
         { "need 27 weights", variant(function(t) t.weights[#t.weights] = nil end) },
         { "not a finite number", variant(function(t) t.weights[3] = "1" end) },
-        { "not a finite number", (variant(function(t) t.weights[3] = 12345 end):gsub("12345", "1e999")) },
+        { "not a JSON object", (variant(function(t) t.weights[3] = 12345 end):gsub("12345", "1e999")) },   -- (a number too large)
         { "temperature", variant(function(t) t.temperature = 0 end) },
         { "temperature", variant(function(t) t.temperature = 1000 end) },
         { "no embedder signature", variant(function(t) t.embedder_sig = nil end) },
@@ -158,6 +158,15 @@ section("a bad file is refused with a reason", function()
     for _, c in ipairs(cases) do
         local h, why = head.decode(c[2], SIG)
         check(("%s: refused (%s)"):format(c[1], tostring(why)), h == nil and tostring(why):find(c[1], 1, true) ~= nil, why)
+    end
+    -- the number checks themselves, should a decoder hand over such numbers (luamemo.json refuses them)
+    for name, v in pairs({ NaN = 0 / 0, Infinity = math.huge, ["-Infinity"] = -math.huge }) do
+        for field, reason in pairs({ weight = "not a finite number", temperature = "temperature" }) do
+            local t = json.decode(json.encode(good))
+            if field == "weight" then t.weights[3] = v else t.temperature = v end
+            local h, why = H.with(json, "decode", function() return t end, head.decode, "{}", SIG)
+            check(("%s as a %s: refused"):format(name, field), h == nil and tostring(why):find(reason, 1, true) ~= nil, why)
+        end
     end
 end)
 

@@ -82,10 +82,6 @@ local function command(argv)
         local ok, name, quiet = install_args(argv)
         if ok then return install(name, quiet) end
     end
-    if cmd == "-h" or cmd == "--help" then
-        io.write("Usage: memo model [status | install [NAME] [--quiet]]   (listed: " .. models.names() .. ")\n")
-        return 0
-    end
     io.stderr:write("memo model: unknown command " .. table.concat(argv, " ") .. " (memo model --help)\n")
     return 2
 end

@@ -74,6 +74,9 @@ function M.search(p, d)
     local scopes = M.scope_list(p.scopes)
     local scope = str(p.scope) or d.scope
     local query = p.query or p.q
+    local tier_min, tier_max = tonumber(p.tier_min), tonumber(p.tier_max)
+    -- (a highest tier under the default lowest one asks for tier 0)
+    if not tier_min and not (tier_max and d.tier_min and tier_max < d.tier_min) then tier_min = d.tier_min end
     local rows, serr = require("luamemo.store").search({
         query           = query,
         scope           = scope,
@@ -87,8 +90,8 @@ function M.search(p, d)
         project         = str(p.project),
         since           = p.since,
         ["until"]       = p["until"],
-        tier_min        = tonumber(p.tier_min) or d.tier_min,
-        tier_max        = tonumber(p.tier_max),
+        tier_min        = tier_min,
+        tier_max        = tier_max,
         ignore_decay    = to_bool(p.ignore_decay),
     })
     if not rows then return nil, serr end

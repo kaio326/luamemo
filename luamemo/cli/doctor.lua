@@ -66,7 +66,7 @@ function M.run(argv)
     io.write(string.format("  avg chars:    %s\n", fmt_int(stats.avg_chars)))
     io.write(string.format("  p95 chars:    %s\n", fmt_int(stats.p95_chars)))
     io.write(string.format("  max chars:    %s\n", fmt_int(stats.max_chars)))
-    io.write(string.format("  truncated:    %s\n", fmt_int(stats.truncated)))
+    io.write(string.format("  truncated:    %s (or without a vector)\n", fmt_int(stats.truncated)))
     io.write("\n")
 
     -- The language model every generative feature shares (luamemo.llm): one setting, and what follows from it.
@@ -171,7 +171,7 @@ function M.run(argv)
                 io.write("\n[FAIL] Truncation ratio " ..
                     string.format("%.1f%%", ratio * 100) ..
                     " exceeds 10% — recall is materially degraded. " ..
-                    "Re-run `memo calibrate` and switch embedder.\n")
+                    "What to do is in the warning above.\n")
                 exit_code = 1
             end
         end

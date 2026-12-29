@@ -16,7 +16,7 @@ package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package
 require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local convomem = require("convomem")
-local cjson    = require("luamemo.json")
+local json    = require("luamemo.json")
 
 -- Tracked fixture (eval/data/ is gitignored — a fresh clone would not have it).
 local FIXTURE = "eval/fixtures/convomem_tiny.json"
@@ -83,7 +83,7 @@ assert(rc == 0 or rc == true, "convomem_run.lua exit non-zero")
 local fh = assert(io.open(OUT, "rb"), "smoke output not written: " .. OUT)
 local raw = fh:read("*a"); fh:close()
 os.remove(OUT)
-local report = assert(cjson.decode(raw), "smoke output malformed JSON")
+local report = assert(json.decode(raw), "smoke output malformed JSON")
 assert(report.overall and report.overall.n_questions == 4,
     "expected 4 QA pairs, got " .. tostring(report.overall and report.overall.n_questions))
 print(string.format("  overall n=%d  R@1=%.2f  R@5=%.2f  MRR=%.3f",

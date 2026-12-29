@@ -166,7 +166,7 @@ S{ env = "MEMO_TEMPORAL_ALPHA", key = "temporal_alpha", type = "number", default
 
 -- ── rerank ──────────────────────────────────────────────────────────────────
 S{ env = "MEMO_RERANK_ENABLED", key = "rerank_enabled", type = "boolean", default = false, group = "rerank",
-   doc = "Rerank every search (a call can still turn it off)." }
+   doc = "Rerank every search of memories, not of the code map (a call can still turn it off)." }
 S{ env = "MEMO_RERANK_ADAPTER", key = "rerank_adapter", type = "string", default = "noop",
    values = { "noop", "ollama", "openai", "cross_encoder", "learned" }, group = "rerank",
    doc = "Reranker: noop (word overlap), ollama, openai, cross_encoder (TEI / Cohere / Jina), learned (from use: with MEMO_FEEDBACK_ENABLED, memo maintain trains it in the background and promotes a model only if it beats the current ranking on held-out data and finds at least as many memories first by their own titles; until then the order is untouched)." }
@@ -616,28 +616,12 @@ function M.parse(e, text)
     return v
 end
 
--- A flat JSON object with its keys in order (the encoder's order is random).
-local function sorted_json(t)
-    local keys = {}
-    for k in pairs(t) do keys[#keys + 1] = tostring(k) end
-    table.sort(keys)
-    local parts = {}
-    for _, k in ipairs(keys) do parts[#parts + 1] = json().encode(k) .. ":" .. json().encode(t[k]) end
-    return "{" .. table.concat(parts, ",") .. "}"
-end
-
-local function num(v)
-    if v == math.floor(v) and math.abs(v) < 2 ^ 53 then return ("%d"):format(v) end
-    return ("%.14g"):format(v)
-end
-
 --- Value → its .luamemorc text.
 function M.format(e, v)
     if v == nil then return nil end
     if e.type == "boolean" then return v and "true" or "false" end
     if e.type == "list" and type(v) == "table" then return table.concat(v, ",") end
-    if e.type == "json" and type(v) == "table" then return sorted_json(v) end
-    if type(v) == "number" then return num(v) end
+    if type(v) == "number" or e.type == "json" and type(v) == "table" then return json().encode(v, true) end
     return tostring(v)
 end
 
@@ -666,7 +650,7 @@ function M.show(e, v)
         local masked = {}
         for k, x in pairs(v) do masked[k] = x end
         for _, name in ipairs(M.plain_credentials(e, v)) do masked[name] = "****" end
-        return sorted_json(masked)
+        return json().encode(masked, true)
     end
     local text = M.format(e, v)
     -- A URL may carry a credential (user:password@, ?key=…): shown masked — this view

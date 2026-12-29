@@ -1,5 +1,5 @@
 {
-  "_comment": "The published numbers `memo eval run` compares against: a run's summary.json, same shape. results[benchmark][embedder label] — compared only when n is the same. `measured` and `luamemo` date every entry except ConvoMem's, re-measured 2026-11-22 with the unreleased code after 0.5.4 (CHANGELOG [Unreleased]: a period that is still running ranks newest first), and hash's LoCoMo, LongMemEval _s and MemBench, re-measured 2026-12-05 when hash's search blend became 0.5 / 0.5 (plan Phase 5.6; the same command); static:potion-base-8M measured 2026-12-05 with the same command (--embedder static:<the model's folder>).",
+  "_comment": "The published numbers `memo eval run` compares against: a run's summary.json, same shape. results[benchmark][embedder label] — compared only when n is the same. `measured` and `luamemo` date every entry except ConvoMem's, re-measured 2026-11-22 with the unreleased code after 0.5.4 (CHANGELOG [Unreleased]: a period that is still running ranks newest first), and hash's LoCoMo, LongMemEval _s and MemBench, re-measured 2026-12-05 when hash's search blend became 0.5 / 0.5 (plan Phase 5.6; the same command); static:potion-base-8M measured 2026-12-05 with the same command (--embedder static:<the model's folder>); LongMemEval _s with both, re-measured 2026-12-29, when its sessions' titles stopped being their ids (longmemeval.SESSION_TITLE).",
   "command": "memo eval run --tier standard --embedder hash|gguf|ollama|tei; memo eval run membench longmemeval_s --embedder hash",
   "luamemo": "0.5.2",
   "machine": "Linux x86_64 (WSL2); gguf on the CPU, ollama / TEI on an RTX 2060",
@@ -271,32 +271,32 @@
     },
     "longmemeval_s": {
       "hash": {
-        "bytes_on_miss_mean": 22067.253012,
-        "bytes_to_hit_mean": 5022.745803,
-        "bytes_to_hit_median": 2249,
-        "bytes_to_hit_p90": 13404,
+        "bytes_on_miss_mean": 21924.892857,
+        "bytes_to_hit_mean": 4958.538462,
+        "bytes_to_hit_median": 2237,
+        "bytes_to_hit_p90": 13350,
         "embed_max_chars": 0,
-        "est_tokens_to_hit_mean": 1255.686451,
-        "miss_rate": 0.166,
-        "mrr": 0.637668,
+        "est_tokens_to_hit_mean": 1239.634615,
+        "miss_rate": 0.168,
+        "mrr": 0.63763,
         "n_questions": 500,
         "recall@1": 0.552,
-        "recall@10": 0.834,
-        "recall@5": 0.736
+        "recall@10": 0.832,
+        "recall@5": 0.738
       },
       "static:potion-base-8M": {
-        "bytes_on_miss_mean": 21794.571429,
-        "bytes_to_hit_mean": 3482.300847,
-        "bytes_to_hit_median": 2248,
-        "bytes_to_hit_p90": 6684,
+        "bytes_on_miss_mean": 21542.730769,
+        "bytes_to_hit_mean": 3576.21097,
+        "bytes_to_hit_median": 2237,
+        "bytes_to_hit_p90": 6686,
         "embed_max_chars": 0,
-        "est_tokens_to_hit_mean": 870.575212,
-        "miss_rate": 0.056,
-        "mrr": 0.81005,
+        "est_tokens_to_hit_mean": 894.052743,
+        "miss_rate": 0.052,
+        "mrr": 0.805862,
         "n_questions": 500,
-        "recall@1": 0.726,
-        "recall@10": 0.944,
-        "recall@5": 0.91
+        "recall@1": 0.718,
+        "recall@10": 0.948,
+        "recall@5": 0.908
       }
     },
     "membench": {

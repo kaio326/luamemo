@@ -63,7 +63,7 @@ end
 local function resolve_memory(store, scope, text, min_sim)
     local rows = store.search({
         query = text, scope = scope, limit = 3,
-        skip_temporal = true, skip_observations = true,
+        skip_temporal = true, skip_observations = true, rerank = false,
         -- a lookup of which memory a correction is about, not a retrieval anyone acted on: logged, it would
         -- make the memory a "candidate" and so never a miss (reclassify_if_miss asks exactly that)
         skip_feedback = true,

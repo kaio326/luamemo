@@ -14,7 +14,7 @@
 --   MEMO_NO_MAINTENANCE=1 MEMO_DB=bench luajit eval/rerank_bench.lua [--folds 4] [--epochs 300]
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
-local cjson   = require("luamemo.json")
+local json    = require("luamemo.json")
 local memory  = require("luamemo")
 local db      = require("luamemo.db")
 local learned = require("luamemo.rerankers.learned")
@@ -58,7 +58,7 @@ local function search(q)
 end
 local function gold_rank(rows, gold_id)   -- 1-based index of the gold, or nil
     for i, r in ipairs(rows) do
-        local md=r.metadata; if type(md)=="string" then md=cjson.decode(md) end
+        local md=r.metadata; if type(md)=="string" then md=json.decode(md) end
         if md and md.item_id==gold_id then return i end
     end
 end

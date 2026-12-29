@@ -91,7 +91,6 @@ else
     end
     present("luamemo/sensing/init.lua",       true,  "'.git' exclude does not subsequence-match sensing/init.lua")
     present("luamemo/sensing/heuristics.lua", true,  "'.git' exclude does not subsequence-match sensing/heuristics.lua")
-    present("luamemo/vendor/dkjson.lua",      false, "'vendor/' exclude still drops vendored files")
 end
 
 -- ---------------------------------------------------------------------------

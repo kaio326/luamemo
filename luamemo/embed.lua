@@ -76,7 +76,21 @@ M._halve = halve
 -- there instead of halving again.
 function M._reset_known_fit() _known_fit = nil end
 
--- One request to the HTTP embedder → vec | nil, err, too_long. deadline: epoch seconds the caller stops waiting at.
+-- The first place in a server's vector without a number that a float32 can hold; nil when there
+-- is none. JSON has no NaN, and some writers (JavaScript's) write null for it: that was stored as
+-- 0, a wrong vector or an empty one, and nothing said so. Such an answer belongs to the text, and
+-- asking again gives it again: embed() returns nil, err, false, "no_vector", and the store keeps the
+-- row text-only, as one that is too long.
+local FLOAT32_MAX = 3.4028234663852886e38
+local function first_unusable(vec)
+    for i = 1, #vec do
+        local x = vec[i]
+        if type(x) ~= "number" or not (math.abs(x) <= FLOAT32_MAX) then return i end
+    end
+end
+
+-- One request to the HTTP embedder → vec | nil, err, too_long, "no_vector" (see above).
+-- deadline: epoch seconds the caller stops waiting at.
 local function http_embed(text, wait_fn, deadline)
     local timeout_ms = cfg.embed_timeout_ms or DEFAULT_EMBED_TIMEOUT_MS
     if deadline then
@@ -113,6 +127,10 @@ local function http_embed(text, wait_fn, deadline)
 
     local vec, vec_err = impl.parse_response(payload, cfg)
     if not vec then return nil, "embed: " .. (vec_err or "parse_response failed") end
+    local bad = first_unusable(vec)
+    if bad then
+        return nil, ("embed: the server's vector has no usable number at place %d"):format(bad), false, "no_vector"
+    end
     return vec
 end
 
@@ -194,7 +212,7 @@ local function embed_impl(text, wait_fn, purpose, deadline)
         truncated = true
     end
 
-    local vec, err, flag
+    local vec, err, flag, why
     if impl_is_local then
         vec, err, flag = impl.embed(text, cfg)   -- flag: the embedder cut the input itself
         if vec and flag then truncated = true end
@@ -205,7 +223,7 @@ local function embed_impl(text, wait_fn, purpose, deadline)
         end
         local tries = 0
         while true do
-            vec, err, flag = http_embed(text, wait_fn, deadline)
+            vec, err, flag, why = http_embed(text, wait_fn, deadline)
             if vec or not flag then break end
             -- rejected as too long: shorten and retry, within bounds
             if tries >= MAX_SHORTEN or #text <= SHORTEN_FLOOR then
@@ -218,7 +236,7 @@ local function embed_impl(text, wait_fn, purpose, deadline)
         end
         if vec and tries > 0 and (not _known_fit or #text > _known_fit) then _known_fit = #text end
     end
-    if not vec then return nil, err end
+    if not vec then return nil, err, false, why end
 
     if cfg.embed_dim and cfg.embed_dim > 0 and #vec ~= cfg.embed_dim then
         return nil, ("embed: dimension mismatch: the embedder gives %d, MEMO_EMBED_DIM is %d — memo config set "
@@ -238,7 +256,8 @@ end
 -- @return table|nil vector
 -- @return string|nil err
 -- @return boolean    truncated  true when the input was clipped to fit
--- @return string|nil "too_long" when no vector could be had because of the length
+-- @return string|nil why this text has no vector, whenever it is asked for: "too_long", or "no_vector"
+--   (the server's has a value that is no number); nil for any other failure
 function M.embed(text, purpose)
     return embed_impl(text, nil, purpose)
 end

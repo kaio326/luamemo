@@ -22,7 +22,7 @@
 -- (MEMO_NO_MAINTENANCE=1: its writes start no `memo maintain` on the scratch database)
 
 package.path = "./?/init.lua;./?.lua;" .. package.path
-local cjson  = require("luamemo.json")
+local json  = require("luamemo.json")
 
 -- --- args ----------------------------------------------------------------
 local args = { embedder = "hash",
@@ -99,7 +99,7 @@ print(string.format("embedder=%s  backend=%s  corpus=%d (ingested %d)  queries=%
 -- --- helpers -------------------------------------------------------------
 local function item_id_of(row)
     local md = row.metadata
-    if type(md) == "string" then md = cjson.decode(md) end
+    if type(md) == "string" then md = json.decode(md) end
     return (type(md) == "table") and md.item_id or nil
 end
 
@@ -163,4 +163,4 @@ local report = {
     overall = O, by_overlap = overlap_report, per_query = per_query,
 }
 local jf = io.open(args.out, "w")
-if jf then jf:write(cjson.encode(report)); jf:close(); print("\nwrote " .. args.out) end
+if jf then jf:write(json.encode(report)); jf:close(); print("\nwrote " .. args.out) end

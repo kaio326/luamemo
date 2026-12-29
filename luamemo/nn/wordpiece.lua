@@ -29,8 +29,8 @@
 -- bounded.
 --
 -- tokenizer.wordpiece (plan 6.9): a tokenizer.json's vocabulary without the JSON, read in a fraction of the time
--- (potion-base-8M → its f16 copy: 684 → 220 KB; a fresh process from loading the model to its first vector 17 → 11 ms
--- with lua-cjson, 60 → 11 ms with the bundled dkjson). The pipeline is BERT's uncased one, as for a tokenizer.json that loads. Lines end in "\n":
+-- (potion-base-8M → its f16 copy: 684 → 220 KB; a fresh process from loading the model to its first vector 14 → 8 ms).
+-- The pipeline is BERT's uncased one, as for a tokenizer.json that loads. Lines end in "\n":
 --     luamemo-wordpiece 1
 --     tokens N                          the vocabulary's size
 --     unk ID                            the unknown token's id
@@ -41,6 +41,7 @@
 --   empty, holds "\r" or comes twice is refused, so is a count that does not match.
 
 local json = require("luamemo.json")
+local utf8 = require("luamemo.util").utf8_char
 
 local M = {}
 
@@ -65,17 +66,6 @@ local function in_ranges(r, cp)
         if cp < a then hi = mid - 1 elseif cp > b then lo = mid + 1 else return true end
     end
     return false
-end
-
-local char = string.char
-local function utf8(cp)
-    if cp < 0x80 then return char(cp) end
-    if cp < 0x800 then return char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40) end
-    if cp < 0x10000 then
-        return char(0xE0 + math.floor(cp / 0x1000), 0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
-    end
-    return char(0xF0 + math.floor(cp / 0x40000), 0x80 + math.floor(cp / 0x1000) % 0x40,
-        0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
 end
 
 -- The code point at byte i of a UTF-8 string → cp, its length in bytes. A byte that does not start a valid sequence
@@ -331,8 +321,8 @@ end
 
 local COMPACT_MAGIC = "luamemo-wordpiece 1"
 
--- A tokenizer.wordpiece → the spec | nil, why. (string.find over the text and a table sized up front: gmatch, or a
--- table grown as it fills, took longer than lua-cjson's decode of the whole JSON)
+-- A tokenizer.wordpiece → the spec | nil, why. (string.find over the text and a table sized up front: about a third of
+-- the time of gmatch into a table that grows)
 local function from_compact(text)
     local find, sub = string.find, string.sub
     local pos = 1

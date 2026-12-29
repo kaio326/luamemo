@@ -661,7 +661,15 @@ Makes luamemo the agent's memory in Claude Code: hooks (the brief at session sta
 write that names a luamemo database asks you first) merged into
 ~/.claude/settings.json, a luamemo block in ~/.claude/CLAUDE.md, and the project's existing
 Claude Code memory notes moved into luamemo. memo calibrate does it (without asking; skip it
-with memo calibrate --no-agent). See HOOKS.md.]]
+with memo calibrate --no-agent). See HOOKS.md.
+
+  --with-transcripts   also save the conversation's last messages: before Claude Code compacts it,
+                       and at most every 5 minutes while it works
+  --no-transcripts     stop saving them (neither flag: as it was installed before)
+  --no-notes           leave the project's memory notes where they are
+  --force              install although Claude Code was not found (its ~/.claude is created)
+  --dir PATH           the notes' directory (default: this project's, under ~/.claude/projects)
+  --dry-run            only say what would be done]]
 
 function M.run(argv)
     argv = argv or {}

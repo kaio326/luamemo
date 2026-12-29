@@ -13,7 +13,7 @@
 -- Versioned matrix artifact (path via MEMO_PROJECTION_W): save_version / promote /
 -- rollback / load_current.
 
-local cjson = require("luamemo.json")   -- lua-cjson when installed, else the bundled dkjson
+local json = require("luamemo.json")
 
 local M = {}
 
@@ -204,11 +204,11 @@ function M.load_artifact()
     local f = io.open(PATH, "r")
     if not f then return { current = nil, previous = nil, versions = {}, order = {} } end
     local s = f:read("*a"); f:close()
-    return cjson.decode(s) or { current = nil, previous = nil, versions = {}, order = {} }
+    return json.decode(s) or { current = nil, previous = nil, versions = {}, order = {} }
 end
 function M.save_artifact(a)
     local f = io.open(PATH, "w"); if not f then return false end
-    f:write(cjson.encode(a)); f:close(); return true
+    f:write(json.encode(a)); f:close(); return true
 end
 function M.save_version(W, meta)
     local a = M.load_artifact()

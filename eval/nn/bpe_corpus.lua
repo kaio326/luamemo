@@ -17,22 +17,13 @@
 
 local json = require("luamemo.json")
 local rng = require("eval.lib").rng
+local u = require("luamemo.util").utf8_char
 
 local M = {}
 
 M.SEED = 20261210
 M.MIXES = 1400
 M.SP_MIXES = 600
-
-local function u(cp)
-    if cp < 0x80 then return string.char(cp) end
-    if cp < 0x800 then return string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64) end
-    if cp < 0x10000 then
-        return string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
-    end
-    return string.char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64,
-                       0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
-end
 
 local EDGES = {
     "  leading", "trailing  ", "a  b", "a   b", "a\tb", "a\n\nb", "a \n b", "\n", "  ", " ", "\t\t", "x\r\ny",

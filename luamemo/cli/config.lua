@@ -28,7 +28,8 @@ KEY: e.g. MEMO_DEDUP_THRESHOLD (or dedup_threshold). --user: ~/.luamemorc (every
 project) instead of this project's .luamemorc, which wins over it. trust: use this
 project's .luamemorc as it is although memo didn't write it (committed to git,
 downloaded with the project, edited by hand).
---markdown: every setting's name, accepted values, default and meaning (SETTINGS.md).
+--json: the list for a program. --markdown: every setting's name, accepted values,
+default and meaning (SETTINGS.md).
 ]]
 
 local die = require("luamemo.cli._common").die_for("config")

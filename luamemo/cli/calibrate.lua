@@ -36,6 +36,8 @@
 --   --long              treat rows as long-form (>4k chars)
 --   --allow-hash        permit the hash fallback
 --   --write PATH        also write the recommended settings (MEMO_*='value' lines) to PATH
+--   --reranker URL      only check and time the user's own rerank server; with --save, switch it on in ~/.luamemorc
+--                       when it passes (exit 0; 3 when it did not)
 
 local json      = require("luamemo.json")
 local probe     = require("luamemo.cli.probe")
@@ -397,6 +399,8 @@ local function parse_flags(argv)
         elseif a == "--allow-hash"      then f.allow_hash = true
         elseif a == "--no-gguf"         then f.no_gguf = true
         elseif a == "--write"           then f.write = argv[i+1]; i = i+1
+        elseif a == "--reranker"        then f.reranker = argv[i+1]; i = i+1
+        elseif a == "--save"            then f.save = true
         else
             io.stderr:write("memo calibrate: unknown flag: " .. a .. "\n")
             os.exit(2)
@@ -495,6 +499,106 @@ function M.scan(root, scope, flags)
     return rows
 end
 
+-- Do two addresses name the same server: scheme, host and port (one that can't be read is only itself)?
+local function same_server(a, b)
+    if a == b then return true end
+    local function server(url)
+        local scheme, host, port = require("luamemo.netguard").parse_url(url)
+        if not scheme then return nil end
+        return ("%s %s %s"):format(scheme, host:lower(), port ~= "" and port or (scheme == "https" and "443" or "80"))
+    end
+    local one = server(a)
+    return one ~= nil and one == server(b)
+end
+
+-- The names in a headers setting, sorted, as text | nil (none).
+local function header_names(headers)
+    local names = {}
+    for name in pairs(headers or {}) do names[#names + 1] = name end
+    table.sort(names)
+    return names[1] and table.concat(names, ", ")
+end
+
+--- `memo calibrate --reranker URL`: the user's own rerank server, asked and timed on this machine (probe.rerank_ready)
+--- and, with save, switched on in ~/.luamemorc. That file is every project's, so it is asked with what every project
+--- has: ~/.luamemorc over the environment, without this project's own settings. Headers are a key's place: they are sent
+--- only when that MEMO_RERANK_URL already names this server. Set for another, or beside no address, nothing says that
+--- they are this server's, and neither the check nor the searches after it may send them there.
+--- Prints what was found → switched on (without save: could it be).
+function M.reranker(url, save)
+    local common, settings = require("luamemo.cli._common"), require("luamemo.settings")
+    local files, started = settings.files(), settings.started_env()
+    local cfg = common.config_from_env({ warn = false, getenv = function(name)
+        local v = files.user[name]
+        if v ~= nil and v ~= "" then return v end
+        return started(name)
+    end })
+    local function set_in_project(name) return (files.project[name] or "") ~= "" end
+    local count = require("luamemo.store").rerank_pool_size(cfg.rerank_top_n or 20)
+    io.write("Reranker: ", util.redact_url(url), "\n",
+        "  Third-party software, not part of luamemo: you use it at your own risk. Every search of your\n",
+        ("  memories sends it your question and up to %d of them.\n"):format(count))
+
+    local names, option = header_names(cfg.rerank_headers), " --user"
+    if not names and not set_in_project("MEMO_RERANK_URL") then   -- its own headers would go to the new address
+        local own = set_in_project("MEMO_RERANK_HEADERS") and settings.parse(settings.entry_for("MEMO_RERANK_HEADERS"),
+            files.project.MEMO_RERANK_HEADERS)
+        names, option = header_names(own or nil), ""
+    end
+    local set_for = cfg.rerank_url or ""
+    if names and not same_server(set_for, url) then
+        io.write("  Not switched on, and nothing was sent: MEMO_RERANK_HEADERS (", names, ") ",
+            set_for ~= "" and "was set for\n  " .. util.redact_url(set_for) or "is set, and no\n  MEMO_RERANK_URL in "
+                .. "~/.luamemorc says for which server", ". Say which it is, then run this again:\n",
+            "    not for this server:   memo config unset MEMO_RERANK_HEADERS", option, "\n",
+            "    for this server too:   memo config set MEMO_RERANK_URL ", probe.url_to_copy(url), " --user\n")
+        return false
+    end
+    cfg.rerank_url = url
+    for _, v in pairs(cfg.rerank_headers or {}) do   -- (a {secret:NAME} is in the vault: it needs the database)
+        if tostring(v):find("{secret:", 1, true) then
+            common.setup_or_die(function(why) io.stderr:write("memo calibrate: ", tostring(why), "\n"); os.exit(3) end,
+                { no_embed = true })
+            break
+        end
+    end
+    require("luamemo.rerank").configure(cfg)   -- (what a call leaves out comes from here: not from this project's settings)
+    local r = probe.rerank_ready(cfg)
+    if not r.ready then
+        io.write("  Not switched on: ", r.reason, "\n")
+        return false
+    end
+    io.write(("  It puts the right one of %d test memories first, in %.1f s a search (long ones, of 6,000 characters).\n")
+        :format(r.count, r.ms / 1000))
+    if not save then
+        io.write("  Not switched on in this run (memo calibrate without --probe-only / --dry-run does it).\n")
+        return true
+    end
+
+    local values = { { "MEMO_RERANK_URL", url }, { "MEMO_RERANK_ADAPTER", "cross_encoder" } }
+    -- A server that stops answering holds a search up for the timeout, 30 s by default: 10 s is ample for one that
+    -- just answered within 3. A timeout the user set stays. The switch itself comes last.
+    if not cfg.rerank_timeout_ms then values[#values + 1] = { "MEMO_RERANK_TIMEOUT_MS", "10000" } end
+    values[#values + 1] = { "MEMO_RERANK_ENABLED", "true" }
+    for _, kv in ipairs(values) do
+        local ok, why = common.rc_set(files.paths.user, kv[1], kv[2])
+        if not ok then
+            io.stderr:write("  Not switched on: ", tostring(why), "\n")
+            return false
+        end
+    end
+    local notes = {}
+    for _, entry in ipairs(settings.LIST) do
+        if entry.group == "rerank" and set_in_project(entry.env) then notes[#notes + 1] = entry.env end
+    end
+    io.write("  Switched on for all your projects (~/.luamemorc). Reconnect your MCP client to use it.\n",
+        "  Off again: memo config set MEMO_RERANK_ENABLED false --user\n")
+    if notes[1] then
+        io.write("  This project's .luamemorc sets ", table.concat(notes, ", "), " too: here its own value counts.\n")
+    end
+    return true
+end
+
 function M.run(argv)
     local flags = parse_flags(argv or {})
 
@@ -510,6 +614,8 @@ function M.run(argv)
         scan_all(root, scope, flags)
         return
     end
+
+    if flags.reranker then os.exit(M.reranker(flags.reranker, flags.save) and 0 or 3) end
 
     -- ── PROBE MODE ────────────────────────────────────────────────────────
     -- Detects host capabilities and recommends an embedder configuration.
@@ -595,26 +701,19 @@ function M.run(argv)
             io.write(string.format("  .%-10s  %d files\n", e.ext, e.count))
         end
     end
-    if scan.multilingual_hint then
-        io.write("  i18n/locales directory detected → multilingual likely\n")
-    end
     io.write("\n")
 
-    -- Calibrate is always non-interactive: use scan hints + explicit flags.
-    -- Pass --multilingual / --long / --allow-hash to override.
-    local multilingual = flags.multilingual or scan.multilingual_hint or false
-    local long         = flags.long   or false
-    local allow_hash   = flags.allow_hash or false
-
+    -- What the probe can't measure comes from the flags only (--multilingual, --long, --allow-hash), never from
+    -- what the project holds.
     local profile = {
         has_gpu      = gpu.ok,
         gpu_free_mb  = gpu.ok and gpu.value.free_mb or 0,
         has_docker   = docker.ok,
         has_ollama   = ollama.ok,
         ram_mb       = ram.ok and ram.value or 0,
-        multilingual = multilingual,
-        long_rows    = long,
-        allow_hash   = allow_hash or flags.allow_hash,
+        multilingual = flags.multilingual,
+        long_rows    = flags.long,
+        allow_hash   = flags.allow_hash,
         gguf_capable   = gguf.ok,
         allow_gguf     = not flags.no_gguf,   -- --no-gguf opts out of the in-process default
         gguf_ready     = gguf_state.ready,

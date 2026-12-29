@@ -41,7 +41,7 @@
 -- with both LongMemEval (`answer_session_ids`) and LoCoMo
 -- (`qa_gold_sessions`) so the bench runner stays symmetric.
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 local M = {}
 
@@ -52,7 +52,7 @@ function M.load(path)
     if not fh then error("convomem: cannot open " .. path .. ": " .. ferr) end
     local raw = fh:read("*a")
     fh:close()
-    local rows, jerr = cjson.decode(raw)
+    local rows, jerr = json.decode(raw)
     if not rows then error("convomem: invalid JSON in " .. path .. ": " .. tostring(jerr)) end
     if type(rows) ~= "table" then
         error("convomem: expected JSON array, got " .. type(rows))

@@ -461,6 +461,75 @@ function H.lua_bin(default)
     return bin
 end
 
+-- The process behind H.http_server: arg[1] is the path its files start with; the test's own part, which returns its
+-- function, goes between the two. It answers one request at a time and ends at /stop, or when none came for five minutes.
+local HTTP_SERVER_HEAD = [[
+local socket, json = require("socket"), require("luamemo.json")
+local out = assert(io.open(arg[1] .. ".log", "a"))
+local function log(line) out:write(line, "\n"); out:flush() end
+local handler = (function()
+]]
+local HTTP_SERVER_TAIL = [[
+
+end)()
+local srv = assert(socket.bind("127.0.0.1", 0))
+local _, port = srv:getsockname()
+local p = assert(io.open(arg[1] .. ".new", "w")); p:write(port); p:close()
+os.rename(arg[1] .. ".new", arg[1] .. ".port")   -- (never read half written)
+srv:settimeout(300)
+while true do
+    local c = srv:accept()
+    if not c then break end
+    c:settimeout(5)
+    local req = { path = (c:receive("*l") or ""):match("^%u+ (%S+)") or "/", headers = {} }
+    while true do
+        local h = c:receive("*l")
+        if not h or h == "" then break end
+        local name, value = h:match("^([^:]+):%s*(.-)%s*$")
+        if name then req.headers[name:lower()] = value end
+    end
+    local len = tonumber(req.headers["content-length"]) or 0
+    req.body = len > 0 and c:receive(len) or ""
+    local status, body = 200, ""
+    if req.path ~= "/stop" then status, body = handler(req) end
+    c:send(("HTTP/1.1 %d X\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"):format(status, #body, body)); c:close()
+    if req.path == "/stop" then break end
+end
+]]
+--- A web server of the test's own on 127.0.0.1, in another process. handler: Lua source that returns
+--- function(req) → status, body, with req = { path, headers (names in lower case), body }; it has json, and log(line).
+--- → { url = "http://127.0.0.1:PORT", log() → the lines logged so far, stop() → ended, its port closed, files removed }.
+function H.http_server(handler)
+    local util, socket = require("luamemo.util"), require("socket")
+    local base = os.tmpname()
+    H.write_file(base .. ".lua", HTTP_SERVER_HEAD .. handler .. HTTP_SERVER_TAIL)
+    os.execute(("LUA_PATH=%s %s %s %s >/dev/null 2>%s &"):format(util.shell_quote(H.repo_lua_path((H.sh("pwd")))),
+        util.shell_quote(H.lua_bin()), util.shell_quote(base .. ".lua"), util.shell_quote(base),
+        util.shell_quote(base .. ".err")))
+    local port
+    for _ = 1, 200 do
+        port = H.slurp(base .. ".port")
+        if port then break end
+        socket.sleep(0.05)
+    end
+    if not port then error("the test's web server did not start: " .. tostring(H.slurp(base .. ".err")), 2) end
+    local function open() return (socket.connect("127.0.0.1", tonumber(port))) end
+    return {
+        url = "http://127.0.0.1:" .. port,
+        log = function() return H.slurp(base .. ".log") or "" end,
+        stop = function()
+            local c = open()
+            if c then c:settimeout(5); c:send("GET /stop HTTP/1.1\r\n\r\n"); c:receive("*a"); c:close() end
+            for _ = 1, 100 do
+                c = open()
+                if not c then break end
+                c:close(); socket.sleep(0.02)
+            end
+            for _, sfx in ipairs({ "", ".lua", ".port", ".log", ".err" }) do os.remove(base .. sfx) end
+        end,
+    }
+end
+
 --- A value from .luamemorc text: the last `KEY=…` line, single quotes removed
 --- (memo writes 'value' with '\'' escapes; legacy unquoted lines read as-is).
 function H.rc_get(text, key)

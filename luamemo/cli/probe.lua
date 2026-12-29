@@ -82,6 +82,111 @@ function M.embed_ready(cand)
     return { ready = true, dim = dim }
 end
 
+-- The reranker check's question and its candidates, as many as a search sends and as long as the longest it sends:
+-- notes on other things, several of them about ports and databases too, and one that says the answer — past its first
+-- 2,000 characters, so a server that reads only the start of a text does not pass.
+M.RERANK_QUESTION = "Which port does the staging database listen on?"
+local RERANK_ANSWER = "The staging database listens on port 5433."
+local RERANK_NEAR = { "The print server listens on port 631.", "The production database is backed up every night at two.",
+    "The staging web server was moved to a new host.", "The mail relay listens on port 2525." }
+local RERANK_THINGS = { "the login page", "the invoice export", "the image upload", "the search box", "the weekly report",
+    "the mobile menu", "the payment form", "the release script", "the help texts", "the colour theme" }
+local RERANK_SAID = { "We looked at %s again and kept it as it was.", "A customer asked for a change to %s.",
+    "The test for %s failed once and passed after a restart.", "Nobody remembers why %s was written this way.",
+    "The new version of %s is shorter and easier to read.", "We agreed to finish %s before the end of the month." }
+--- count candidates → hits, the id of the right one.
+function M.rerank_candidates(count)
+    local hits, right = {}, math.min(14, count)
+    local full = require("luamemo.rerankers.cross_encoder").CHUNK_MAX
+    for i = 1, count do
+        local said, length, n = {}, 0, i
+        local function say(line) said[#said + 1] = line; length = length + #line + 1 end
+        local special = i == right and RERANK_ANSWER or RERANK_NEAR[i]
+        while length < full do
+            if special and length >= 2000 then say(special); special = nil end
+            say(RERANK_SAID[n % #RERANK_SAID + 1]:format(RERANK_THINGS[(n * 7 + i) % #RERANK_THINGS + 1]))
+            n = n + 1
+        end
+        hits[i] = { id = i, title = "Meeting notes " .. i, body = table.concat(said, " ") }
+    end
+    return hits, right
+end
+
+-- The slowest a search of such memories, the longest it can send, may be for calibrate to switch a reranker on.
+M.RERANK_MAX_MS = 3000
+
+-- How long the check waits for one answer (the first call may load the model).
+local RERANK_WAIT_MS = 30000
+
+--- An address for a command to copy: one that holds a key is not printed, and *** in its place would be saved.
+function M.url_to_copy(url)
+    local util = require("luamemo.util")
+    return util.redact_url(url) == url and util.shell_quote(url) or "ADDRESS"
+end
+
+-- What to do about a request that failed, by what it says. (A key: the address first, or the key would go to the server
+-- that is set now.)
+local function rerank_hint(why, url)
+    local status = why:match(": HTTP (%d%d%d)")
+    if status == "401" or status == "403" then
+        return (" (it wants a key. In this order: memo secret-store NAME; memo config set MEMO_RERANK_URL %s --user; "
+            .. "memo config set MEMO_RERANK_HEADERS '{\"Authorization\":\"Bearer {secret:NAME}\"}' --user; this again)")
+            :format(M.url_to_copy(url))
+    elseif status == "404" or status == "405"
+        or not status and (why:find("cross_encoder: response is not JSON", 1, true)
+            or why:find("cross_encoder: unrecognised response", 1, true)) then
+        return " (the address must be the whole one: TEI's ends in /rerank)"
+    elseif not status and why:find("HTTP error", 1, true) then
+        if why:find("timeout", 1, true) then
+            return (" (no answer in %d s: it is too slow on this machine, or still loads its model — then this again)")
+                :format(RERANK_WAIT_MS / 1000)
+        end
+        return " (is the server running, and is this its address?)"
+    end
+    return ""
+end
+
+-- rerank_ready: does the user's own rerank server (cfg.rerank_url; TEI's /rerank, or one like it) put the right
+-- memory first, and how long does it take? Through luamemo.rerank and its adapter, as a search does it, with as many
+-- memories (MEMO_RERANK_TOP_N; five at least, or being first says little). The first call may load the model and is
+-- not timed; then the median of three, or the faster of two that are both too slow: over RERANK_MAX_MS, or over the
+-- user's own MEMO_RERANK_TIMEOUT_MS, at which a search stops waiting (cfg.rerank_timeout_ms; nil: none set).
+-- Returns { ready, count, ms = n?, reason = str? }.
+function M.rerank_ready(cfg)
+    local rerank, util = require("luamemo.rerank"), require("luamemo.util")
+    local count = math.max(5, require("luamemo.store").rerank_pool_size(cfg.rerank_top_n or 20))
+    local limit, whose = M.RERANK_MAX_MS, ""
+    if (cfg.rerank_timeout_ms or limit) < limit then limit, whose = cfg.rerank_timeout_ms, ", your MEMO_RERANK_TIMEOUT_MS" end
+    local ms, too_slow = {}, {}
+    for round = 0, 3 do
+        local hits, right = M.rerank_candidates(count)
+        local t0 = util.now_us()
+        local ok, out, err = pcall(rerank.rerank, M.RERANK_QUESTION, hits, {
+            rerank_adapter = "cross_encoder", rerank_url = cfg.rerank_url, rerank_model = cfg.rerank_model,
+            rerank_headers = cfg.rerank_headers, rerank_timeout_ms = RERANK_WAIT_MS, rerank_top_n = count })
+        if not ok or not out then
+            local why = tostring(ok and err or out)
+            return { ready = false, count = count, reason = why .. rerank_hint(why, cfg.rerank_url or "") }
+        end
+        if not out[1] or out[1].id ~= right then
+            return { ready = false, count = count,
+                reason = ("it answered, but did not put the right one of %d test memories first"):format(count) }
+        end
+        if round > 0 then
+            ms[round] = (util.now_us() - t0) / 1000
+            if ms[round] > limit then too_slow[#too_slow + 1] = ms[round] end
+        end
+        if #too_slow == 2 then
+            local took = math.min(too_slow[1], too_slow[2])
+            return { ready = false, count = count, ms = took, reason = ("it puts the right memory first, but takes %.1f s "
+                .. "for a search of %d long memories on this machine (the limit is %g s%s)")
+                :format(took / 1000, count, limit / 1000, whose) }
+        end
+    end
+    table.sort(ms)
+    return { ready = true, count = count, ms = ms[2] }
+end
+
 -- ollama_ready: the reachable Ollama at `base` (from ollama()) serves `model`
 -- for embeddings. Returns { ready, url (full endpoint, host-side), model, dim, reason }.
 function M.ollama_ready(base, model)
@@ -151,7 +256,8 @@ function M.ram_mb()
     return { ok = true, value = math.floor(tonumber(kb) / 1024) }
 end
 
--- Project scan: file extension census + multilingual hint.
+-- Project scan: file extension census, shown only. calibrate measures the machine: nothing found in a project
+-- changes what it recommends (owner, 2026-12-29).
 function M.scan_project(root)
     root = root or "."
     local out = read_cmd(string.format(
@@ -169,12 +275,7 @@ function M.scan_project(root)
             end
         end
     end
-    -- Multilingual hint: presence of locales/ui_*.lua, i18n/, lang directories.
-    local mlines = read_cmd(string.format(
-        "find %s -type d \\( -name 'locales' -o -name 'i18n' -o -name 'lang' -o -name 'translations' \\) " ..
-        "-not -path '*/node_modules/*' 2>/dev/null | head -3", shq(root))) or ""
-    local multilingual_hint = mlines ~= ""
-    return { ext_census = ext_census, multilingual_hint = multilingual_hint }
+    return { ext_census = ext_census }
 end
 
 -- gguf: can this host run the in-process GGUF embedder (luamemo.embedders.gguf_ffi)?

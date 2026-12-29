@@ -39,7 +39,7 @@ local _adapter_cache  = {}   -- [name] -> module; avoids repeated pcall+validati
 -- What reranking cost this process: per call, its wall time (ms) and — when the adapter
 -- reports them (ollama: the prompt + generated tokens) — the model's tokens. The
 -- benchmarks read it (stats) to set the reranker's cost against what it changes.
--- A failed call is counted too: the search then keeps the baseline order, silently.
+-- A failed call is counted too: the search then keeps the baseline order, and says so on stderr.
 local _calls = { ms = {}, tokens = {}, failed = 0 }
 function M.record_call(ms, tokens, failed)
     _calls.ms[#_calls.ms + 1] = ms

@@ -88,6 +88,7 @@ local function _eval_blend(queries, scope, wv, wf, k_max, ks)
             limit          = k_max,
             hybrid_weights = { vector = wv, fts = wf },
             ignore_decay   = true,
+            rerank         = false,  -- it is the blend's own order that is measured, and hundreds of searches
             skip_feedback  = true,   -- evaluation probe, not a user retrieval
         })
         if not results then

@@ -260,6 +260,40 @@ local s5 = client.pull() or {}
 check("after repair the replica has converged", s5.repaired == 0 and s5.upserted == 0, json.encode(s5))
 end)
 
+-- A central can hold a memory with more in it than this store keeps (written before its limits). It was refused, and
+-- the page with it: every sync stopped there, and what came after never arrived.
+-- Three memories on the central, the second with such metadata and tags → their central ids.
+local function odd_memory()
+    return central([==[
+local json = require("luamemo.json")
+local function add(title, body) return store.write({ scope = "org:fedcli", title = title, body = body, importance = 0.6 }).id end
+local r = { before = add("harbour", "the crane is painted red"), odd = add("lighthouse", "its lamp turns twice a minute") }
+assert(db.run("UPDATE lm_memories SET tags = ?, metadata = ? WHERE id = ?", '{"a":"b"}',
+    '{"project":"api","kept":' .. ('{"a":'):rep(15) .. "1" .. ("}"):rep(15)
+    .. ',"deep":' .. ('{"a":'):rep(16) .. "1" .. ("}"):rep(16) .. "}", r.odd))
+r.after = add("ferry", "leaves at nine from the north pier")
+result(r)
+]==])
+end
+local function remove(r)
+    central(("for _, id in ipairs({ %d, %d, %d }) do assert(store.delete(id)) end; result({})"):format(r.before, r.odd, r.after))
+end
+section("B2 a memory with fields the store does not keep", function()
+local r = odd_memory()
+local s, err = client.pull()
+check("the pull goes on: all three arrive, and what was left out is counted", s ~= nil and s.upserted == 3 and s.left_out == 2
+    and local_of(r.before) ~= nil and local_of(r.odd) ~= nil and local_of(r.after) ~= nil, s and json.encode(s) or err)
+local row = q1("SELECT tags, metadata FROM lm_memories WHERE id = " .. (local_of(r.odd) or 0))
+check("only what is too deep is missing, and tags that are no list", type(row.metadata) == "table"
+    and row.metadata.project == "api" and row.metadata.deep == nil and type(row.tags) == "table" and next(row.tags) == nil
+    and json.encode(row.metadata.kept) == ('{"a":'):rep(15) .. "1" .. ("}"):rep(15), json.encode(row))
+local s2 = client.pull() or {}
+check("the replica has converged: the next pull asks for nothing", s2.upserted == 0 and s2.repaired == 0
+    and s2.left_out == 0 and s2.manifest_same == true, json.encode(s2))
+remove(r)
+check("gone from the central, gone here", (client.pull() or {}).deleted == 3)
+end)
+
 -- ---------------------------------------------------------------------------
 section("C resync", function()
 io.write("\n--- C: resumable resync + embedder change ---\n")
@@ -554,7 +588,11 @@ local o1b = sh(("MEMO_EMBEDDER=hash MEMO_LUA=%q MEMO_ORG_URL=%q MEMO_ORG_FINGERP
 check("org status redacts credentials in the central URL",
     o1b:find("//ops:***@127.0.0.1", 1, true) and not o1b:find("s3cr3t-pw", 1, true), o1b)
 local o2, c2 = sh(env .. "./cli/memo org pull")
-check("org pull", c2 == 0 and o2:find("pulled:", 1, true), o2)
+check("org pull", c2 == 0 and o2:find("pulled:", 1, true) and not o2:find("left out", 1, true), o2)
+local odd = odd_memory()
+local o2b, c2b = sh(env .. "./cli/memo org pull")
+check("org pull says when fields of memories were left out", c2b == 0 and o2b:find("left out: *2 ") ~= nil, o2b)
+remove(odd)
 local o3, c3 = sh(env .. "./cli/memo org pull --full")
 check("org pull --full", c3 == 0 and o3:find("full resync", 1, true), o3)
 local o4, c4 = sh(env .. "./cli/memo org sync")

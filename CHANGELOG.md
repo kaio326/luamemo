@@ -18,7 +18,9 @@ with the hash embedder weighing meaning and words equally (0.5 / 0.5, measured b
 sensing that reads only what a person typed, an optional one-line reminder to save when a prompt settles
 something, and no more rules stored by keyword; and a crafted model file or a crafted vector in a database that can
 no longer crash luamemo (a security fix); a save that fails now says so instead of being answered as stored, and the
-database's `-wal` file is folded back as it should be; and, from plan Phase 6, the static embedder's model in half precision or
+database's `-wal` file is folded back as it should be; one strict JSON reader for every machine, in place of two
+libraries that could lose or change data; secrets redacted however deep they lie in a memory's metadata (a security fix);
+and, from plan Phase 6, the static embedder's model in half precision or
 8 bits, picked by `memo calibrate` for the machine's free memory, and the first parts of an engine of luamemo's own
 that computes what llama.cpp computes (development: nothing uses it yet). The entries marked "(development)" or "(tests)", and the eval runners'
 shared helpers, are development tooling.
@@ -49,6 +51,87 @@ shared helpers, are development tooling.
   to its end, its error is reported, and the log is folded back as
   SQLite means it to be (about 4 MB in the same kind of test). Nothing to do: a log that has already grown is folded in
   after the next write, and its file goes when the last program using the database closes it.
+
+- **Fixed: JSON was read differently from one machine to the next, and data could be lost or changed.** luamemo used
+  the `lua-cjson` library where a new enough one was installed, and a bundled one (dkjson) elsewhere. The bundled one
+  read the first value of a text and ignored the rest: `memo import` of a file with two memories on one line stored
+  the first, lost the second and reported no error. lua-cjson could not tell an empty list from an empty object: a
+  memory's metadata `{"refs": []}` was stored as `{"refs": {}}`. Now luamemo has one JSON reader and writer of its own,
+  plain Lua, the same everywhere. It is strict: text after the value, a missing or extra comma, a comment, `NaN` or a
+  broken escape is an error with its place, and an empty list stays a list. A byte order mark at the start of a text, which
+  some Windows programs write and the bundled library skipped, is an error too: save the file without one. A `null` where
+  an embedding or model server's answer should have something is reported as a bad answer. Inside a vector it was stored
+  as 0, so the memory was not found by its meaning; now such a memory is stored without a vector (found by its words
+  only) and the answer warns of it. The same goes for a number written as a text (`"0.12"`, which was accepted) and one
+  too large for a 32-bit float. Whole numbers are written with
+  every digit up to 2^53 (14 digits before). It never read a value differently from lua-cjson in 1.8 million random texts. Against the
+  bundled library it reads 2 to 4 times as fast (numbers of 17 digits 1.3 times) and writes 6 to 30 times as fast;
+  against lua-cjson it reads in 2 to 4 times the time (17 digits: 6 times; 20 memories in 0.1 ms) and writes faster.
+  Metadata that was stored with `{}` for a list stays as it is. `lua-cjson` is no longer used: nothing to do, and it can
+  be uninstalled if nothing else needs it.
+
+- **Fixed (security): some secrets in a memory's metadata were stored in plain text.** What looks like a credential is
+  stored as `[redacted]`, but in metadata only down to 17 objects and lists in one another; a key below that was kept as
+  it was. So was a password that only the name of its field gives away (`{"password": "…"}`), and a key used as a field's
+  name. Now all of it is looked at, by the same rule as a memory's text. And metadata nested about 1,000 deep, or tags
+  given as such an object, were stored, after which every search that found the memory failed. Now metadata may have at
+  most 16 objects and lists in one another and tags must be a list of words: a memory with anything else is refused with
+  the reason, by every tool and `memo import`. `memo org sync` and `memo org adopt` copy such a memory without the field
+  in question and say how many they left out. Memories already stored are not changed: if you kept passwords in metadata
+  fields, replace them (`memory_update`) and keep them in the vault (`memo secret-store NAME`) instead. Do that before
+  you delete a database you copied with `memo org adopt`: in the copy they are `[redacted]`, and the command now says so.
+
+- **Fixed: an embedding server at a bare IP address could not be used for many memories at once.** For each text of a
+  batch luamemo asked the network for the name of the address (`http://192.168.1.20:8080/…`). Where it has none, which
+  is usual at home and in small offices, that took 5 seconds and the text was refused with "DNS failed": `memo import`,
+  writing several memories at once and the code map failed, while saving a single memory worked. Now the address is used
+  as it is. Servers on the same computer and those given by name were not affected. Nothing to do but repeat what failed.
+
+- **Fixed: the `cross_encoder` reranker never worked.** The servers it is for (Hugging Face TEI, Cohere, Jina) number
+  the memories they are sent from 0, luamemo from 1. An answer for all of them was refused, and the search kept its own
+  order without a word; an answer for only some moved the wrong memories up. Now the numbers are converted, and any
+  reranker that fails is reported on stderr (the MCP client's log). If you set `MEMO_RERANK_ADAPTER=cross_encoder`, your searches are reranked
+  from now on. The documentation said that this reranker brings nothing with bge-m3: that came from runs in which every
+  rerank had failed, and is replaced by a new measurement ([RETRIEVAL_TUNING.md](RETRIEVAL_TUNING.md)).
+
+- **Changed: the `cross_encoder` reranker reads 6,000 characters of a memory, not 1,500.** On long memories it often did
+  not see the answer, and with a good embedder it made searches worse than no reranker. Now it makes them clearly better:
+  with EmbeddingGemma 2 the right memory comes first in 77.9 % of 493 questions of the LoCoMo benchmark, 62.9 % without
+  it. Short memories take as long as before, long ones up to three times as long (1.7 s a search on an RTX 2060).
+
+- **Changed: `MEMO_RERANK_ENABLED` is for searches of your memories only.** It also reranked `index_search` and
+  `index_explore` (code, where no gain was measured), every one of `memo tune-weights`' hundreds of searches, and the
+  lookups of `memo sense`.
+
+- **Added: `memo calibrate --reranker URL` checks a rerank server of your own and switches it on.** It asks the server a
+  test question, times it, and switches it on for all your projects only when the answer is right and takes at most 3
+  seconds with long memories; a search then waits at most 10 seconds for it (`MEMO_RERANK_TIMEOUT_MS`, unless you set
+  one: a shorter one is then the check's limit too). It sends `MEMO_RERANK_HEADERS`, the place of a key, only to the
+  server that `MEMO_RERANK_URL` already names. luamemo ships no reranker: the server and its model are third-party
+  software, used at your own risk, and every search of your memories sends it your question and up to 20 of them.
+  Without the flag nothing changes.
+
+- **Changed: `memo calibrate` no longer guesses from a project's folders that its memories are not in English.** A folder
+  named `locales`, `i18n`, `lang` or `translations` made it prefer a TEI server over Ollama for that project. calibrate
+  measures the computer, not the project: say it with `memo calibrate --multilingual` when it is so.
+
+- **Fixed: `memo COMMAND --help` works for every command.** About twenty did not know it: some stopped with an error of
+  the shell, `memo search --help` searched for the word, and `memo secret-delete --help` tried to delete a secret of that
+  name. Each now prints its own usage and does nothing else, with every flag it takes and what the flag does.
+  `memo delete ID` and `memo secret-delete NAME` followed by anything more (`--help`, say) are refused; they deleted.
+
+- **Changed: `memo search` leaves out tier 0, the raw session notes, as its help, the guide and `memory_search` have
+  it.** `--tier-min 0` shows them.
+
+- **Fixed: `memo backup NAME` with a plain file name always failed** ("the copy failed its check"); a path with a `/`
+  worked. `-h` after another flag is refused, by `memo import` too: it is no file's name.
+
+- **Fixed: an https server that does not answer in time is reported as a timeout.** The message said `wantread`.
+
+- **Changed (development): LongMemEval's numbers are not comparable with earlier ones.** The runner stored each session's
+  id as its title, and in this set the ids of the right sessions, and only theirs, begin with `answer_`. Now every title
+  is "Session", and the hash and static baselines were measured again (static, `_s`: the right session first in 71.8 % of
+  the questions, not 72.6 %).
 
 - **Added: the code map keeps itself current.** Nothing used to update it but `memo index update`, so an agent was sent
   to lines a function had left and never shown new code. Now `index_search`, `index_outline`, `index_explore` and
@@ -186,8 +269,8 @@ shared helpers, are development tooling.
   cosine of the full model's, the same golden-set rankings). q8: each row as 8-bit whole numbers times one scale (a
   quarter of the download, 10 MB of memory; vectors within 8·10⁻⁵, the same golden-set scores). Both have the
   full model's same-memory threshold (0.95, measured for each) and the vocabulary in a compact form,
-  `tokenizer.wordpiece`, which takes a fresh process from loading the model to its first vector in about 11 ms instead of 17 with lua-cjson,
-  11–13 instead of 60 without it (the JSON parse was most of the start). An F16 table's values are widened through a table
+  `tokenizer.wordpiece`, which takes a fresh process from loading the model to its first vector in about 8 ms instead of 14
+  (the JSON parse is most of the difference). An F16 table's values are widened through a table
   luamemo builds itself, and an I8 table's scales are checked as bits first: never a float read from the file as a
   float before its bits are known. `memo model install` downloads a listed model from a copy in luamemo's own GitHub releases, checks
   every file against the SHA-256 this install ships, and puts the folder in place by renaming it (never rewriting a
@@ -196,7 +279,7 @@ shared helpers, are development tooling.
   `memo calibrate` picks static after a set-up GGUF model or a running embedding service and before hash, records
   `MEMO_STATIC_MODEL` by name, and — when hash would be the pick — offers to install it, with its size, and asks
   first. Against hash with its new 0.5 / 0.5 blend (below; 95 % paired intervals): golden set of 46 real searches MRR
-  0.821 vs 0.784 (+0.036, −0.047 to +0.119), R@1 73.9 % vs 67.4 %; LongMemEval `_s` R@1 72.6 % vs 55.2 %; LoCoMo
+  0.821 vs 0.784 (+0.036, −0.047 to +0.119), R@1 73.9 % vs 67.4 %; LongMemEval `_s` R@1 71.8 % vs 55.2 %; LoCoMo
   R@10 +1.9 points (0.0 to +3.8); ConvoMem R@1 −0.5 (−2.2 to +1.2); personalization R@1 +2.8 (−13.9 to +19.4) — so
   against the improved hash it narrowly misses the "LoCoMo or ConvoMem clearly better" line of luamemo's gate for a
   default embedder (it passed against the old blend: LoCoMo +2.0, +0.1 to +3.9); calibrate still prefers it to hash,
@@ -293,8 +376,8 @@ shared helpers, are development tooling.
   yet: `eval/nn/sentiment_head.lua` trains and measures a sentiment head with it on public rated data (GoEmotions,
   Apache-2.0; DynaSent, CC BY 4.0) for the signal strength planned for feedback sensing (eval/README.md).
 - **Added: `THIRD_PARTY_NOTICES.md`.** What luamemo ships from others' work — the Unicode table behind its BERT
-  tokenizer (Unicode License v3, via Hugging Face tokenizers, Apache-2.0) and the vendored dkjson (MIT) — with the
-  licences' texts, and what it downloads on request (the listed models, each installed with its own notice; the GGUF
+  tokenizer (Unicode License v3, via Hugging Face tokenizers, Apache-2.0) — with the licences' texts, and what it
+  downloads on request (the listed models, each installed with its own notice; the GGUF
   runtime, llama.cpp, MIT, whose bundle now carries its licence; the benchmark datasets). The test suite's WordPiece
   fixture is luamemo's own: a vocabulary made from its test texts, which takes every tokenizer path at least as often
   as BERT's vocabulary did, checked against Hugging Face's tokenizer running the model's configuration with it. The README's security note now says how model files are checked, and that a

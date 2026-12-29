@@ -411,8 +411,8 @@ truncates at its 2048-token context).
 | | bge-m3 (TEI) | 92.5 | 96.5 | 96.5 | 0.944 | 3.5 % | 2,213 / 2,210 / 2,215 | 553 |
 | MemBench (8,500)² | hash | 42.8 | 73.0 | 83.8 | 0.560 | 16.2 % | 895 / 509 / 2,198 | 224 |
 | | static (potion-base-8M)³ | 51.7 | 81.2 | 89.7 | 0.645 | 10.3 % | 772 / 419 / 1,803 | 193 |
-| LongMemEval `_s` (500)² | hash | 55.2 | 73.6 | 83.4 | 0.638 | 16.6 % | 5,023 / 2,249 / 13,404 | 1,256 |
-| | static (potion-base-8M)³ | 72.6 | 91.0 | 94.4 | 0.810 | 5.6 % | 3,482 / 2,248 / 6,684 | 871 |
+| LongMemEval `_s` (500)⁴ | hash | 55.2 | 73.8 | 83.2 | 0.638 | 16.8 % | 4,959 / 2,237 / 13,350 | 1,240 |
+| | static (potion-base-8M) | 71.8 | 90.8 | 94.8 | 0.806 | 5.2 % | 3,576 / 2,237 / 6,686 | 894 |
 
 ¹ ConvoMem was re-measured on 2026-11-22 with the unreleased code after 0.5.4, in which a question about
 a period that is still running ranks the newest memories first (CHANGELOG `[Unreleased]`). Its sessions carry no dates, so the order they
@@ -423,6 +423,9 @@ below): LoCoMo R@1 +0.4, LongMemEval `_s` R@1 +1.0, MemBench R@1 +0.1; ConvoMem,
 rank every question as before.
 ³ The static embedder (plan Phase 5.4), measured 2026-12-05 with `memo eval run --embedder static:<the model's
 folder>` (its own blend, 0.7 / 0.3). On the code map: R@1 42.5 %, miss 17.5 % (hash 37.5 % and 27.5 % on today's tree).
+⁴ Re-measured on 2026-12-29. The runner stored each session's id as its title, and in this set the ids of the right
+sessions, and only theirs, begin with `answer_`; now every title is "Session". Before: hash 55.2 / 73.6 / 83.4, static
+72.6 / 91.0 / 94.4. Every other LongMemEval number in these documents was measured with the old titles.
 
 ### Other things the agent pays for (0.5.2, 2026-10-23)
 
@@ -510,8 +513,10 @@ store:
 
 - **The embedder is the dominant lever.** `nomic-embed-text` → `bge-m3` adds
   about 15 points of R@5 with no other change.
-- **Same-family cross-encoder reranking adds nothing**: `bge-m3` +
-  `bge-reranker-v2-m3` agree point for point.
+- **A cross-encoder is a clear gain on long memories** when it reads them whole:
+  `bge-reranker-v2-m3` takes LoCoMo's R@1 from 60.0 % to 77.7 % on `bge-m3` (493 questions,
+  [RETRIEVAL_TUNING.md](../RETRIEVAL_TUNING.md)). The "adds nothing" that stood here came
+  from runs in which every rerank had failed.
 - **`noop` reranking hurts a strong embedder** (R@1 −7.5 points on bge-m3) while
   it lifts a weaker one (+12 points R@1 on nomic).
 

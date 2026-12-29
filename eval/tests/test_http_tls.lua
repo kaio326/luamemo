@@ -194,6 +194,14 @@ check("an unreadable MEMO_CA_FILE is named", r:find("MEMO_CA_FILE=" .. D .. "/mi
 r = get(u1, ("MEMO_CA_FILE=%q"):format(D .. "/srv1.ext"))
 check("a MEMO_CA_FILE without a PEM certificate is named (not silently ignored)",
     r:find("holds no PEM certificate", 1, true) ~= nil, r)
+-- Time running out has one name, wherever it runs out: LuaSec's own is "wantread". (s_server -www answers a GET only.)
+r = get(u1, ca1, "local h = require('luamemo.http'); local ask = h.request; h.request = function(u, o) "
+    .. "o.method, o.body, o.timeout_ms = 'POST', '{}', 700; return ask(u, o) end;")
+check("a server that does not answer in time: a timeout, as over http", r:find("http: timeout — https://localhost", 1, true) ~= nil, r)
+local silent = assert(require("socket").bind("127.0.0.1", 0))   -- (takes the connection, never says a word)
+r = get(("https://127.0.0.1:%d/"):format(select(2, silent:getsockname())), ca1)
+silent:close()
+check("… nor in the handshake", r:find("TLS handshake with 127.0.0.1 failed: timeout", 1, true) ~= nil, r)
 end)
 
 os.execute(("rm -rf %q"):format(TMP))

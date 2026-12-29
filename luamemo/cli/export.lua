@@ -25,7 +25,6 @@ function M.run(argv)
         elseif a == "--no-vectors" then vectors = false
         elseif a == "--out" and argv[i + 1] then out_path = argv[i + 1]; i = i + 1
         elseif a == "--db" and argv[i + 1] then db_name = argv[i + 1]; i = i + 1
-        elseif a == "-h" or a == "--help" then io.write(USAGE); os.exit(0)
         else io.stderr:write(USAGE); die("unknown argument: " .. a, 2) end
         i = i + 1
     end

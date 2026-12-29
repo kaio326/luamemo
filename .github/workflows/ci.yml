@@ -17,28 +17,21 @@ permissions:
 
 jobs:
   test:
-    name: tests (${{ matrix.os }}${{ matrix.cjson && ', lua-cjson' || '' }})
+    name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Both JSON backends: the bundled dkjson (lua-cjson is optional) and lua-cjson.
           - os: ubuntu-24.04
             experimental: false
-            cjson: false
-          - os: ubuntu-24.04
-            experimental: false
-            cjson: true
           - os: macos-15   # (arm64; GitHub retired macos-14 on 2026-11-02)
             experimental: true
-            cjson: false
           # arm64 Linux (GCC, glibc; plan 7.7): nnkern's NEON paths and, where the CPU has it, the dot product, each
           # against the pure-Lua twin; new to the suite, so it may fail without blocking, like macOS
           - os: ubuntu-24.04-arm
             experimental: true
-            cjson: false
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8   # v5.0.0 (pinned by commit; Node 24)
         with:
@@ -52,10 +45,6 @@ jobs:
             luajit luarocks libsqlite3-0 libsodium23 lua-socket lua-sec jq git universal-ctags
           git config --global user.email ci@example.invalid
           git config --global user.name CI
-
-      - name: lua-cjson
-        if: matrix.cjson
-        run: sudo apt-get install -y --no-install-recommends lua-cjson
 
       - name: Install (macOS)
         if: runner.os == 'macOS'
@@ -93,7 +82,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f   # v6.0.0 (Node 24)
         with:
-          name: test-logs-${{ matrix.os }}${{ matrix.cjson && '-cjson' || '' }}
+          name: test-logs-${{ matrix.os }}
           path: ${{ runner.temp }}/t/luamemo-tests.*/*.log
           if-no-files-found: ignore
           retention-days: 7

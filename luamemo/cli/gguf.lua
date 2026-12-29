@@ -64,9 +64,6 @@ function M.run(argv)
     local code
     if cmd == "status" then code = status()
     elseif cmd == "install" then code = install()
-    elseif cmd == "-h" or cmd == "--help" then
-        io.write("Usage: memo gguf [status | install]\n")
-        code = 0
     else
         io.stderr:write("memo gguf: unknown command " .. cmd .. " (memo gguf --help)\n")
         code = 2

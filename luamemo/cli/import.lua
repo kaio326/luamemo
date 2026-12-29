@@ -28,8 +28,7 @@ function M.run(argv)
         elseif a == "--scope" and argv[i + 1] then opts.scope = argv[i + 1]; i = i + 1
         elseif a == "--dry-run" then opts.dry_run = true
         elseif a == "--db" and argv[i + 1] then opts.db = argv[i + 1]; i = i + 1
-        elseif a == "-h" or a == "--help" then io.write(USAGE); os.exit(0)
-        elseif a:sub(1, 2) ~= "--" and not path then path = a
+        elseif (a == "-" or a:sub(1, 1) ~= "-") and not path then path = a
         else io.stderr:write(USAGE); die("unknown argument: " .. a, 2) end
         i = i + 1
     end

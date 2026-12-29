@@ -115,8 +115,8 @@ dependencies = {
     -- 5.1, not "luajit": the LuaRocks most systems package runs on Lua 5.1 and could
     -- never provide "luajit" — the rock would not install.
     "lua ~> 5.1",
-    -- lua-cjson is optional (the bundled dkjson is the fallback); luasec only for https
-    -- (a user install, not a dependency); jq is a system tool the memo command needs.
+    -- luasec only for https (a user install, not a dependency); jq is a system tool the
+    -- memo command needs.
     "luasocket >= 3.0",
 }
 

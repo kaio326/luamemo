@@ -30,10 +30,9 @@
 --     --in eval/data/convomem_raw \
 --     --out eval/data/convomem.json
 --
--- The script is intentionally pure Lua (luamemo.json: lua-cjson when installed, else
--- the bundled dkjson) so it can run in the same environment as the bench.
+-- The script is intentionally pure Lua, so it can run in the same environment as the bench.
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 -- ----- args ---------------------------------------------------------
 local in_dir  = "eval/data/convomem_raw"
@@ -111,7 +110,7 @@ for _, fname in ipairs(files) do
         local path = in_dir .. "/" .. fname
         print(string.format("[build] reading %s ...", fname))
         local raw = read_file(path)
-        local cases = cjson.decode(raw)
+        local cases = json.decode(raw)
         if type(cases) ~= "table" then
             error("expected JSON array in " .. fname)
         end
@@ -159,6 +158,6 @@ end
 
 local out_fh, oerr = io.open(out_path, "wb")
 if not out_fh then error("cannot write " .. out_path .. ": " .. tostring(oerr)) end
-out_fh:write(cjson.encode(rows))
+out_fh:write(json.encode(rows))
 out_fh:close()
 print("[build] wrote " .. out_path)

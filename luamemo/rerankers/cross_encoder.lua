@@ -16,6 +16,8 @@
 -- This adapter is opt-in: callers must set `rerank_url` to the
 -- sidecar's `/rerank` URL. There is NO Ollama fallback because
 -- Ollama (as of 0.23.x) does not host cross-encoder reranker models.
+-- luamemo ships and recommends no such server or model: it is the user's own, at their own risk (owner, 2026-12-29;
+-- the house reranker is plan 10.3). `memo calibrate --reranker URL` checks one, times it and switches it on.
 --
 -- Settings (memo config set, or .luamemorc):
 --   MEMO_RERANK_ADAPTER=cross_encoder
@@ -33,12 +35,15 @@ local util  = require("luamemo.util")
 
 local M = {}
 
-local CHUNK_MAX = 1500   -- TEI default max_input_length is 8192 tokens
-local clip      = util.clip
+-- How much of a memory the reranker reads, in characters. At 1,500 it did not see the answer in long memories and made
+-- searches worse than no reranker (LoCoMo: right memory first 62.9 % without, 54.0 % at 1,500, 77.9 % at 6,000;
+-- RETRIEVAL_TUNING.md). calibrate's check times a server with texts of this length (cli/probe.lua).
+M.CHUNK_MAX = 6000
+local clip  = util.clip
 
 local function build_text(h)
     local title = clip(h.title or "", 200)
-    local body  = clip(h.body  or "", CHUNK_MAX)
+    local body  = clip(h.body  or "", M.CHUNK_MAX)
     if title == "" then return body end
     if body  == "" then return title end
     return title .. "\n" .. body
@@ -47,34 +52,22 @@ end
 -- Parse two known response shapes:
 --   1. TEI native:    [{"index":N,"score":F}, ...]
 --   2. Cohere/Jina:   {"results":[{"index":N,"relevance_score":F},...]}
+-- These services count the texts from 0, luamemo.rerank from 1. (Passed on as it came, an answer
+-- with all the texts was refused for its index 0, and any other moved the wrong memories up.)
 local function parse_response(body_text)
     local parsed = json.decode(body_text)
     if type(parsed) ~= "table" then
         return nil, "cross_encoder: response is not JSON"
     end
-    -- Cohere/Jina shape
-    if type(parsed.results) == "table" then
-        local out = {}
-        for _, r in ipairs(parsed.results) do
-            out[#out + 1] = {
-                index = tonumber(r.index),
-                score = tonumber(r.relevance_score or r.score) or 0,
-            }
-        end
-        return out
+    local list = type(parsed.results) == "table" and parsed.results or parsed
+    if #list == 0 then return nil, "cross_encoder: unrecognised response shape" end
+    local out = {}
+    for i, r in ipairs(list) do
+        local index = type(r) == "table" and tonumber(r.index)
+        if not index then return nil, ("cross_encoder: result %d has no index"):format(i) end
+        out[i] = { index = index + 1, score = tonumber(r.relevance_score or r.score) or 0 }
     end
-    -- TEI native: array of {index, score}
-    if parsed[1] and type(parsed[1]) == "table" then
-        local out = {}
-        for _, r in ipairs(parsed) do
-            out[#out + 1] = {
-                index = tonumber(r.index),
-                score = tonumber(r.score) or 0,
-            }
-        end
-        return out
-    end
-    return nil, "cross_encoder: unrecognised response shape"
+    return out
 end
 
 function M.rerank(query, hits, cfg)
@@ -94,6 +87,7 @@ function M.rerank(query, hits, cfg)
         texts      = texts,              -- TEI key
         documents  = texts,              -- Cohere/Jina key (server ignores extras)
         raw_scores = false,
+        truncate   = true,               -- TEI: a text over the model's own limit is cut, not the whole call refused
     })
 
     local secrets = require("luamemo.secrets")

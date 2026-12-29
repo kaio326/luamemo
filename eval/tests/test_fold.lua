@@ -2295,7 +2295,7 @@ section("the fold record in one place: edit_sets, a forged tier, a metadata patc
         db.run("UPDATE lm_memories SET consolidated_at = ? WHERE id = ?", util.now_us(), id)
         assert(fold.archive({ id }, "observation", nil) == 1)
     end
-    -- (the stamps as the row holds them: integers of microseconds, which a round trip through a Lua number and JSON rounds)
+    -- (the stamps as the row holds them: integers of microseconds)
     local STAMPS = "SELECT typeof(json_extract(metadata, '$.lm_fold.folded_at')) || ' ' || json_extract(metadata, '$.lm_fold.folded_at') || ' ' || "
         .. "json_extract(metadata, '$.lm_fold.review_at') FROM lm_memories WHERE id = ?"
     local stamps_before = db.value(STAMPS, mp1)

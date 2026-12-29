@@ -242,6 +242,22 @@ check("embedder not answering / wrong size → copied without a vector (memo ree
     r5 and r5.unembedded)
 local r6 = adopt.run(src, newdb("wrong", 256), { embed = function(t) return hash.embed(t, { embed_dim = 384 }) end })
 check("… a vector of the wrong size is never written", r6 and r6.unembedded == 3, r6 and r6.unembedded)
+-- A row from before the store's limits: they were not applied, and a key far down in it was copied in plain text.
+local json = require("luamemo.json")
+local old, gh = newdb("old"), "ghp_" .. ("a1B2"):rep(9)
+seed(old, "repo:old")
+with(old, function(c)
+    assert(c.run("UPDATE lm_memories SET tags = ?, metadata = ? WHERE title = 'api port'", '{"a":{"b":"c"}}',
+        '{"port":8080,"auth":{"note":"' .. gh .. '"},"deep":' .. ('{"a":'):rep(20) .. '"' .. gh .. '"' .. ("}"):rep(20) .. "}"))
+end)
+local fromold = newdb("fromold")
+local r7 = adopt.run(old, fromold)
+local got = q(fromold, "SELECT tags, metadata FROM lm_memories WHERE title = 'api port'")[1] or {}
+local md = type(got.metadata) == "table" and got.metadata or json.decode(got.metadata or "{}") or {}
+check("adopt keeps of a memory what the store keeps: scrubbed, without what is too deep, and counts that",
+    r7 and r7.memories == 3 and r7.left_out == 2 and md.port == 8080 and md.deep == nil
+    and (md.auth or {}).note == "[redacted]" and json.encode(got.tags):find('"a"', 1, true) == nil,
+    json.encode({ r7, got }))
 end)
 
 -- ---------------------------------------------------------------------------
@@ -291,8 +307,11 @@ check("… and names the database it now uses", o2:find(A, 1, true) ~= nil, o2)
 local o3 = org(pc, "link --scope repo:c")
 check("a project with its own memories is offered adopt (not switched)", o3:find("LINK=adopt 3", 1, true)
     and rcv(slurp(pc .. "/.luamemorc"), "MEMO_DB") == C, o3)
+q(C, "UPDATE lm_memories SET metadata = ? WHERE title = 'api port' RETURNING id", ('{"a":'):rep(17) .. "1" .. ("}"):rep(17))
 local o4, c4 = org(pc, "adopt --scope repo:c")
 local rcc = slurp(pc .. "/.luamemorc") or ""
+check("memo org adopt says what it left out, and that passwords in metadata are not in the copy",
+    o4:find("left out: *1 ") ~= nil and o4:find("only in the old database", 1, true) ~= nil, o4)
 check("memo org adopt copies + switches", c4 == 0 and o4:find("copied", 1, true)
     and rcv(rcc, "MEMO_DB") == A and count(A, " WHERE scope = 'repo:c'") == 2, o4)
 check("… re-embedding with the org database's embedder (256 → 384), and switches the embedder",

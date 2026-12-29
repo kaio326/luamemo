@@ -9,7 +9,7 @@
 --   W.raw(header, data)  a header string written as is (a hostile file: anything), its length before it as 8 bytes
 --                        little-endian, data after it → the file's bytes
 
-local quoted = require("luamemo.vendor.dkjson").quotestring
+local json = require("luamemo.json")
 
 local W = {}
 
@@ -21,13 +21,7 @@ end
 
 function W.bytes(tensors, metadata)
     local parts, offset, data = {}, 0, {}
-    if metadata then
-        local names, entries = {}, {}
-        for name in pairs(metadata) do names[#names + 1] = name end
-        table.sort(names)
-        for i, name in ipairs(names) do entries[i] = quoted(name) .. ":" .. quoted(metadata[name]) end
-        parts[1] = '"__metadata__":{' .. table.concat(entries, ",") .. "}"
-    end
+    if metadata then parts[1] = '"__metadata__":' .. json.encode(metadata, true) end
     for _, x in ipairs(tensors) do
         parts[#parts + 1] = ('"%s":{"dtype":"%s","shape":[%s],"data_offsets":[%d,%d]}'):format(x.name, x.dtype,
             table.concat(x.shape, ","), offset, offset + #x.bytes)

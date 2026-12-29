@@ -7,7 +7,7 @@
 --     default output: eval/data/longmemeval_synthetic.json
 
 local function run_make_synthetic(out_path)
-    local cjson = require("luamemo.json")
+    local json = require("luamemo.json")
 
     local function turn(role, content) return { role = role, content = content } end
 
@@ -435,7 +435,7 @@ local function run_make_synthetic(out_path)
     local dir = out_path:match("(.*)/") or "."
     os.execute(("mkdir -p '%s'"):format(dir:gsub("'", "'\\''")))
     local fh = assert(io.open(out_path, "wb"))
-    fh:write(cjson.encode(rows))
+    fh:write(json.encode(rows))
     fh:close()
     print(("wrote %s (%d questions across %d clusters)")
         :format(out_path, #rows, #CLUSTERS))

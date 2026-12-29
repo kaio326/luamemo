@@ -28,7 +28,7 @@ embedder.
 
 | Field | Range | Default | Notes |
 |---|---|---|---|
-| `importance` | 0–10 | 1.0 | Breaks near-ties (at most +10 %). It also sets the tier: `< 0.3` → 0 (ephemeral; `memory_search` and `memory_recent` hide it by default, `memo search` shows it unless you pass `--tier-min 1`), `< 5` → 1, `< 9` → 2, `≥ 9` → 3 (core) |
+| `importance` | 0–10 | 1.0 | Breaks near-ties (at most +10 %). It also sets the tier: `< 0.3` → 0 (ephemeral; `memory_search`, `memory_recent` and `memo search` hide it unless you ask with `tier_min: 0` / `--tier-min 0`), `< 5` → 1, `< 9` → 2, `≥ 9` → 3 (core) |
 | `decay_rate` | 0–1 per day | 0.0 | Exponential decay; 0 turns it off |
 
 `days_since_updated` counts from `updated_at`, so editing a memory restarts its

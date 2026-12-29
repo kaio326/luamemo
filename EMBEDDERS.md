@@ -82,8 +82,7 @@ rather than downloading another, and a model the project names is kept. `memo mo
 the free memory only (q8 under 1 GiB, f16 otherwise): unlike calibrate, it does not look at what is installed or
 set. The same-memory threshold is 0.95 for both, measured as for the full-precision model.
 Both start sooner than the full-precision model: reading `tokenizer.wordpiece` instead of parsing `tokenizer.json`
-takes a fresh process from loading the model to its first vector in about 11 ms instead of 17 with lua-cjson, and
-11–13 ms instead of 60 without it. The full-precision **potion-base-8M** stays listed (a project that names it keeps it) and is never
+takes a fresh process from loading the model to its first vector in about 8 ms instead of 14. The full-precision **potion-base-8M** stays listed (a project that names it keeps it) and is never
 picked. The three are separate embedding spaces, so moving from one to another is a `memo reembed --all`, like any
 change of model.
 
@@ -109,7 +108,7 @@ Measured against hash with its own blend (0.5 / 0.5 since plan Phase 5.6; 95 % p
 |---|---|---|---|
 | Golden set, 46 real searches: MRR | 0.784 | 0.821 | +0.036 (−0.047 to +0.119) |
 | Golden set: R@1 | 67.4 % | 73.9 % | +6.5 (−6.5 to +21.7) |
-| LongMemEval `_s` (500): R@1 | 55.2 % | 72.6 % | |
+| LongMemEval `_s` (500): R@1 | 55.2 % | 71.8 % | |
 | LoCoMo (1,986 questions): R@10 | 82.6 % | 84.5 % | +1.9 (0.0 to +3.8) |
 | ConvoMem (2,478): R@1 | 82.9 % | 82.4 % | −0.5 (−2.2 to +1.2) |
 | Personalization (36): R@1 | 58.3 % | 61.1 % | +2.8 (−13.9 to +19.4) |
@@ -335,6 +334,11 @@ model it picks):
 `memo doctor` counts the truncated memories (and exits non-zero above 10 %);
 `MEMO_CORPUS_HEALTH_CHECK=true` prints its warning at startup. Many truncated
 memories mean the model's context is too small for what you store.
+
+A memory is also stored without a vector, and counted there, when the server's answer
+for it has a value that is no usable number (some send null for NaN). The write says
+"the server's vector has no usable number". Repair or change the server, then
+`memo reembed --all` gives these memories their vectors.
 
 ---
 

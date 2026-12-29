@@ -16,7 +16,7 @@ package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package
 require("eval.tests._isolated")   -- (only through eval/tests/run.lua: never the real settings or data)
 
 local locomo = require("locomo")
-local cjson  = require("luamemo.json")
+local json  = require("luamemo.json")
 
 -- Tracked fixture (eval/data/ is gitignored — a fresh clone would not have it).
 local FIXTURE = "eval/fixtures/locomo_tiny.json"
@@ -111,7 +111,7 @@ assert(rc == 0 or rc == true, "locomo_run.lua exit non-zero")
 local fh = assert(io.open(OUT, "rb"), "smoke output not written: " .. OUT)
 local raw = fh:read("*a"); fh:close()
 os.remove(OUT)
-local report = assert(cjson.decode(raw), "smoke output malformed JSON")
+local report = assert(json.decode(raw), "smoke output malformed JSON")
 assert(report.overall and report.overall.n_questions == 4,
     "expected 4 QA pairs across the fixture, got "
     .. tostring(report.overall and report.overall.n_questions))

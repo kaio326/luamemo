@@ -67,6 +67,15 @@ check("backup PATH; an existing file is not replaced without --force", c1 == 0 a
     and o2:find("exists", 1, true) ~= nil, o1 .. o2)
 local o3, c3 = memo(env, ("backup %q --force"):format(target))
 check("… and is with --force", c3 == 0, o3)
+local here = TMP .. "/here"
+os.execute(("mkdir -p %q"):format(here))
+local full = env .. " MEMO_EMBEDDER=hash MEMO_LUA=" .. lua_bin
+local o3b, c3b = H.memo_in(full, here, "backup mine.db")
+check("backup NAME: a file of that name where we are", c3b == 0 and mode(here .. "/mine.db") == "600", o3b)
+local o3c, c3c = H.memo_in(full, here, "backup --force -h")
+local o3d, c3d = H.memo_in(full, here, "import --dry-run -h")
+check("-h after another flag is no file's name, for backup and import", c3c == 2 and c3d == 2
+    and sh(("ls %q"):format(here)) == "mine.db", o3c .. o3d)
 local o4, c4 = memo(env, ("backup %q --force"):format(MAIN))
 os.execute(("ln -s %q %q"):format(MAIN, TMP .. "/alias.db"))
 local o5, c5 = memo(env, ("backup %q --force"):format(TMP .. "/alias.db"))
@@ -175,6 +184,18 @@ check("--scope for a line without one; created_at as seconds or ISO", db.value("
 local s = transfer.import(lines_of(file), { scope = "repo:gen", dedup = "skip" })
 check("dedup skip: the same lines again are skipped as duplicates", s.memories == 0 and s.skipped == 4
     and tonumber(db.value("SELECT count(*) FROM lm_memories")) == 4, json.encode(s))
+-- Tags given as an object passed for a list; one with about 1,000 levels then broke every search that found the memory.
+local obj = transfer.import(lines_of({
+    '{"scope": "repo:tags", "title": "f", "body": "an object", "tags": {"a": "b"}}',
+    '{"scope": "repo:tags", "title": "g", "body": "objects in one another", "tags": ' .. ('{"a":'):rep(998) .. "1"
+        .. ("}"):rep(998) .. "}",
+    '{"scope": "repo:tags", "title": "h", "body": "a list", "tags": ["a", 2]}',
+    '{"scope": "repo:tags", "title": "i", "body": "a list in the list", "tags": ["a", ["b"]]}',
+}), {})
+check("tags that are no list of words are refused by line, the others go in", obj.memories == 1 and obj.error_count == 3
+    and table.concat(obj.errors, " "):find("line 1: .*list of words.*line 2: .*list of words.*line 4: .*list of words") ~= nil,
+    json.encode(obj))
+db.run("DELETE FROM lm_memories WHERE scope = 'repo:tags'")
 -- Lines as Postgres' row_to_json prints an older luamemo's rows (the upgrade recipe in the
 -- README): no header; a fact names its memory by the old id.
 use(H.create_db("tr_pg"))
@@ -210,6 +231,17 @@ check("CLI: a failed line → exit 1, the line named, the good one in", code == 
     and out:find("added:     1 memories", 1, true) ~= nil, out)
 local o2, c2 = memo("", ("import --db %q -"):format(GEN) .. " </dev/null")
 check("CLI: reads stdin with -", c2 == 0 and o2:find("added:     0 memories", 1, true) ~= nil, o2)
+-- (the first was stored, the second lost, and nothing said so)
+fh = assert(io.open(path, "w")); fh:write('{"scope": "repo:two", "title": "one", "body": "first on the line"}'
+    .. '{"scope": "repo:two", "title": "two", "body": "second on the line"}\n'
+    .. '{"scope": "repo:two", "title": "three", "body": "on its own line", "metadata": {"refs": [], "opts": {}}}\n'); fh:close()
+local o4, c4 = memo("", ("import %q --db %q"):format(path, GEN))
+check("CLI: two memories on one line → an error that names the line, neither stored in silence", c4 == 1
+    and o4:find("line 1:", 1, true) ~= nil and o4:find("added:     1 memories", 1, true) ~= nil, o4)
+local lists = tostring(db.value("SELECT metadata || '' AS stored FROM lm_memories WHERE scope = 'repo:two'"))
+check("… and an empty list in the metadata is stored as a list, an empty object as an object",
+    lists:find('"refs":[]', 1, true) ~= nil and lists:find('"opts":{}', 1, true) ~= nil, lists)
+db.run("DELETE FROM lm_memories WHERE scope = 'repo:two'")
 local xp = TMP .. "/x.jsonl"
 local xf = assert(io.open(xp, "w")); xf:close()
 os.execute(("chmod 644 %q"):format(xp))
@@ -250,6 +282,15 @@ use(DIM, 256, { role = "dev", org_url = "http://127.0.0.1:1", org_fingerprint = 
 local id, act = store.replica_upsert("org:dim", { id = 1, title = "org", body = "replica row", tier = 2,
     updated_us = "1700000000000001" }, nil, cap, { force = true })
 check("the replica re-syncs at the new size although the database holds the old one", id ~= nil, act)
+local deep_id, _, left_out = store.replica_upsert("org:dim", { id = 2, title = "deep", body = "replica row",
+    metadata = json.decode(('{"a":'):rep(17) .. "1" .. ("}"):rep(17)), updated_us = "1700000000000002" }, nil, cap)
+check("a replica's metadata has the same bound as a memory's own: the row is kept, what is too deep left out",
+    deep_id ~= nil and left_out == 1
+    and db.value("SELECT json_extract(metadata, '$.a') IS NULL FROM lm_memories WHERE id = ?", deep_id) == 1, left_out)
+local bare, bare_why = H.with(require("luamemo.embed"), "embed", function() return nil, "a null", false, "no_vector" end,
+    store.replica_upsert, "org:dim", { id = 3, title = "no vector", body = "replica row", updated_us = "1700000000000003" }, nil, cap)
+check("a row the embedder has no vector for is kept without one (it stopped every sync)", bare ~= nil
+    and db.value("SELECT embedding IS NULL FROM lm_memories WHERE id = ?", bare) == 1, bare_why)
 check("… and then the database moves to it", store.finish_switch(256) == true and dim() == 256
     and tonumber(db.value("SELECT count(*) FROM lm_memories WHERE length(embedding) != 1024")) == 0, dim())
 check("writes at the new size work again", store.write({ scope = "repo:one", title = "new", body = "after" }) ~= nil)

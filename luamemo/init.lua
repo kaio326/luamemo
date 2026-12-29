@@ -171,8 +171,10 @@ function M.corpus_health_check()
         local ratio = stats.truncated / stats.rows
         if ratio >= 0.01 then
             local msg = ("luamemo: %d/%d rows (%.1f%%) were truncated " ..
-                "before embedding. Consider switching to a larger-context " ..
-                "embedder (run `memo calibrate`) or lowering MEMO_EMBED_MAX_CHARS.")
+                "before embedding, or stored without a vector. Most often they are too " ..
+                "long for the embedder: switch to a larger-context one (run `memo calibrate`) " ..
+                "or lower MEMO_EMBED_MAX_CHARS. If its server answered with unusable vectors " ..
+                "(the write said so): repair it, then `memo reembed --all`.")
                 :format(stats.truncated, stats.rows, ratio * 100)
             table.insert(stats.warnings, msg)
         end

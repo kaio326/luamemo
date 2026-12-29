@@ -23,7 +23,6 @@ local T = H.new("fields")
 local check, section, same = T.check, T.section, H.same
 local fields = require("luamemo.fields")
 local json = require("luamemo.json")
-local dkjson = require("luamemo.vendor.dkjson")
 local util = require("luamemo.util")
 local NT = require("eval.nn.nn_test")
 
@@ -640,9 +639,13 @@ local BITS = { '"', '\\', '\\"', '", "body": "', '",\n"body" : "', '", "body": [
                '\\udfff', '0041', '\0', '\1', '\xC3', '\xA9', '\xE2\x82\xAC', '\xF0\x9F', '\xFF', '\t', '`', '```' }
 
 section("what is written is JSON, and says what the model wrote", function()
+    local db = assert(require("luamemo.native.sqlite").open(":memory:"))
+    local function by_sqlite(object)   -- a second reader: the object's two strings, nil when it is no JSON
+        return db:first("SELECT json_extract(?1, '$.title') AS title, json_extract(?1, '$.body') AS body WHERE json_valid(?1)", { object })
+    end
     local function body(raw)   -- what the body reads as, with both readers
         local _, _, _, object = read('T", "body": "' .. raw .. '" }\n')
-        local a, b = json.decode(object), dkjson.decode(object)
+        local a, b = json.decode(object), by_sqlite(object)
         return a and b and a.body == b.body and a.body or json.encode({ a or "no", b or "no" })
     end
     for _, c in ipairs({
@@ -672,7 +675,7 @@ section("what is written is JSON, and says what the model wrote", function()
         for _ = 1, rng(14) do t[#t + 1] = BITS[rng(#BITS)] end
         local text, n = table.concat(t), 0
         local v, whole, complete, object = read(text)
-        local a, b = json.decode(object), dkjson.decode(object)
+        local a, b = json.decode(object), by_sqlite(object)
         if type(a) == "table" then for _ in pairs(a) do n = n + 1 end end
         if n ~= 2 or type(a.title) ~= "string" or type(a.body) ~= "string" or not same(a, b) or not same(a, v)
             or util.fix_utf8(a.title .. a.body) ~= a.title .. a.body then bad = bad or text end
@@ -699,11 +702,11 @@ section("what is written is JSON, and says what the model wrote", function()
         end
         for _ = 1, rng(6) - 1 do after[#after + 1] = BITS[rng(#BITS)] end
         local layout = ({ '%s, "body": %s }\n', '%s,\n  "body": %s\n}\n', '%s,"body":%s} \t\n', '%s, "body": %s, "a-b c" :' })[i % 4 + 1]
-        local title, text_of_body = tostring(dkjson.encode(v.title)):sub(2), tostring(dkjson.encode(v.body))
+        local title, text_of_body = json.encode(v.title):sub(2), json.encode(v.body)
         local text = layout:format(title, text_of_body)
         local got, whole, complete = read(text .. table.concat(after))
         if not (whole and complete and same(got, v)) or complete_after(text .. table.concat(after)) ~= #text then lost = lost or json.encode(v) end
-        local other = tostring(dkjson.encode({ a = v.body, b = { v.title, 5, true }, c = {}, d = { body = v.title, n = -1.5e300 } })):sub(2, -2)
+        local other = json.encode({ a = v.body, b = { v.title, 5, true }, c = {}, d = { body = v.title, n = -1.5e300 } }):sub(2, -2)
         got, whole = read(('%s, %s, "body": %s }\n'):format(title, other, text_of_body))
         if not (whole and same(got, v)) then moved = moved or json.encode(v) end
     end

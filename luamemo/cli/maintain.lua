@@ -100,7 +100,6 @@ function M.run(argv)
         elseif a == "--summarize" then what.summarize = true; any = true; i = i + 1
         elseif a == "--review" then what.review = true; any = true; i = i + 1
         elseif a == "--learn" then what.learn = true; any = true; i = i + 1
-        elseif a == "-h" or a == "--help" then io.write(USAGE); return
         else usage() end
     end
     if not any then what = nil end

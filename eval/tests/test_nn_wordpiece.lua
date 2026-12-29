@@ -249,12 +249,8 @@ section("a limit, added tokens in bulk, and the normalization cache", function()
     check("4x the added tokens: under 8x the time (a rescan per match would be 16x)", big < 8 * math.max(small, 1e-3),
         ("%.3f s vs %.3f s"):format(small, big))
     -- the normalization cache: tens of thousands of distinct code points never grow it past 0x10000
-    local function utf8(cp)
-        return string.char(0xF0 + math.floor(cp / 0x40000), 0x80 + math.floor(cp / 0x1000) % 0x40,
-            0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
-    end
     local parts = {}
-    for cp = 0x20000, 0x20000 + 0x11000 do parts[#parts + 1] = utf8(cp) end   -- (69,633 distinct, 4 bytes each)
+    for cp = 0x20000, 0x20000 + 0x11000 do parts[#parts + 1] = util.utf8_char(cp) end  -- (69,633 distinct, 4 bytes each)
     tok:tokens(table.concat(parts, " "))
     local n = wordpiece._norm_count()
     check("69,633 distinct code points: the cache holds at most 0x10000 (it starts over)", n > 0 and n <= 0x10000, n)

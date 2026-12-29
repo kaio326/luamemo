@@ -185,7 +185,7 @@ local function _close_enough(entry, need) return entry ~= nil and entry.sim >= n
 
 -- A cluster's memories as `process` read them (id and updated_at): the condition "still as they were read" and its two
 -- parameters, ONE each whatever the cluster's size (a cluster has no limit; a bound variable per memory stops at LuaJIT's
--- unpack, near 8,000). The stamps are text: json.encode rounds an integer of microseconds.
+-- unpack, near 8,000). An id and its stamp are one text, so that a memory matches only its own stamp.
 local STILL_AS_READ = "id IN (SELECT value FROM json_each(?)) AND printf('%d:%d', id, updated_at) IN (SELECT value FROM json_each(?))"
 local function _as_read(cluster)
     local ids, stamps = {}, {}

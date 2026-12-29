@@ -29,7 +29,7 @@
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package.path
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 -- --- arg parsing ---------------------------------------------------------
 local args = {
@@ -243,7 +243,7 @@ for ri, r in ipairs(rows) do
             local rank
             for sri, sr in ipairs(sresults) do
                 local meta = sr.metadata
-                if type(meta) == "string" then meta = cjson.decode(meta) or {} end
+                if type(meta) == "string" then meta = json.decode(meta) or {} end
                 local sid = meta and meta.session_id
                 if sid and gold[sid] then rank = sri; break end
             end
@@ -319,6 +319,6 @@ for _, k in ipairs(cats_sorted) do print_row(k, report.by_category[k]) end
 
 os.execute("mkdir -p " .. (args.out:match("(.*)/") or "."))
 local ofh = assert(io.open(args.out, "wb"))
-ofh:write(cjson.encode(report))
+ofh:write(json.encode(report))
 ofh:close()
 print("\nwrote " .. args.out)

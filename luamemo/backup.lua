@@ -99,7 +99,8 @@ end
 
 -- What a database file holds: its integrity verdict and its memories and secrets → verdict, memories, secrets | nil, why.
 local function inspect(path)
-    local b = db.open(path, { readonly = true })
+    -- (db.open takes a bare name for a database in the data directory: this is a file, wherever we are)
+    local b = db.open(path:find("/", 1, true) and path or "./" .. path, { readonly = true })
     if not b then return nil, "not a database luamemo can open" end
     local verdict, verr = value_of(b, "PRAGMA integrity_check")
     local n, nerr = count_memories(b)

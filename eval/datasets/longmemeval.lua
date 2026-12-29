@@ -21,13 +21,12 @@
 --   }
 --
 -- `haystack_session_ids[i]` and `haystack_sessions[i]` are parallel arrays.
--- `to_memories()` zips them into `(session_id, turns)` pairs.
 --
 -- License: Apache-2.0 (Lin et al., 2024). Public dataset; download with:
 --   curl -sL -o eval/data/longmemeval_oracle.json \
 --     https://huggingface.co/datasets/xiaowu0162/longmemeval/resolve/main/longmemeval_oracle
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 local M = {}
 
@@ -40,7 +39,7 @@ function M.load(path)
     if not fh then error("longmemeval: cannot open " .. path .. ": " .. ferr) end
     local raw = fh:read("*a")
     fh:close()
-    local rows, jerr = cjson.decode(raw)
+    local rows, jerr = json.decode(raw)
     if not rows then error("longmemeval: invalid JSON in " .. path .. ": " .. tostring(jerr)) end
     if type(rows) ~= "table" then
         error("longmemeval: expected JSON array, got " .. type(rows))
@@ -156,25 +155,9 @@ function M.parse_session_date(s)
     })
 end
 
---- Flatten the dataset into a list of session-memory records ready to write
---- via store.write. One memory per (question_id, session_id) pair so each
---- question's haystack stays scoped.
-function M.to_memories(rows, opts)
-    opts = opts or {}
-    local out = {}
-    for _, q in ipairs(rows) do
-        local scope = "longmemeval:" .. tostring(q.question_id)
-        for sid, turns in M.iter_sessions(q) do
-            out[#out + 1] = {
-                scope    = scope,
-                kind     = "session",
-                title    = sid,
-                body     = M.session_to_body(turns),
-                metadata = { session_id = sid, question_id = q.question_id },
-            }
-        end
-    end
-    return out
-end
+--- The title of every stored session. Not its id: the search and the rerankers read titles, and in
+--- this set the ids of the right sessions, and only theirs, begin with "answer_" (in the generated
+--- one, those of the wrong ones hold "decoy"). The id is in the metadata.
+M.SESSION_TITLE = "Session"
 
 return M

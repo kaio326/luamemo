@@ -17,7 +17,11 @@ local H = require("eval.tests._harness")
 local T = H.new("Index refresh")
 local check, section = T.check, T.section
 
-H.setup()
+-- The time a read may take to bring the map up to date, where that is not what is tested: a busy machine needs more than
+-- the setting's 2 s, and the answer would then carry a note.
+local AMPLE_MS = 60000
+local function setup(extra) H.setup(extra, { index_refresh_budget_ms = AMPLE_MS }) end
+setup()
 local index = require("luamemo").index
 local db, embed, util = require("luamemo.db"), require("luamemo.embed"), require("luamemo.util")
 local socket = require("socket")
@@ -52,7 +56,8 @@ end
 
 local LUA = H.lua_bin()
 local function env(extra)
-    return ("MEMO_SCOPE=repo:fresh MEMO_EMBEDDER=hash MEMO_LUA=%q %s"):format(LUA, extra or "")
+    return ("MEMO_SCOPE=repo:fresh MEMO_EMBEDDER=hash MEMO_INDEX_REFRESH_BUDGET_MS=%d MEMO_LUA=%q %s"):format(AMPLE_MS, LUA,
+        extra or "")
 end
 local function server(extra, opts)
     opts = opts or {}
@@ -93,6 +98,9 @@ section("B. past the budget the rest is done in the background", function()
     project("budget", { ["a.lua"] = fn_file("alpha") })
     assert(index.ingest(root, { scope = SCOPE }))
     for i = 1, 5 do put(("many%d.lua"):format(i), fn_file("name" .. i)) end
+    -- (a file written under 2 s ago counts as changed until it has been compared again, so each search below would start
+    -- one more process, and on a busy machine the last of them ran after later.lua was written: 12 started, not one)
+    os.execute("sleep 2.1")
     local s = server("MEMO_NO_MAINTENANCE= MEMO_INDEX_REFRESH_BUDGET_MS=0")
     local out = s.text("index_search", { query = "name3" })
     check("the answer says how many files are still out of date, and that they are being indexed",
@@ -323,7 +331,7 @@ section("D. refreshed as it was made, or not at all", function()
     assert(index.update(root, { scope = SCOPE }))
     check("an update that found nothing to do counts as one", has(index.currency({ scope = SCOPE }), "last updated " .. os.date("%Y-")),
         index.currency({ scope = SCOPE }))
-    H.setup({ index_refresh = true })
+    setup({ index_refresh = true })
 
     index.invalidate(SCOPE)
     assert(index.ingest(root, { scope = SCOPE, select_files = function(files) return { files[1] } end }))
@@ -435,14 +443,14 @@ section("F. the budget", function()
     note = refresh()
     check("deleted files count in the budget too", left(note, 3, "left for the next search")
         and rows("AND title = 'gone1.lua'") == 1, note)
-    H.setup({ index_refresh_budget_ms = 2000 })
+    setup()
     check("… and go at the next read", refresh() == nil and rows("AND title LIKE 'gone%'") == 0)
     put("z.lua", "-- moved\n" .. fn_file("asked_for"))
     H.setup({ index_refresh_budget_ms = 0 })
     note = refresh()
     check("… and so do files that need no embedding", left(note, 1, "left for the next search")
         and rows("AND title = 'z.asked_for' AND json_extract(metadata, '$.line') = 2") == 1, note)
-    H.setup({ index_refresh_budget_ms = 2000 })
+    setup()
     assert(refresh() == nil)
 
     -- an embedder that takes the connection and never answers
@@ -469,7 +477,7 @@ section("F. the budget", function()
     end, refresh)
     check("… and no request may take longer than what is left of it", #timeouts > 0 and math.max(unpack(timeouts)) <= 700,
         table.concat(timeouts, " "))
-    H.setup({ embedder_local = "hash", index_refresh_budget_ms = 2000 })
+    setup({ embedder_local = "hash" })
     embed.configure(lm.config)
 
     note = H.with(embed, "embed", function() return nil, "the embedder is down" end, refresh)
@@ -522,7 +530,7 @@ end)
 
 -- ---------------------------------------------------------------------------
 section("H. a read of a map whose files are at rest", function()
-    H.setup()
+    setup()
     project("rest", { ["a.lua"] = 'local b = require("b")\n' .. fn_file("alpha"), ["c.lua"] = fn_file("gamma"),
                       ["blob.bin"] = ("\1\2\3\4"):rep(100) })
     assert(index.update(root, { scope = SCOPE }))

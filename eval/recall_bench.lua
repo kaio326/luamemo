@@ -42,7 +42,7 @@
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package.path
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 -- --- arg parsing ---------------------------------------------------------
 local args = {
@@ -99,13 +99,15 @@ args.out = args.out or ("eval/results/recall_" .. args.embedder .. ".json")
 -- (luamemo/temporal.lua, store._search_temporal), so bk1 ranks 2nd on every
 -- date: the bench writes its sessions in id order within one second, and only
 -- sess_bk1_sib_bk2 is written after the gold one.
+-- 2026-12-29: the sessions' titles were their ids, which tell right from wrong
+-- (longmemeval.SESSION_TITLE); R@1 was 0.636364, R@5 0.878788, MRR 0.747401.
 local CI_BASELINE = {
     n_questions    = 33,
-    ["recall@1"]   = 0.63636363636364,
-    ["recall@5"]   = 0.87878787878788,
+    ["recall@1"]   = 0.60606060606061,
+    ["recall@5"]   = 0.90909090909091,
     ["recall@10"]  = 0.96969696969697,
     ["recall@20"]  = 1.0,
-    mrr            = 0.74740074740075,   -- (2026-12-05: hash's blend became 0.5 / 0.5, plan 5.6; was 0.74782162282162)
+    mrr            = 0.73111888111888,
     median_rank    = 1,
     tail_misses    = 0,
 }
@@ -169,7 +171,7 @@ end
 local function gold_rank(results, gold_set)
     for ri, r in ipairs(results) do
         local meta = r.metadata
-        if type(meta) == "string" then meta = cjson.decode(meta) or {} end
+        if type(meta) == "string" then meta = json.decode(meta) or {} end
         local sid = meta and meta.session_id
         if sid and gold_set[sid] then return ri end
     end
@@ -232,7 +234,7 @@ for qi, q in ipairs(rows) do
         local _, werr = memory.write({
             scope    = scope,
             kind     = "session",
-            title    = sid,
+            title    = longmemev.SESSION_TITLE,
             body     = longmemev.session_to_body(turns),
             metadata = { session_id = sid },
         })
@@ -390,7 +392,7 @@ end
 
 os.execute("mkdir -p " .. (args.out:match("(.*)/") or "."))
 local fh = assert(io.open(args.out, "wb"))
-fh:write(cjson.encode(report))
+fh:write(json.encode(report))
 fh:close()
 print("\nwrote " .. args.out)
 

@@ -28,7 +28,6 @@ local W = require("eval.nn.gguf_write")
 local corpus = require("eval.nn.bpe_corpus")
 local pins = require("eval.nn.pins")
 local q = require("luamemo.util").shell_quote
-local quoted = require("luamemo.vendor.dkjson").quotestring
 
 local args = pins.args("luajit eval/nn/gen_bpe_fixture.lua --llama-ref PATH --unicode-check PATH [--check-only]",
     { "--llama-ref", "--unicode-check" })
@@ -140,21 +139,15 @@ local h = pins.h16
 local exp = { ("# %d texts: sha256[:16] of llama.cpp's ids (add 0, special 0), ids (add 1, special 1), "
                .. "pre-tokenizer pieces (hex, space-separated)"):format(#texts) }
 for i = 1, #texts do exp[#exp + 1] = h(ids0[i]) .. " " .. h(ids1[i]) .. " " .. h(pieces[i]) end
--- vocab.json written in a fixed layout (luamemo.json's two backends order keys and escape "/" differently, and
--- --check-only compares bytes)
-local function jlist(list, enc)
-    local o = {}
-    for i, v in ipairs(list) do o[i] = enc(v) end
-    return "[" .. table.concat(o, ", ") .. "]"
-end
+-- (vocab.json: a line for each part, so a diff says what changed)
 local vocab_json = table.concat({
     "{",
-    '  "note": ' .. quoted(vocab.note) .. ",",
+    '  "note": ' .. json.encode(vocab.note) .. ",",
     '  "bos_token_id": ' .. vocab.bos_token_id .. ', "eos_token_id": ' .. vocab.eos_token_id .. ",",
     '  "add_bos_token": ' .. tostring(vocab.add_bos_token) .. ', "add_eos_token": ' .. tostring(vocab.add_eos_token) .. ",",
-    '  "tokens": ' .. jlist(tokens, quoted) .. ",",
-    '  "token_type": ' .. jlist(types, tostring) .. ",",
-    '  "merges": ' .. jlist(file_merges, quoted),
+    '  "tokens": ' .. json.encode(tokens) .. ",",
+    '  "token_type": ' .. json.encode(types) .. ",",
+    '  "merges": ' .. json.encode(file_merges),
     "}",
 }, "\n") .. "\n"
 assert(json.decode(vocab_json).tokens[#tokens] == tokens[#tokens], "vocab.json does not read back")

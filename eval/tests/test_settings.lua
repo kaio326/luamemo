@@ -556,44 +556,14 @@ end)
 -- A mock HTTP embedder (OpenAI-compatible) that wants `Authorization: Bearer WANT_KEY`:
 -- 8-dim vectors for the right key; 401 echoing the header it got otherwise.
 local MOCK = [[
-local socket = require("socket")
-local json = require("luamemo.json")
-local srv = assert(socket.bind("127.0.0.1", 0))
-local _, port = srv:getsockname()
-local f = assert(io.open(os.getenv("PORTFILE"), "w")); f:write(port); f:close()
-local want = "Bearer " .. os.getenv("WANT_KEY")
-local log = assert(io.open(os.getenv("MOCKLOG"), "a"))
-srv:settimeout(300)
-while true do
-    local c = srv:accept()
-    if not c then break end
-    c:settimeout(5)
-    local line = c:receive("*l") or ""
-    local len, auth = 0, nil
-    while true do
-        local h = c:receive("*l")
-        if not h or h == "" then break end
-        local n = h:lower():match("^content%-length:%s*(%d+)")
-        if n then len = tonumber(n) end
-        auth = h:match("^[Aa]uthorization:%s*(.-)%s*$") or auth
-    end
-    local body = len > 0 and c:receive(len) or ""
-    if line:find("/stop", 1, true) then
-        c:send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); c:close(); break
-    end
-    log:write(tostring(auth), "\n"); log:flush()
-    local status, out
-    if auth == want then
-        local text = tostring((json.decode(body) or {}).input or "")
-        local v = {}
-        for i = 1, 8 do v[i] = ((#text * 31 + i * 17 + (text:byte(i) or 0)) % 97) / 97 + 0.01 end
-        status, out = "200 OK", json.encode({ data = { { embedding = v } } })
-    else
-        status, out = "401 Unauthorized", json.encode({ error = "invalid api key: " .. tostring(auth) })
-    end
-    c:send(("HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s")
-        :format(status, #out, out))
-    c:close()
+return function(req)
+    local auth = req.headers.authorization
+    log(tostring(auth))
+    if auth ~= "Bearer " .. WANT_KEY then return 401, json.encode({ error = "invalid api key: " .. tostring(auth) }) end
+    local text = tostring((json.decode(req.body) or {}).input or "")
+    local v = {}
+    for i = 1, 8 do v[i] = ((#text * 31 + i * 17 + (text:byte(i) or 0)) % 97) / 97 + 0.01 end
+    return 200, json.encode({ data = { { embedding = v } } })
 end
 ]]
 
@@ -627,20 +597,10 @@ H.drop_dbs()
 local home, proj = BASE .. "-vhome", BASE .. "-vproj"
 os.execute(("mkdir -p %q %q"):format(home, proj))
 local KEY = ("sk-live-%d%04d"):format(os.time(), math.random(0, 9999))
-local portfile, logf = BASE .. "-port", BASE .. "-mock.log"
-os.execute(("cd %q && PORTFILE=%q WANT_KEY=%q MOCKLOG=%q %s -e %q >/dev/null 2>&1 &"):format(REPO, portfile, KEY,
-    logf, LUA, "package.path='./?.lua;./?/init.lua;'..package.path " .. MOCK))
-local port
-for _ = 1, 100 do
-    port = tonumber(slurp(portfile) or "")
-    if port then break end
-    os.execute("sleep 0.1")
-end
-check("the mock embedder is up", port ~= nil)
-if not port then return end
+local mock = H.http_server(("local WANT_KEY = %q\n"):format(KEY) .. MOCK)
 local dbp = home .. "/emb.db"
-write(proj .. "/.luamemorc", ("MEMO_DB=%s\nMEMO_EMBEDDER_URL='http://127.0.0.1:%d/v1/embeddings'\n"
-    .. "MEMO_EMBEDDER_ADAPTER='openai_compatible'\nMEMO_EMBED_DIM='8'\nMEMO_SCOPE='repo:vault'\n"):format(q(dbp), port))
+write(proj .. "/.luamemorc", ("MEMO_DB=%s\nMEMO_EMBEDDER_URL='%s/v1/embeddings'\n"
+    .. "MEMO_EMBEDDER_ADAPTER='openai_compatible'\nMEMO_EMBED_DIM='8'\nMEMO_SCOPE='repo:vault'\n"):format(q(dbp), mock.url))
 H.trust_rc(proj .. "/.luamemorc", home .. "/.config/luamemo")   -- written by hand: trusted
 local ENV = memo_env(home, proj)
 local function memo(args) return sh(("cd %q && %s %q %s </dev/null"):format(proj, ENV, REPO .. "/cli/memo", args)) end
@@ -667,7 +627,7 @@ check("memo secret-list names it (never its value)", (sl[1] or {}).name == "emb"
     and not json.encode(sl):find(KEY, 1, true), json.encode(sl))
 local w = memo_json("write --scope repo:vault --kind fact --title t1 --body " .. q("alpha beta gamma"))
 check("a write embeds through the mock — the request carried the vault's key", (w.memory or {}).id ~= nil
-    and (slurp(logf) or ""):find("Bearer " .. KEY, 1, true) ~= nil, json.encode(w))
+    and mock.log():find("Bearer " .. KEY, 1, true) ~= nil, json.encode(w))
 local po = memo("ping --embedder")
 check("memo ping --embedder uses the same headers", po:find("PASS", 1, true) ~= nil, po)
 memo("secret-store emb --file " .. q(badfile))
@@ -720,8 +680,8 @@ check("calibrate: a 401 from the embedder → store the key in the vault, refer 
     co:find("refused the request (HTTP 401)", 1, true) ~= nil
     and co:find("memo secret-store embedder-api-key", 1, true) ~= nil
     and co:find("{secret:embedder-api-key}", 1, true) ~= nil, co:sub(1, 3000))
-pcall(require("luamemo.http").request, ("http://127.0.0.1:%d/stop"):format(port), { timeout_ms = 2000 })
-os.execute(("rm -rf %q %q %q %q %q"):format(home, proj, portfile, logf, BASE .. "-stop"))
+mock.stop()
+os.execute(("rm -rf %q %q"):format(home, proj))
 end)
 
 -- ---------------------------------------------------------------------------

@@ -28,7 +28,7 @@
 
 package.path = "./?.lua;./?/init.lua;eval/?.lua;eval/datasets/?.lua;" .. package.path
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 -- --- arg parsing ---------------------------------------------------------
 local args = {
@@ -250,7 +250,7 @@ for qi, q in ipairs(rows) do
         local item = {
             scope    = scope,
             kind     = "session",
-            title    = sid,
+            title    = longmemev.SESSION_TITLE,
             body     = body,
             metadata = { session_id = sid },
         }
@@ -281,7 +281,7 @@ for qi, q in ipairs(rows) do
     for ri, r in ipairs(results or {}) do
         if r.error then
             io.stderr:write(("write failed for q=%s sess=%s: %s\n")
-                :format(q.question_id, tostring(batch[ri].title), tostring(r.error)))
+                :format(q.question_id, tostring(batch[ri].metadata.session_id), tostring(r.error)))
             -- Skip this session rather than abort the whole run; embedders
             -- with hard input limits can fail on very long single sessions.
         end
@@ -291,7 +291,7 @@ for qi, q in ipairs(rows) do
     local function rank_for(results)
         for ri, r in ipairs(results) do
             local meta = r.metadata
-            if type(meta) == "string" then meta = cjson.decode(meta) or {} end
+            if type(meta) == "string" then meta = json.decode(meta) or {} end
             local sid = meta and meta.session_id
             if sid and gold[sid] then return ri end
         end
@@ -445,6 +445,6 @@ end
 
 os.execute("mkdir -p " .. (args.out:match("(.*)/") or "."))
 local ofh = assert(io.open(args.out, "wb"))
-ofh:write(cjson.encode(report))
+ofh:write(json.encode(report))
 ofh:close()
 print("\nwrote " .. args.out)

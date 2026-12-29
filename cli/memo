@@ -21,41 +21,80 @@
 #                 empty): the nearest directory from here up that holds a
 #                 .luamemorc, else the current one.
 #
-# Commands:
+# Commands (memo COMMAND --help prints one of them):
+#
 #   memo write      --scope SCOPE --kind KIND --title T --body B [--tags a,b,c]
 #                   [--metadata JSON] [--importance F] [--decay-rate F]
 #                   [--dedup-strategy update|skip|append] [--created-at ISO|EPOCH] [--tier 0-3]
+#                   (store a memory. --scope: whose it is, such as repo:<name> or user:<name>;
+#                    --kind: any word (decision, fact, plan, …); --title: one line that names it;
+#                    --body: the text, - reads it from stdin; --tags: words to label it with;
+#                    --metadata: a JSON object of your own, which a search can filter by;
+#                    --importance: 0 to 10 (default 1), its weight in a ranking — it also sets the
+#                    tier: under 0.3 is 0, under 5 is 1, under 9 is 2, 9 and more is 3;
+#                    --tier: the tier itself: 0 ephemeral, 1 working, 2 consolidated, 3 core;
+#                    --decay-rate: how fast the weight fades, per day (default 0, never: at 0.01
+#                    a third is gone after 40 days); --dedup-strategy, when nearly the same is
+#                    stored: update merges the two (default), skip keeps the old one, append adds
+#                    it anyway; --created-at: when it happened, if not now)
 #
 #   memo search     QUERY [--scope SCOPE | --scopes a,b] [--kind KIND] [--limit N]
 #                         [--since ISO|EPOCH] [--until ISO|EPOCH]
 #                         [--tier-min N] [--tier-max N] [--ignore-decay 1]
 #                         [--metadata-filter JSON] [--min-score F] [--rerank on|off]
 #                         [--hybrid-weights '{"vector":F,"fts":F}'] [--project P]
+#                   (the memories that answer QUERY, best first, and the facts it is about.
+#                    --scope: one scope, --scopes: several, ranked together (neither: all);
+#                    --kind: only this kind; --limit: at most N (default 10, up to 100);
+#                    --since / --until: last changed at or after / before then;
+#                    --tier-min: only this tier and higher (default 1, which hides the ephemeral
+#                    tier 0), --tier-max: only this tier and lower; --ignore-decay 1: importance
+#                    and age do not count, only how well a memory fits;
+#                    --metadata-filter: only memories whose metadata has these values, such as
+#                    '{"source":"import"}'; --min-score: leave out what scores under F (see the
+#                    "score" of a result); --rerank: reorder the best ones with the configured
+#                    reranker, or not, for this search (default: MEMO_RERANK_ENABLED);
+#                    --hybrid-weights: how much meaning (vector) and words (fts) count for this
+#                    search (default: MEMO_HYBRID_WEIGHTS); --project: of an org: scope, only
+#                    this project's memories and those for the whole org)
 #
-#   memo recent     [--scope SCOPE] [--kind KIND] [--limit N] [--offset N]
+#   memo recent     [--scope SCOPE] [--kind KIND] [--limit N] [--offset N] [--tier-min N]
+#                   (the newest memories. --scope, --kind: only those of this scope or kind; --limit:
+#                    at most N (default 20, up to 200); --offset: leave out the newest N, for the
+#                    next page; --tier-min: only this tier and higher (default: every tier))
 #
 #   memo get        ID
+#                   (one memory, whole, by the "id" that search and recent show)
 #
 #   memo update     ID [--title T] [--body B] [--scope S] [--kind K] [--tags a,b]
 #                   [--metadata JSON] [--importance F] [--decay-rate F]
+#                   (change what is named and keep the rest; the flags are those of write.
+#                    --tags and --metadata replace the old ones; --scope moves the memory)
 #
 #   memo delete     ID | --scope SCOPE [--kind KIND] [--meta JSON] [--yes]
 #                   (by ID: the answer carries a "warning" when the observations made from it could not
 #                    be removed. By filter: how many match and a few titles; --yes deletes them —
-#                    an org replica / org directives are never matched)
+#                    an org replica / org directives are never matched. --scope and --kind: only
+#                    memories of this scope and kind; --meta: only those whose metadata has these
+#                    values (--metadata-filter is the same))
 #
 #   memo context    QUERY [--scope SCOPE] [--limit N] [--no-kg] [--format text|json]
-#                   (search + KG facts in one call, formatted for agent consumption)
+#                   (search + KG facts in one call, formatted for agent consumption. --limit: at most
+#                    N memories (default 10); --no-kg: without the facts; --format: a block of
+#                    text (default) or JSON)
 #
 #   memo embed      TEXT [--compare-to TEXT] [--json]
-#                   (the configured embedder's model and vector size for a text; how
-#                    similar two texts are; --json adds the vector)
+#                   (the configured embedder's model and vector size for a text;
+#                    --compare-to: also how similar the two texts are; --json adds the vector)
 #
 #   memo tune-weights [--scope SCOPE] [--samples N] [--metric r_at_1|r_at_3|r_at_5|r_at_10|mrr]
 #                   [--json]
 #                   (which MEMO_HYBRID_WEIGHTS blend finds this scope's memories best:
 #                    each sampled memory is searched for by its own title at every
-#                    blend; prints the memo config set command that applies the best)
+#                    blend; prints the memo config set command that applies the best.
+#                    --samples: how many memories (5 to 1000, default 50); --metric: what best
+#                    means: r_at_N, how often the memory is among the first N (default r_at_1),
+#                    or mrr, how high it stands; --json: the whole report)
 #
 #   memo kg         assert --subject S --predicate P --object O [--valid-from T]
 #                          [--source-memory ID] [--supersede]
@@ -65,7 +104,12 @@
 #                   | timeline --subject S --predicate P
 #                   [--scope SCOPE]   (default: $MEMO_SCOPE)
 #                   (knowledge graph: facts that hold over a time window — the history
-#                    of a value that changes; --supersede ends the current value first)
+#                    of a value that changes. A fact is --subject --predicate --object, such as
+#                    api / deployed-on / fly.io; --valid-from: since when it holds (default now);
+#                    --source-memory: the ID of the memory it comes from; --supersede ends the
+#                    current value first. query: the facts that match what is named; --at: that
+#                    held at that time (invalidate: that end then), not now; --include-invalidated:
+#                    ended ones too; --limit: at most N)
 #
 #   memo brief      [--scope SCOPE]
 #                   (tiny session-start digest: memory count + codebase-map size +
@@ -76,10 +120,15 @@
 #                    (expire decayed memories; merge each group of near-duplicates into one
 #                     summary — the originals are archived, then reviewed. With no --scope
 #                     it works over EVERY scope, each grouped on its own — a group never mixes
-#                     scopes — and --max-rows counts the rows examined in total)
+#                     scopes — and --max-rows counts the rows examined in total (default 500).
+#                     --similarity-threshold: how alike two memories must be to be merged, up to 1,
+#                     the same (default: MEMO_CONSOLIDATE_THRESHOLD, else MEMO_DEDUP_THRESHOLD);
+#                     --decay-threshold: a memory whose weight has faded below F expires (default
+#                     0.05); --dry-run: only say what would be done)
 #
 #   memo digest     [--scope SCOPE] [--dry-run] [--threshold F]
 #                   (hippocampus digest: promote tiers, archive and review the ephemeral rows it folded;
+#                   --dry-run: only say what would be done;
 #                   --threshold F: the cosine at which it groups its tier-0 notes — default MEMO_CONSOLIDATE_THRESHOLD;
 #                   observations are still made at that setting)
 #
@@ -93,32 +142,42 @@
 #                    luamemo; memo calibrate does it, memo agent --help)
 #
 #   memo sense     --scope SCOPE [--generative] [--min-similarity F]
-#                   (stdin: JSON array of {role,text} turns → record reinforcements)
+#                   (stdin: JSON array of {role,text} turns → record reinforcements: corrections,
+#                    standing rules and praise, on the memories they are about. --generative: let
+#                    the language model look for them too (MEMO_GEN_MODEL); --min-similarity: how
+#                    near a memory must be to be meant, 0 to 1 (default 0.15))
+#
 #   memo nudge     [--why] [--session ID]
 #                   (stdin: the same turns; with MEMO_SENSE_NUDGE on, prints the Claude Code
 #                    hook answer (JSON) that reminds the agent to save what the message
 #                    settles — an approval, an instruction, a fact, a reference — or nothing,
 #                    and starts a detached memo that records the check for memo usage, no text;
-#                    --why: what the check found, on stderr. Internal, what it starts:
+#                    --why: what the check found, on stderr; --session: the conversation's ID,
+#                    kept with that record. Internal, what it starts:
 #                    memo nudge --record --fired 0|1 [--reasons LIST] [--session ID])
 #
 #   memo learn      <scope> [--dry-run] [--min-samples N] [--margin F]
 #                   | <scope> --status | <scope> --rollback
 #                   (per-scope promotion harness: harvest → train → gated-promote reranker;
 #                    --status: its versions and last runs; --rollback: back to the previous
-#                    version — every run and rollback is recorded)
+#                    version — every run and rollback is recorded; the scope can also be given
+#                    as --scope SCOPE. --min-samples: train only with N labelled searches or more
+#                    (default 20); --margin: how much better a new version must be to be promoted
+#                    (default 0: better at all); --dry-run: train and judge, promote nothing)
 #
 #   memo reembed    --scope SCOPE | --all [--batch N] [--dry-run]
 #                   (re-embed every memory in a scope — or every scope — with the
 #                    current embedder; needed after switching embedders: old vectors
-#                    aren't comparable, and a new vector size needs --all)
+#                    aren't comparable, and a new vector size needs --all. --batch: memories per
+#                    step (default 100, up to 1000); --dry-run: only count them)
 #
 #   memo backup     [PATH] [--force] [--db NAME|PATH]
 #                   (a consistent copy of the database, safe while luamemo is in
 #                    use, checked (PRAGMA integrity_check) before it is reported;
 #                    default ~/.local/share/luamemo/backups/<name>-<time>.db — where
 #                    maintenance also keeps its daily <name>-auto-*.db, the newest
-#                    MEMO_BACKUP_KEEP; a backup by hand is never removed)
+#                    MEMO_BACKUP_KEEP; a backup by hand is never removed. --force: write over
+#                    a file that is there; --db: another database than the project's)
 #
 #   memo export     [--scope SCOPE]... [--no-vectors] [--out FILE] [--db NAME|PATH]
 #   memo import     FILE|- [--dedup append|skip|update] [--scope SCOPE] [--dry-run]
@@ -126,13 +185,31 @@
 #                   (memories + facts as JSON Lines, between databases or embedders:
 #                    vectors are reused when the embedder is the same, else re-embedded;
 #                    importing the same export twice adds nothing.
+#                    export --scope: only this one, may be repeated (default: all but an org
+#                    replica); --no-vectors: a smaller file, embedded anew on import; --out: into
+#                    a file (default: the terminal). import --dedup: what to do with one that
+#                    nearly repeats a memory: add it (append, the default), leave it out (skip)
+#                    or merge it (update); --scope: the scope of a line that names none;
+#                    --dry-run: check every line and say what would be added.
 #                    --db: another database than the project's)
 #
 #   memo promote    --from FROM_SCOPE --to TO_SCOPE [--delete-source] [--dry-run]
-#                   [--limit N]
+#                   [--limit N] [--min-rows N]
+#                   (fold a session's memories (--from, such as session:<id>) into one summary in
+#                    a long-term scope (--to, such as repo:<name>).
+#                    --delete-source: delete the folded ones, kept by default;
+#                    --limit: fold at most N, oldest first (default 200, at most 1000);
+#                    --min-rows: do nothing with fewer than N (default 1);
+#                    --dry-run: show what would be folded)
 #
 #   memo summarize  [--scope S] [--dry-run] [--weight-threshold F]
-#                   [--retention-days N]
+#                   [--retention-days N] [--batch-size N] [--max-batches N]
+#                   (fold old, low-weight memories into summaries (MEMO_SUMMARIZER_ADAPTER).
+#                    --weight-threshold: those that weigh less than F, and
+#                    --retention-days: that were last changed more than N days ago;
+#                    --batch-size: memories per summary; --max-batches: summaries per run.
+#                    The defaults are the MEMO_SUMMARIZER_* settings. --dry-run: only say what
+#                    would be folded)
 #
 #   memo org        pair | status | pull [--full] | push | sync
 #                   | proposals [list|candidates [--explain]|withdraw ID|private ID|public ID]
@@ -152,30 +229,46 @@
 #
 #   memo serve      [--host 127.0.0.1] [--port 8765] [--prefix /federation]
 #                   (org central: federation API on the local network / VPN only;
-#                   encrypted, key-authenticated — needs MEMO_ROLE=org, MEMO_ORG_NAME)
+#                   encrypted, key-authenticated — needs MEMO_ROLE=org, MEMO_ORG_NAME.
+#                   --host: where it listens: loopback (default), a LAN / VPN (e.g. Tailscale)
+#                   address of this machine, or 0.0.0.0, every one — public peers are always
+#                   refused; --port: default 8765; --prefix: the path the API is under)
 #
 #   memo index      ingest [--root .] [--scope codeindex:proj] [--extensions csv|*]
 #                          [--no-symbols] [--no-ctags] [--embed-file-rows] [--exclude a,b]
 #                          [--no-gitignore] [--project NAME] [--dry-run]
-#                          (--exclude adds to .git,vendor/,node_modules/;
-#                          gitignored + credential files are skipped)
+#                          (--root: the directory to index; --extensions: only these files, such
+#                          as lua,py (default: every text file); --exclude adds to
+#                          .git,vendor/,node_modules/; gitignored + credential files are skipped,
+#                          --no-gitignore: gitignored ones are not; --no-symbols: files only, not
+#                          the functions and classes in them; --no-ctags: no universal-ctags for
+#                          the languages luamemo does not read itself; --embed-file-rows: find
+#                          files by meaning too, not only by words; --project: the name for the
+#                          default scope; --dry-run: only list what would be indexed)
 #                   update [--root .] [--scope codeindex:proj] [--replace]  (same scan flags as ingest;
 #                          a map made from another directory is changed only with --replace)
 #                   refresh [--scope codeindex:proj]  (update as the map was made, from anywhere;
 #                          search, outline, explore and status do it first — MEMO_INDEX_REFRESH)
 #                   search  <query>  [--scope codeindex:proj] [--kind symbol] [--limit N]
-#                   outline <path>   [--scope codeindex:proj]
-#                   explore <query>  [--scope codeindex:proj] [--limit N]
-#                   status           [--scope codeindex:proj]
-#                   invalidate <file|scope>
+#                          (--kind: symbol, file, dependency or diff; --limit: default 20)
+#                   outline <path>   [--scope codeindex:proj]  (what a file defines)
+#                   explore <query>  [--scope codeindex:proj] [--limit N]  (matches, who calls them,
+#                          what they call; --limit: at most N matches, default 20)
+#                   status           [--scope codeindex:proj]  (how many files, symbols, …, and whether
+#                          it is up to date with its directory)
+#                   invalidate <file|scope>  (forget a file, or the whole map)
 #                   diff   --commit SHA | --file FILE | --stdin [--scope codeindex:proj]
+#                          [--message TEXT] [--author NAME]
+#                          (remember a change: --commit: this commit's; --file, --stdin: a diff
+#                          from a file, or piped in; --message, --author: the commit message and
+#                          author to keep with it)
 #                   (index a repo into codeindex:<project> — files/symbols/deps/diffs;
 #                    Lua/Python/JS-TS parsers + universal-ctags for other languages)
 #
 #   memo calibrate  [--scope SCOPE] [--root DIR] [--db NAME|PATH] [--no-git]
 #                   [--no-comments] [--probe-only] [--multilingual] [--long]
 #                   [--allow-hash] [--no-mcp] [--no-plugin] [--no-agent]
-#                   [--dry-run] [--keep-embedder] [--no-gguf]
+#                   [--dry-run] [--keep-embedder] [--no-gguf] [--reranker URL]
 #                   [--role solo|dev|org] [--org-url URL] [--org-fingerprint FP]
 #                   [--org-name NAME] [-h|--help]
 #                   (probe host + recommend embedder + the project's database +
@@ -187,7 +280,9 @@
 #                   --no-gguf: never pick / suggest the in-process GGUF embedder
 #                   (gguf_ffi is only picked once a live test embedding succeeds)
 #                   --no-plugin: skip VS Code agent plugin install
-#                   -h, --help: show calibrate flag reference and exit
+#                   --reranker: check, time and switch on a rerank server of your own
+#                   (third-party software, at your own risk)
+#                   -h, --help: every flag, described
 #
 #   memo config     [list [--json | --markdown] | get KEY | set KEY VALUE [--user]
 #                   | unset KEY [--user] | check | trust]
@@ -237,7 +332,9 @@
 #                    couple of minutes, empty results, what was said afterwards, where a
 #                    memory confirmed useful stood; those need MEMO_FEEDBACK_ENABLED=true; reads
 #                    only; with MEMO_SENSE_NUDGE on, also the nudge: how often it fired, what
-#                    followed — no usage log needed)
+#                    followed — no usage log needed. --days: only the last N days; --gap: a search
+#                    within this many seconds of the one before is a follow-up (default 120);
+#                    --json: the whole report)
 #
 #   memo maintain   [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet]
 #                   [--max-seconds N]
@@ -249,7 +346,10 @@
 #                    background, silent (so does the session brief, once a day, for a review
 #                    that is due or the usage log's prune); the result goes to
 #                    <database file>.maintenance.log.
-#                    Run by hand it prints a line per scope, and what went wrong.
+#                    Run by hand it prints a line per scope, and what went wrong; --quiet: nothing.
+#                    --scope: this scope (default: the project's); --all: also every scope that
+#                    has a review due; --digest, --summarize, --review, --learn: only the parts
+#                    named (none: all of them).
 #                    --max-seconds N (default 900): no part is started after N seconds,
 #                    for the whole run however many scopes --all takes, and the review
 #                    stops there, and so does an in-process model's answer in progress;
@@ -257,14 +357,17 @@
 #                    compute with MEMO_MAINTAIN_THREADS threads; a run a write starts is
 #                    niced (nice -n 10))
 #
-#   memo ping       [--db] [--table] [--embedder]   Health check: SQLite + libsodium
-#                   (versions, which copy), the database file, memories, embedder
-#                   (exit 0/1)
+#   memo ping       [--db] [--table] [--embedder]
+#                   (health check, exit 0/1. --db: SQLite and libsodium (versions, which
+#                    copy) and the database file; --table: that, and the memories in it;
+#                    --embedder: the embedder answers; no flag: all of them)
 #
 #   memo setup      [--root DIR] [--force]
 #                   Create SETUP_CHECK in the project root with first-run
 #                   verification instructions for an AI agent. The file is
 #                   deleted automatically when `memo calibrate` succeeds.
+#                   --root: the project's directory (default: this one's);
+#                   --force: write over a SETUP_CHECK that is already there.
 #
 #   memo doctor
 #                   (health report: corpus truncation and row sizes, language model and its
@@ -278,9 +381,15 @@
 #   memo secret-delete  NAME
 #   memo secret-execute NAME URL [--method M] [--header K:V]...
 #                               [--body TEXT] [--form FIELD=VALUE]...
-#                               [--form-file FIELD:PATH] [--timeout-ms N]
+#                               [--form-file FIELD:PATH]... [--timeout-ms N]
+#                   (the vault. store: asks for the value, or reads it from --file; --desc: a
+#                    note beside the name. list: the names, never a value. execute: an HTTP
+#                    request with the value filled in where {secret} stands; --method: GET,
+#                    POST, …; --header: one header, may be repeated; --body: the request's text;
+#                    --form / --form-file: a form's fields and files instead; --timeout-ms: give
+#                    up after N milliseconds)
 #
-#   memo help | --help | -h
+#   memo help | --help | -h   (all of this; memo COMMAND --help: one command's part)
 
 set -euo pipefail
 
@@ -300,7 +409,7 @@ elif [[ -n "$_MEMO_ROOT" && -f "$_MEMO_ROOT/share/lua/5.1/luamemo/init.lua" ]]; 
 fi
 # Every Lua snippet memo runs starts with this: the module paths keep absolute entries
 # only. LuaJIT's defaults begin with ./?.lua and ./?.so — the working directory — so in
-# a project holding a luamemo/init.lua (or a cjson.lua, a socket/…), that file would run
+# a project holding a luamemo/init.lua (or a socket.lua, …), that file would run
 # in luamemo's place, e.g. from the session-start hook when the project is opened.
 _LUA_PATH_GUARD='for _, k in ipairs({ "path", "cpath" }) do local kept = {}
 for e in package[k]:gmatch("[^;]+") do if e:sub(1, 1) == "/" then kept[#kept + 1] = e end end
@@ -608,7 +717,9 @@ cmd_update() {
 # previews (how many, a few titles) unless --yes is given.
 cmd_delete() {
     require_jq
+    local usage="usage: memo delete ID | --scope SCOPE [--kind KIND] [--meta JSON] [--yes]"
     if [[ "${1:-}" =~ ^[0-9]+$ ]]; then
+        [[ $# -eq 1 ]] || { echo "$usage" >&2; exit 2; }   # (memo delete 41 --help deleted 41)
         jq -n --argjson id "$1" '{id: $id}' | api_call delete | jq .
         return
     fi
@@ -624,7 +735,7 @@ cmd_delete() {
                     || { echo "memo delete: $1 must be a JSON object, e.g. '{\"source\":\"import\"}'" >&2; exit 2; }
                 json=$(jq --argjson v "$meta" '. + {metadata_filter: $v}' <<<"$json"); shift 2 ;;
             --yes) json=$(jq '. + {yes: true}' <<<"$json"); shift ;;
-            *) echo "usage: memo delete ID | --scope SCOPE [--kind KIND] [--meta JSON] [--yes]" >&2; exit 2 ;;
+            *) echo "$usage" >&2; exit 2 ;;
         esac
     done
     local out; out=$(printf '%s' "$json" | api_call delete-where)
@@ -703,7 +814,7 @@ cmd_secret_list() {
 
 cmd_secret_delete() {
     require_jq
-    if [[ -z "${1:-}" ]]; then
+    if [[ $# -ne 1 || -z "$1" ]]; then   # (memo secret-delete NAME --help deleted NAME)
         echo "Usage: memo secret-delete NAME" >&2; exit 1
     fi
     jq -n --arg name "$1" '{name: $name}' | api_call secret-delete | jq .
@@ -881,7 +992,6 @@ cmd_tune_weights() {
                 [[ $# -ge 2 ]] || { echo "memo tune-weights: $1 needs a value" >&2; exit 2; }
                 json=$(jq --arg k "${1#--}" --arg v "$2" '. + {($k): $v}' <<<"$json"); shift 2 ;;
             --json) full=true; shift ;;
-            -h|--help) echo "$usage"; return 0 ;;
             *) echo "$usage" >&2; exit 2 ;;
         esac
     done
@@ -1439,13 +1549,20 @@ SETUP_EOF
     fi
 }
 
+# memo calibrate --reranker URL: checks and times the user's own rerank server; with --save (the third argument),
+# switches it on in ~/.luamemorc (for this machine, not one project; owner, 2026-12-29). Never fails the calibration.
+_calibrate_reranker() {
+    echo ""
+    _lua_run "$1" calibrate --reranker "$2" ${3:+"$3"} || true
+}
+
 # memo calibrate — three-phase host probe, corpus health check, codebase ingest.
 # ---------------------------------------------------------------------------
 cmd_calibrate() {
     local root="$_MEMO_PROJECT_DIR" scope="" dry_run=false no_git=false no_comments=false probe_only=false
     local no_mcp=false no_plugin=false no_agent=false keep_embedder=false db_flag=""
     local lua_extra_args=()
-    local role="" org_url="" org_fingerprint="" org_name=""
+    local role="" org_url="" org_fingerprint="" org_name="" reranker_url=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -1474,12 +1591,37 @@ Options:
   --no-git              Skip git-history scan
   --no-comments         Skip code comment extraction
   --dry-run             Show what would be written without writing
-  --multilingual        The content is not only English: favour a multilingual embedder
-                        in the recommendation
-  --long                Rows are long (over 4,000 characters): favour a long-context
-                        embedder in the recommendation
+  --multilingual        Your memories are not only in English: prefer a running TEI server
+                        over Ollama. When none runs, and Docker does on a machine with room for
+                        it, say how to start one with a multilingual model (bge-m3). calibrate
+                        never guesses this from a project's files. A GGUF embedder that is set
+                        up is still picked first
+  --long                Your memories are long (over 4,000 characters): the same preference,
+                        for the longer texts bge-m3 reads
   --allow-hash          Allow hash embedder (normally skipped in calibrate)
   --no-gguf             Never pick / suggest the in-process GGUF embedder
+  --reranker URL        Use a rerank server of your own: a program that reads the memories a
+                        search found and puts the best first, answering as Hugging Face's
+                        TEI does (such as http://127.0.0.1:8082/rerank). calibrate asks it a
+                        test question and times it, and switches it on for all your projects
+                        (~/.luamemorc) only when the answer is right and takes at most 3
+                        seconds with long memories (6,000 characters, the most a search sends
+                        of each); a search then waits at most 10 seconds for it, or as long
+                        as you set (MEMO_RERANK_TIMEOUT_MS, a limit for the check too).
+                        luamemo ships no reranker: the server and its model are third-party
+                        software, used AT YOUR OWN RISK, and every search of your memories sends
+                        it your question and up to 20 of them (MEMO_RERANK_TOP_N).
+                        A server that wants a key or a model's name: with memo config set …
+                        --user, in this order, MEMO_RERANK_URL (this address),
+                        MEMO_RERANK_HEADERS (the key as {secret:NAME}, from memo secret-store)
+                        and MEMO_RERANK_MODEL, then this. If another server was set before,
+                        first memo config unset MEMO_RERANK_HEADERS --user: headers go to the
+                        server MEMO_RERANK_URL names, and this check sends them to no other.
+                        It asks with what all your projects share (~/.luamemorc), not with this
+                        project's own settings.
+                        Off again: memo config set MEMO_RERANK_ENABLED false --user
+  --non-interactive     Accepted for older scripts and changes nothing: calibrate asks only
+                        when someone is at the terminal, and takes no answer as "no"
   -h, --help            Show this help and exit
 
 Federation (optional — see FEDERATION.md):
@@ -1515,6 +1657,10 @@ EOF
             --keep-embedder) keep_embedder=true; shift ;;
             --non-interactive|--multilingual|--long|--allow-hash|--no-gguf)
                 lua_extra_args+=("$1"); shift ;;
+            --reranker)    reranker_url="${2:-}"; shift; [[ $# -gt 0 ]] && shift
+                if ! [[ "$reranker_url" =~ ^https?://[^[:space:]]+$ ]]; then
+                    echo "memo calibrate: --reranker needs the server's http(s):// address" >&2; exit 1
+                fi ;;
             --role)        role="$2";        shift 2 ;;
             --org-url)     org_url="$2";     shift 2 ;;
             --org-fingerprint) org_fingerprint="$2"; shift 2 ;;
@@ -1614,7 +1760,10 @@ EOF
     _probe_emxc=$(_rc_get "$_probe_tmp" MEMO_EMBED_MAX_CHARS)
     [[ -n "$_probe_embed_dim" ]] || _probe_embed_dim=384
     rm -f "$_probe_tmp"
-    [[ "$probe_only" == true ]] && return 0
+    if [[ "$probe_only" == true ]]; then
+        [[ -z "$reranker_url" ]] || _calibrate_reranker "$lua" "$reranker_url"
+        return 0
+    fi
 
     # ── Phase 2: the project's database ─────────────────────────────────────
     # A SQLite file — no server to set up: it is created, with its schema, on
@@ -1748,6 +1897,11 @@ EOF
     # An HTTP embedder that wants an API key: say how to give it one (the vault).
     if [[ -n "${MEMO_EMBEDDER_URL:-}" && "$dry_run" != true ]]; then
         _calibrate_embedder_auth "$lua"
+    fi
+    # The user's own rerank server (after the database: a key for it may be in the vault).
+    if [[ -n "$reranker_url" ]]; then
+        local _save=--save; [[ "$dry_run" == true ]] && _save=""
+        _calibrate_reranker "$lua" "$reranker_url" "$_save"
     fi
 
     # ── Scope (auto-detected; the org link below records it too) ────────────
@@ -2352,8 +2506,32 @@ usage() {
     exit 0
 }
 
+# memo SUB --help: every paragraph of the usage text above with a usage line of SUB's ("#   memo SUB", three blanks:
+# a description that names a command is indented further), so a command's flags are described in one place. Fails
+# when there is none.
+sub_help() {
+    awk -v sub_name="$1" '
+        function show() { if (hit) { if (shown++) print ""; printf "%s", para }; para = ""; hit = 0 }
+        NR > 1 && /^[^#]/ { exit }
+        NR == 1 { next }
+        /^#[ \t]*$/ { show(); next }
+        { line = $0; sub(/^# ?/, "", line); para = para line "\n"
+          if (/^#   memo / && $3 == sub_name) hit = 1 }
+        END { show(); exit !shown }' "$0"
+}
+
 [[ $# -lt 1 ]] && usage
 sub="$1"; shift
+
+# Answered before the command sees its arguments: --help is never taken for a query, a name or an ID. The commands
+# listed here say more in a help of their own.
+case "${1:-}" in
+    -h|--help)
+        case "$sub" in
+            calibrate|mcp|agent|config|eval|org) ;;
+            *) if sub_help "$sub"; then exit 0; fi ;;
+        esac ;;
+esac
 
 case "$sub" in
     write)  cmd_write  "$@" ;;

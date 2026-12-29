@@ -14,10 +14,6 @@ below), which applies the Unicode Character Database (Unicode License v3, below)
 `eval/nn/gen_bpe_unicode.py` from the Unicode Character Database 15.1 (Unicode License v3, below), by the rules of
 llama.cpp's own table generator (the ggml authors, MIT License).
 
-**`luamemo/vendor/dkjson.lua`** — David Kolf's JSON module for Lua, version 2.5 (Copyright © 2010-2014 David Heiko
-Kolf, MIT License; the licence text is in the file's header), with luamemo's changes marked "luamemo change" in it.
-luamemo uses it when lua-cjson is not installed.
-
 The test suite's WordPiece fixture (`eval/fixtures/wordpiece/`: its texts and its vocabulary) is luamemo's own, made by
 `eval/nn/gen_wordpiece.py`. So is its BPE fixture (`eval/fixtures/bpe/`: a vocabulary learned from those texts and
 others written in `eval/nn/bpe_corpus.lua`, and checksums of llama.cpp's answers), made by `eval/nn/gen_bpe_fixture.lua`,

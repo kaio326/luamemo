@@ -22,13 +22,7 @@ function M.run(argv)
         elseif a == "--port" then opts.port = tonumber(argv[i + 1]); i = i + 2
         elseif a == "--prefix" then opts.prefix = argv[i + 1]; i = i + 2
         elseif a == "--max-requests" then opts.max_requests = tonumber(argv[i + 1]); i = i + 2
-        elseif a == "-h" or a == "--help" then
-            io.write("usage: memo serve [--host 127.0.0.1] [--port 8765] [--prefix /federation]\n"
-                .. "  Serves the org central's federation API on the local network (requires\n"
-                .. "  MEMO_ROLE=org and MEMO_ORG_NAME). --host: loopback, a LAN / VPN (e.g.\n"
-                .. "  Tailscale) address, or 0.0.0.0 — public peers are always refused.\n")
-            return
-        else die("unknown argument: " .. tostring(a)) end
+        else die("unknown argument: " .. tostring(a) .. " (memo serve --help)") end
     end
     if not opts.port or opts.port < 0 or opts.port > 65535 then die("invalid --port") end
 

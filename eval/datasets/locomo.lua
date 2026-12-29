@@ -39,7 +39,7 @@
 --
 -- License: MIT (snap-research/locomo). Public dataset.
 
-local cjson = require("luamemo.json")
+local json = require("luamemo.json")
 
 local M = {}
 
@@ -72,7 +72,7 @@ function M.load(path)
     if not fh then error("locomo: cannot open " .. path .. ": " .. ferr) end
     local raw = fh:read("*a")
     fh:close()
-    local rows, jerr = cjson.decode(raw)
+    local rows, jerr = json.decode(raw)
     if not rows then error("locomo: invalid JSON in " .. path .. ": " .. tostring(jerr)) end
     if type(rows) ~= "table" then
         error("locomo: expected JSON array, got " .. type(rows))

@@ -21,7 +21,8 @@
 -- (deduplicated, evidence remapped) and learned weights (only for scope/kind pairs
 -- the target doesn't have yet). No double push: a dev pushes only events that
 -- touch org replica rows, and those are never copied. Vectors are copied only when
--- both databases share the embedding space (same embedder, same dimension).
+-- both databases share the embedding space (same embedder, same dimension). Tags and metadata
+-- are copied as the store keeps them (store.kept_fields; report.left_out counts what it left out).
 -- A database's identity is its own random id (lm_meta.db_id), whatever path
 -- reaches it.
 
@@ -35,6 +36,7 @@ M.PAGE = 300
 
 local int_list = require("luamemo.federation.common").int_array
 local vec_params = require("luamemo.federation.common").vec_params   -- a vector → BLOB, norm
+local kept_fields = require("luamemo.store").kept_fields   -- (the source can be from before its limits)
 
 local function meta(conn, key) return conn.value("SELECT value FROM lm_meta WHERE key = ?", key) end
 
@@ -53,7 +55,7 @@ function M.run(source, target, opts)
         -- Same embedder + same dimension → vectors copy as-is.
         local copy_vectors = opts.same_space ~= false and sdim ~= nil and (tdim == nil or tdim == sdim)
         local rep = { memories = 0, skipped = 0, reinforcements = 0, retrievals = 0, facts = 0, observations = 0,
-                      weights = 0, reembedded = 0, unembedded = 0, dry_run = opts.dry_run and true or false }
+                      weights = 0, reembedded = 0, unembedded = 0, left_out = 0, dry_run = opts.dry_run and true or false }
         local copied_dim   -- the size of the vectors written (fixes the target's dimension when it has none)
 
         -- Already adopted from this source (re-runs skip them).
@@ -86,7 +88,8 @@ function M.run(source, target, opts)
                     elseif opts.dry_run then
                         rep.memories = rep.memories + 1
                     else
-                        local m = type(r.metadata) == "table" and r.metadata or {}
+                        local tags, m, left_out = kept_fields(r.tags, r.metadata)
+                        rep.left_out = rep.left_out + left_out
                         m.lm_adopted_from = tag .. ":" .. old
                         local v, reembedded = vector_for(r.embedding, (r.title or "") .. "\n" .. (r.body or ""))
                         if v then
@@ -100,7 +103,7 @@ function M.run(source, target, opts)
                             .. "embedding, emb_norm, importance, decay_rate, was_truncated, tier, created_at, updated_at, "
                             .. "consolidated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                             r.scope, r.kind or "fact", r.title or "", r.body or "",
-                            db.json(type(r.tags) == "table" and r.tags or {}), db.json(m), blob, norm,
+                            db.json(tags), db.json(m), blob, norm,
                             tonumber(r.importance) or 1, tonumber(r.decay_rate) or 0, tonumber(r.was_truncated) or 0,
                             tonumber(r.tier) or 1, r.created_at, r.updated_at, r.consolidated_at)
                         local nid = ins and tonumber(ins.id)

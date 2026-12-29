@@ -26,6 +26,30 @@ section("--mode ci: the generated corpus meets the locked baseline", function()
     os.execute("rm -rf " .. q(dir))
 end)
 
+section("LongMemEval: no stored title tells which session is the right one", function()
+    local json, sqlite = require("luamemo.json"), require("luamemo.native.sqlite")
+    local dir = H.tmp_path("recall_bench_" .. util.random_hex(6))
+    os.execute("mkdir -p " .. q(dir))
+    local function turns(text) return { { role = "user", content = text } } end
+    H.write_file(dir .. "/lme.json", json.encode({ { question_id = "q1", question_type = "t", question = "Which bird did I see?",
+        haystack_session_ids = { "answer_1", "ultrachat_2" }, haystack_sessions = { turns("I saw a kestrel."), turns("Soup is warm.") },
+        haystack_dates = { "2023/01/15 (Sun) 14:22", "2023/01/16 (Mon) 14:22" }, answer_session_ids = { "answer_1" } } }))
+    for name, cmd in pairs({ ["longmemeval_run"] = "eval/longmemeval_run.lua --embedder hash --corpus %s --out %s",
+            ["recall_bench"] = "eval/recall_bench.lua --mode ci --corpus %s --out %s" }) do
+        local file = name .. ".db"
+        local corpus = name == "longmemeval_run" and "/lme.json" or "/gen.json"
+        local text, code = H.sh(("MEMO_DB=%s MEMO_NO_MAINTENANCE=1 %s " .. cmd)
+            :format(q(dir .. "/" .. file), q(H.lua_bin()), q(dir .. corpus), q(dir .. "/" .. name .. ".json")))
+        local bench = assert(sqlite.open(dir .. "/" .. file, { readonly = true }))
+        local rows = bench:first("SELECT count(*) AS n, count(DISTINCT title) AS titles, "
+            .. "count(json_extract(metadata, '$.session_id')) AS ids FROM lm_memories WHERE kind = 'session'")
+        bench:close()
+        check(name .. ": every session has the same title, and its id in the metadata", code == 0 and rows.n >= 2 and rows.titles == 1
+            and rows.ids == rows.n, code == 0 and json.encode(rows) or text)
+    end
+    os.execute("rm -rf " .. q(dir))
+end)
+
 section("--mode ci: a drift fails it", function()
     -- the same run with a corpus missing one question cannot meet the baseline (n_questions and the metrics move)
     local dir = H.tmp_path("recall_bench_" .. util.random_hex(6))

@@ -110,7 +110,7 @@ the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
 
 ## The memo CLI
 
-`memo help` lists every flag. The commands:
+`memo help` lists every flag, `memo COMMAND --help` those of one command. The commands:
 
 | Command | What it does |
 |---|---|

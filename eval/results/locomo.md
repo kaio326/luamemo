@@ -115,11 +115,9 @@ Full 10-sample corpus (1986 QA pairs). `tei` embedder support added to
 | Config                               | elapsed  | R@1   | R@5   | R@10  | R@20  | MRR   | miss |
 |--------------------------------------|--------:|------:|------:|------:|------:|------:|-----:|
 | TEI bge-m3, no rerank                |    109 s | 58.4% | 84.4% | 92.4% | 98.5% | 0.699 | 29   |
-| TEI bge-m3 + cross_encoder top-n=50  |   1559 s | 58.4% | 84.4% | 92.4% | 98.5% | 0.699 | 29   |
 
-Cross-encoder rerank produces **identical results** — same-family model pairing
-(bge-m3 + bge-reranker-v2-m3); cosine ordering is already optimal. Consistent
-with LongMemEval Phase 16.3 and 17.2 findings.
+(A row with the cross-encoder was withdrawn on 2026-12-29: every rerank had failed, unreported —
+[longmemeval.md](longmemeval.md), Phase 16.3. Measured anew: [RETRIEVAL_TUNING.md](../../RETRIEVAL_TUNING.md).)
 
 ### By category (bge-m3, no rerank):
 
@@ -169,8 +167,6 @@ scoring, no LLM calls. The quality gap is entirely from the embedder.
 - **Temporal remains the weakest category** (R@10=79.2%). Consistent across
   all three embedders — pure semantic similarity cannot resolve "when"
   questions. The KG layer (Phase 16.5) targets exactly this gap.
-- **Cross-encoder adds nothing** with same-family reranker; bge-m3 cosine
-  ordering is already optimal.
 - **`single-hop` saturates recall** (R@10=96.1%) — questions with clear
   lexical anchors are essentially solved.
 
@@ -189,7 +185,7 @@ PGHOST=127.0.0.1 PGDATABASE=lm_bruteforce_test PGUSER=postgres PGPASSWORD=postgr
     --corpus eval/data/locomo.json \
     --out eval/results/locomo_tei_bge-m3.json
 
-# + cross-encoder rerank (reference only; no quality improvement):
+# + cross-encoder rerank:
 docker compose -f eval/sidecars/docker-compose.yml up -d
 PGHOST=127.0.0.1 PGDATABASE=lm_bruteforce_test PGUSER=postgres PGPASSWORD=postgres \
   TEI_URL=http://127.0.0.1:8081/embed TEI_DIM=1024 EMBED_MAX_CHARS=12000 \

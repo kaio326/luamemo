@@ -48,13 +48,29 @@ usage:
         memo org proposals [list | candidates [--explain] | withdraw <id> | private <id> | public <id>]
         memo org adopt [--dry-run] [--no-switch] | leave
         (set MEMO_ORG_URL + MEMO_ORG_FINGERPRINT — see `memo calibrate --org-url`)
+          pair --wait N          wait up to N seconds for the admin's approval
+          pull --full            fetch every org memory again, not only what changed
+          candidates --explain   also the memories that are not proposed, and why
+          adopt --dry-run        only say what would be copied into the org's database here
+          adopt --no-switch      copy, but keep this project on its own database
   org:  memo org status
         memo org devs [pending | list] | approve <CODE> | remove <user:email | CODE | FINGERPRINT> | clear-pending
-        memo org review [list [--status S]] | show <id> | approve <id> [--supersedes <org id>]
+        memo org review [list [--status S] [--limit N]] | show <id> | approve <id> [--supersedes <org id>]
                         | approve --top N | reject <id> [--reason …] | remove <org memory id>
         memo org directives <path> [--source NAME] [--project NAME] [--dry-run] [--no-prune] [--allow-empty]
         memo org aggregate [--dry-run] [--min-samples N]
         (set MEMO_ROLE=org + MEMO_ORG_NAME — see `memo calibrate --role org`)
+          list --status S        pending (default), approved, rejected, … or all; --limit N: at most N (50)
+          approve --supersedes   the approved org memory this one replaces
+          approve --top N        the N best pending ones
+          reject --reason        kept with the proposal
+          directives --source    the name of this set (default: from the path): a set only ever
+                                 removes its own; --project: for one project, not the whole org
+          directives --dry-run   only list what would change; --no-prune: keep directives whose
+                                 section is gone; --allow-empty: accept a path that holds none,
+                                 which removes the whole set
+          aggregate --dry-run    judge the devs' feedback, promote nothing; --min-samples N: train
+                                 only with N labelled searches or more (default 20)
 ]==]
 
 local die = require("luamemo.cli._common").die_for("org", 2)
@@ -81,11 +97,19 @@ end
 -- ---------------------------------------------------------------------------
 -- dev
 -- ---------------------------------------------------------------------------
+-- What a copy left out of memories (store.kept_fields), in the pull's and adopt's report.
+local function print_left_out(n)
+    if n == 0 then return end
+    line("left out", ("%d metadata or tag field(s): metadata nested too deep, or tags that are no list of words")
+        :format(n))
+end
+
 local function print_pull(s)
     line("org scope", s.org_scope)
     line("pulled", ("%d new/updated, %d unchanged, %d repaired, %d removed (%d page%s%s)"):format(
         s.upserted, s.unchanged, s.repaired, s.deleted, s.pages, s.pages == 1 and "" or "s",
         s.full and ", full resync" or ""))
+    print_left_out(s.left_out)
     line("vectors", s.vectors_reused and "reused from the central (same embedder)" or "re-embedded locally")
     if (s.weights or 0) > 0 then line("weights", s.weights .. " learned model(s) updated") end
     if s.partial then line("note", "time budget reached — the next pull resumes where this stopped") end
@@ -249,6 +273,7 @@ local function run_dev(sub, argv)
             line("with", ("%d reinforcement(s), %d retrieval event(s), %d graph fact(s), %d observation(s), "
                 .. "%d learned weight version(s)"):format(rep.reinforcements, rep.retrievals, rep.facts,
                 rep.observations, rep.weights))
+            print_left_out(rep.left_out)
             if rep.reembedded > 0 then
                 line("re-embedded", rep.reembedded .. " (the org database uses another embedder)")
             end
@@ -262,6 +287,8 @@ local function run_dev(sub, argv)
                 line("database", "this project now uses the org database (" .. show_db(e.db) .. ")")
                 if changed then line("embedder", "now the org database's (" .. tostring(e.embed_sig) .. ")") end
                 line("note", "the old database was not modified — drop it yourself once you are sure")
+                line("note", "what looks like a credential in tags or metadata is [redacted] in the copy: a password "
+                    .. "you kept there is only in the old database — move it to the vault (memo secret-store) first")
             end
         end
     elseif sub == "leave" then

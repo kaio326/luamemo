@@ -260,6 +260,24 @@ section("embedder input too long", function()
     local re = store.reembed_scope("tl")
     check("reembed keeps every row (and vectors return once they fit)", re and #re.errors == 0
         and count("SELECT count(*) FROM lm_memories WHERE scope = 'tl' AND embedding IS NULL") == 0)
+    -- An answer with a null in the vector (a server's NaN): the text has no vector, now or later. Refused as any other
+    -- error, it lost the memory, stopped the copy of many at that row, and had the code map ask again at every read.
+    local usable = fake
+    fake = function(url, opts)
+        if opts.body:find("NULLED", 1, true) then return 200, '{"embedding":[null' .. (",0.5"):rep(383) .. "]}" end
+        return usable(url, opts)
+    end
+    http.request = fake
+    local rn, en = store.write({ scope = "tn", title = "kestrel", body = "NULLED" })
+    check("a null in the server's vector: the memory is kept without one, and the warning says why", rn and rn.warning
+        and rn.warning:find("no usable number at place 1", 1, true) ~= nil
+        and db.value("SELECT embedding IS NULL FROM lm_memories WHERE id = ?", rn.id) == 1, en)
+    local found_n = store.search({ scope = "tn", query = "kestrel", skip_observations = true, skip_feedback = true }) or {}
+    check("… and is found by its words", rn and found_n[1] and found_n[1].id == rn.id)
+    local many = store.write_many({ { scope = "tn", title = "one", body = "plain" }, { scope = "tn", title = "two", body = "NULLED too" },
+        { scope = "tn", title = "three", body = "words" } })
+    check("… also among others written together", many[1].row and many[2].row and many[2].row.warning and many[3].row
+        and not many[3].row.warning, json.encode(many))
     http.request = function() return 503, "service unavailable" end
     local r6, e6 = store.write({ scope = "tl", title = "x", body = "y" })
     check("any other embedder error still fails the write", r6 == nil and tostring(e6):find("503", 1, true) ~= nil)

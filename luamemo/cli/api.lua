@@ -163,9 +163,9 @@ end
 
 -- search
 -- search (luamemo.ops.search): with no --scope, every scope; the facts its query is about
--- come along, as on MCP.
+-- come along, and tier 0 is left out unless it is asked for, as on MCP.
 handlers["search"] = function(p)
-    local rows, facts = ops.search(p)
+    local rows, facts = ops.search(p, { tier_min = require("luamemo.store").DEFAULT_TIER_MIN })
     if not rows then return err_out(facts) end
     out({ ok = true, results = list(rows), facts = #facts > 0 and facts or nil })
 end
