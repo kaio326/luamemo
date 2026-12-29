@@ -16,10 +16,11 @@ local T = H.new("nn bpe")
 local check, section = T.check, T.section
 local bit = require("bit")
 local json = require("luamemo.json")
-local sodium = require("luamemo.native.sodium")
+local util = require("luamemo.util")
 local bpe = require("luamemo.nn.bpe")
 local U = require("luamemo.nn.bpe_unicode")
 local corpus = require("eval.nn.bpe_corpus")
+local pins = require("eval.nn.pins")
 
 local function open_spec(spec) return (H.gguf_open(spec)) end
 
@@ -34,9 +35,6 @@ local function tok_of(o)
     return assert(bpe.from_gguf(g)), g
 end
 local function ids(tok, text, opts) return table.concat(tok:encode(text, opts or { add_special = false }), " ") end
-
-local function hex(s) return (s:gsub(".", function(c) return ("%02x"):format(c:byte()) end)) end
-local function h16(s) return hex(sodium.sha256(s):sub(1, 8)) end
 
 -- GPT-2's byte symbols the small vocabularies use: "Ġ" is the space, "Ã" "©" are é's two bytes
 local SP, E1, E2 = "\196\160", "\195\131", "\194\169"
@@ -72,28 +70,25 @@ section("the Unicode table is llama.cpp's (Unicode 15.1)", function()
 end)
 
 section("conformance: llama.cpp's own answers on 3,469 texts", function()
-    local v = assert(json.decode(assert(io.open("eval/fixtures/bpe/vocab.json")):read("*a")))
+    local v = assert(json.decode(assert(util.read_file("eval/fixtures/bpe/vocab.json"))))
     local g = open_spec(corpus.vocab_gguf(v))
     local tok = assert(bpe.from_gguf(g))
-    local texts = corpus.texts(".")
-    local exp = {}
-    for line in io.lines("eval/fixtures/bpe/expected.txt") do
-        if not line:find("^#") then exp[#exp + 1] = line end
-    end
+    local texts, exp = corpus.texts("."), pins.read("eval/fixtures/bpe/expected.txt")
     check("one answer per text", #exp == #texts, ("%d answers, %d texts"):format(#exp, #texts))
     local bad = { {}, {}, {} }
     for i, t in ipairs(texts) do
         local e0, e1, ep = (exp[i] or ""):match("^(%x+) (%x+) (%x+)$")
         local p = {}
-        for k, piece in ipairs(bpe._pre("smollm", t)) do p[k] = hex(bpe._byte_symbols(piece)) end   -- as llama.cpp prints them
-        if h16(ids(tok, t, { add_special = false, parse_special = false })) ~= e0 then bad[1][#bad[1] + 1] = i end
-        if h16(ids(tok, t, { add_special = true, parse_special = true })) ~= e1 then bad[2][#bad[2] + 1] = i end
-        if h16(table.concat(p, " ")) ~= ep then bad[3][#bad[3] + 1] = i end
+        for k, piece in ipairs(bpe._pre("smollm", t)) do     -- (as llama.cpp prints them)
+            p[k] = util.to_hex(bpe._byte_symbols(piece))
+        end
+        if pins.h16(ids(tok, t, { add_special = false, parse_special = false })) ~= e0 then bad[1][#bad[1] + 1] = i end
+        if pins.h16(ids(tok, t, { add_special = true, parse_special = true })) ~= e1 then bad[2][#bad[2] + 1] = i end
+        if pins.h16(table.concat(p, " ")) ~= ep then bad[3][#bad[3] + 1] = i end
     end
-    local function first(l) return #l == 0 and "" or ("texts " .. table.concat(l, ", ", 1, math.min(#l, 8))) end
-    check("ids, no special tokens: all equal llama.cpp's", #bad[1] == 0, first(bad[1]))
-    check("ids, BOS/EOS and special tokens: all equal llama.cpp's", #bad[2] == 0, first(bad[2]))
-    check("pre-tokenizer pieces: all equal llama.cpp's", #bad[3] == 0, first(bad[3]))
+    check("ids, no special tokens: all equal llama.cpp's", #bad[1] == 0, pins.texts(bad[1]))
+    check("ids, BOS/EOS and special tokens: all equal llama.cpp's", #bad[2] == 0, pins.texts(bad[2]))
+    check("pre-tokenizer pieces: all equal llama.cpp's", #bad[3] == 0, pins.texts(bad[3]))
 end)
 
 section("the pre-tokenizer, rule by rule", function()
@@ -173,6 +168,8 @@ section("special tokens", function()
     check("the longest special first", ids(tok, "<|im_start|>", { add_special = false, parse_special = true }) == "12")
     check("…a shorter user-defined one when the longer is not parsed",
           ids(tok, "<|im_start|>"):match("^11 ") ~= nil, ids(tok, "<|im_start|>"))
+    local alike = tok_of({ tokens = { "<t", "<tool>", "<", "t", "o", "l", ">" }, types = { 4, 4, 1, 1, 1, 1, 1 }, merges = {} })
+    check("…of two user-defined ones that begin alike, the longer", ids(alike, "<tool><t") == "1 0", ids(alike, "<tool><t"))
     check("adjacent and repeated", ids(tok, "<s><s></s>", { add_special = false, parse_special = true }) == "0 0 1")
     check("BOS and EOS when the file asks", ids(tok, "x", { add_special = true }) == "0 10 1")
     check("empty text: BOS and EOS only", ids(tok, "", { add_special = true }) == "0 1")
@@ -194,9 +191,9 @@ section("pieces and token texts", function()
     check("the file's own list is left as the file has it (the empty token stays empty), and is not the tokenizer's",
         file_tokens[2] == "" and tok._tokens ~= file_tokens, tostring(file_tokens[2]))
     check("token → id is there from the start (built with the repeat check); the merge table waits for the first "
-        .. "encode", tok:id("[EMPTY_1]") == 1 and tok:id("old") == 4 and tok._ranks == nil)
+        .. "encode", tok:id("[EMPTY_1]") == 1 and tok:id("old") == 4 and tok._rank_of == nil)
     tok:encode("hi")
-    check("…which builds it", tok._ranks ~= nil)
+    check("…which builds it", tok._rank_of ~= nil)
 end)
 
 section("the piece cache stays bounded", function()

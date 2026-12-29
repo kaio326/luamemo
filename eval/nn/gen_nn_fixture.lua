@@ -39,32 +39,19 @@
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local ffi = require("luamemo.native.loader").ffi
 local F = require("eval.nn.nn_fixture")
+local pins = require("eval.nn.pins")
 local util = require("luamemo.util")
-local q = util.shell_quote
+local q, fail = util.shell_quote, pins.fail
 
 local OUT = "eval/fixtures/nn/expected.txt"
 
-local ref, check_only
-do
-    local i = 1
-    while arg[i] do
-        if arg[i] == "--llama-ref" and arg[i + 1] then ref = arg[i + 1]; i = i + 2
-        elseif arg[i] == "--check-only" then check_only = true; i = i + 1
-        else ref = nil; break end
-    end
-end
-if not ref then
-    io.stderr:write("usage: luajit eval/nn/gen_nn_fixture.lua --llama-ref PATH [--check-only]\n")
-    os.exit(2)
-end
-local function fail(why) io.stderr:write("gen_nn_fixture: ", why, "\n"); os.exit(1) end
+local args = pins.args("luajit eval/nn/gen_nn_fixture.lua --llama-ref PATH [--check-only]", { "--llama-ref" })
+local ref = args["--llama-ref"]
 
-local tmp = util.trim((io.popen("mktemp -d"):read("*a")))
-if tmp == "" then fail("mktemp -d failed") end
+local tmp = pins.tmpdir()
 local paths = F.write(tmp)
 
-local function write(path, text) local f = assert(io.open(path, "wb")); f:write(text); f:close() end
-local function sha(path) return util.to_hex(require("luamemo.native.sodium").sha256(assert(util.read_file(path)))):lower() end
+local function sha(path) return util.to_hex(require("luamemo.native.sodium").sha256(assert(util.read_file(path)))) end
 
 -- an LREF file (llama_ref's output: "LREF", version, rows, cols, then the float32 values) → rows of hex bit strings
 local function lref(path)
@@ -93,7 +80,7 @@ end
 -- llama_ref's logits of the Llama at `path` over the first n tokens, one row (of `vocab` values) a token → hex rows
 local function logits(path, tokens, n, vocab, mode, kv, ctx)
     local ids, o = tmp .. "/ids.txt", tmp .. "/logits.lref"
-    write(ids, table.concat(tokens, " ", 1, n) .. "\n")
+    pins.write(ids, table.concat(tokens, " ", 1, n) .. "\n")
     run(("%s logits %s %s %s --mode %s --fa off --kv %s --ctx %d"):format(q(ref), q(path), q(ids), q(o), mode, kv, ctx))
     local rows, cols = lref(o)
     if #rows ~= n or cols ~= vocab then
@@ -105,7 +92,7 @@ end
 local texts = tmp .. "/texts.txt"
 local lines = {}
 for i, t in ipairs(F.BERT_TEXTS) do lines[i] = table.concat(t, " ") end
-write(texts, table.concat(lines, "\n") .. "\n")
+pins.write(texts, table.concat(lines, "\n") .. "\n")
 
 local out = {
     "# The own engine's hermetic fixture (plan 6.8): what llama.cpp b11829 (x86-64, AVX-512) computes on",
@@ -153,13 +140,4 @@ for _, kr in ipairs(F.KQ_RUNS) do
 end
 os.execute("rm -rf " .. q(tmp))
 
-local text = table.concat(out, "\n") .. "\n"
-if check_only then
-    local have = util.read_file(OUT)
-    if have ~= text then io.write(OUT, " differs from what llama.cpp gives now\n"); os.exit(1) end
-    io.write(OUT, ": the same\n")
-    os.exit(0)
-end
-os.execute("mkdir -p " .. q(OUT:match("^(.*)/")))
-write(OUT, text)
-io.write(("%s: %d lines, %d bytes\n"):format(OUT, #out, #text))
+os.exit(pins.save({ [OUT] = table.concat(out, "\n") .. "\n" }, args))

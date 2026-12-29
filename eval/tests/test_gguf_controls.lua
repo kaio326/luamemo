@@ -17,8 +17,7 @@ pcall(ffi.cdef, "int lmstub_state(int what);")
 -- (the runner keeps MEMO_GGUF_* / MEMO_GEN_* knobs from the shell: the checks set these themselves)
 for _, v in ipairs({ "MEMO_GGUF_THREADS", "MEMO_MAINTAIN_THREADS", "MEMO_GEN_MARKUP" }) do H.unsetenv(v) end
 
-local base = H.tmp_path("gguf_controls")
-os.execute(("rm -rf %q && mkdir -p %q"):format(base, base))
+local base = H.project("gguf_controls")
 local CHATML = "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}"
 local model = base .. "/chatml.model"
 H.write_file(model, CHATML)

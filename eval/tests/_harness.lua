@@ -185,10 +185,11 @@ function H.put(root, rel, text)
     return H.write_file(path, text)
 end
 
---- A project directory of the run holding just `files` ({ [rel] = text }) → its path.
+--- A new directory of the run holding just `files` ({ [rel] = text }; none: empty) → its path.
 function H.project(name, files)
-    local root = H.tmp_path(name)
-    os.execute(("rm -rf %q; mkdir -p %q"):format(root, root))
+    local util, root = require("luamemo.util"), H.tmp_path(name)
+    local q = util.shell_quote(root)
+    assert(util.exec_ok(os.execute(("rm -rf %s && mkdir -p %s"):format(q, q))))
     for rel, text in pairs(files or {}) do H.put(root, rel, text) end
     return root
 end

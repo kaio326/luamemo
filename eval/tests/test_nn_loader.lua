@@ -17,8 +17,7 @@ local mapfile = require("luamemo.nn.mapfile")
 local st = require("luamemo.nn.safetensors")
 local q = util.shell_quote
 
-local base = H.tmp_path("nn_loader_" .. (os.time() % 100000))
-assert(os.execute(("rm -rf %s && mkdir -p %s"):format(q(base), q(base))))
+local base = H.project("nn_loader")
 local n_files = 0
 local function path_of(name) n_files = n_files + 1; return ("%s/%03d_%s.safetensors"):format(base, n_files, name) end
 

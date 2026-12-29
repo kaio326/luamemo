@@ -38,8 +38,7 @@ local F = require("eval.nn.nn_fixture")
 local util = require("luamemo.util")
 local q = util.shell_quote
 
-local base = H.tmp_path("nn_fixture")
-assert(os.execute(("rm -rf %s && mkdir -p %s"):format(q(base), q(base))))
+local base = H.project("nn_fixture")
 
 -- the C library, built as a user builds it (into <data dir>/native)
 local NT = require("eval.nn.nn_test")

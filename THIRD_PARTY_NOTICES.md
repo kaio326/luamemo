@@ -21,9 +21,16 @@ luamemo uses it when lua-cjson is not installed.
 The test suite's WordPiece fixture (`eval/fixtures/wordpiece/`: its texts and its vocabulary) is luamemo's own, made by
 `eval/nn/gen_wordpiece.py`. So is its BPE fixture (`eval/fixtures/bpe/`: a vocabulary learned from those texts and
 others written in `eval/nn/bpe_corpus.lua`, and checksums of llama.cpp's answers), made by `eval/nn/gen_bpe_fixture.lua`,
-and its engine fixture (`eval/fixtures/nn/`: the numbers llama.cpp computes on tiny models of seeded weights that
-`eval/nn/nn_fixture.lua` writes at test time), made by `eval/nn/gen_nn_fixture.lua`. The engine's speed runs read text
-from luamemo's own documents (`eval/fixtures/speed/`).
+its fixture for Gemma 4's kind of tokenizer (`eval/fixtures/spbpe/`: a vocabulary made from the same texts, and
+checksums of Hugging Face tokenizers' answers), made by `eval/nn/gen_spbpe_fixture.lua`, and its engine fixture
+(`eval/fixtures/nn/`: the numbers llama.cpp computes on tiny models of seeded weights that `eval/nn/nn_fixture.lua`
+writes at test time), made by `eval/nn/gen_nn_fixture.lua`. The engine's speed runs read text from luamemo's own
+documents (`eval/fixtures/speed/`).
+
+Two development files hold the settings of Gemma 4's tokenizer (how it reads a text), taken from the `tokenizer.json` of
+Google's [gemma-4-E2B-it-qat-mobile-transformers](https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers)
+(Apache License 2.0, below): `eval/nn/spbpe_write.lua` and `eval/fixtures/spbpe/tokenizer.json`. The second also has the
+names of its special tokens and of its 256 tokens for single bytes; nothing else of its vocabulary was copied.
 
 ## What luamemo downloads when you ask
 

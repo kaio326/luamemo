@@ -1,7 +1,7 @@
--- eval/nn/nn_test.lua — what the engine's tests share (test_nn_kernels, test_nn_llama, test_nn_bert,
--- test_nn_fixture), eval/nn/nn_fixture.lua and eval/nn/quality_check.lua: the C library built as a user builds it, a
--- seeded generator, the GGUF type ids, the scale fields of quantised blocks, a weight's values as the engine reads
--- them, and comparisons.
+-- eval/nn/nn_test.lua — what the engine's tests share (test_nn_*, test_fields), eval/nn/nn_fixture.lua and
+-- eval/nn/quality_check.lua: the C library built as a user builds it, a seeded generator, the GGUF type ids, the scale
+-- fields of quantised blocks, a weight's values as the engine reads them, a model that says what it is told, and
+-- comparisons.
 --
 --   NT.native(base)          the C library built into <base>/data/luamemo/native (nnkern/build.sh, as a user builds
 --                            it) → { K = the pure-Lua twin, N = the library's kernels | nil, S = the library as it
@@ -24,6 +24,10 @@
 --                            spread) (F32 values around + normal() · spread, spread 0.1 when nil); B.ref = { W = { name
 --                            → { d_in, d_out, v, type } }, V = { name → values } }; B.write(path) writes the GGUF, with
 --                            o.tensors_extra added. Needs the test harness.
+--   NT.scripted(ids, n_vocab[, ctx])  → m, a stand-in for a luamemo.nn.llama model of n_vocab tokens that writes `ids`,
+--                            the last one again and again (ctx: 1000 when nil), for luamemo.nn.generate's loop; and its
+--                            logits (the float * every answer of m is written to). m:reset() starts the script over;
+--                            m.prompts and m.steps list what it was asked, in order
 --   NT.cosine(a, b, n)       a: a float *, b: a 1-based list; −1 where it is no number (a NaN in either, a zero
 --                            vector), so that the least of several cosines never forgets one (math.min drops a NaN);
 --                            a check that wants a small cosine must refuse −1
@@ -186,6 +190,26 @@ function NT.model(kv, o, make_weight, normal)
         H.write_file(path, H.gguf({ kv = kept, tensors = tensors }))
     end
     return B
+end
+
+function NT.scripted(ids, n_vocab, ctx)
+    local m = { vocab_size = n_vocab, ctx = ctx or 1000, pos = 0, prompts = {}, steps = {} }
+    local logits, at = ffi.new("float[?]", n_vocab), 0
+    local function nxt()
+        at = math.min(at + 1, #ids)
+        for t = 0, n_vocab - 1 do logits[t] = -1 - t end
+        logits[ids[at]] = 5
+        return logits
+    end
+    function m:reset() self.pos, at = 0, 0 end
+    function m:prompt(p, o)
+        self.prompts[#self.prompts + 1] = p
+        if o and o.cut and o.cut() then return nil end
+        self.pos = self.pos + #p
+        return nxt()
+    end
+    function m:step(id) self.pos = self.pos + 1; self.steps[#self.steps + 1] = id; return nxt() end
+    return m, logits
 end
 
 function NT.cosine(a, b, n)

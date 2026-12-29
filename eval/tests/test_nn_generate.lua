@@ -17,7 +17,6 @@ package.path = "./?.lua;./?/init.lua;" .. package.path
 local H = require("eval.tests._harness")
 local T = H.new("nn generate")
 local check, section, same = T.check, T.section, H.same
-local ffi = require("luamemo.native.loader").ffi
 local bpe = require("luamemo.nn.bpe")
 local chat = require("luamemo.chat")
 local corpus = require("eval.nn.bpe_corpus")
@@ -25,10 +24,9 @@ local generate = require("luamemo.nn.generate")
 local gguf = require("luamemo.nn.gguf")
 local llama = require("luamemo.nn.llama")
 local util = require("luamemo.util")
-local q = util.shell_quote
+local NT = require("eval.nn.nn_test")
 
-local base = H.tmp_path("nn_generate")
-assert(os.execute(("rm -rf %s && mkdir -p %s"):format(q(base), q(base))))
+local base = H.project("nn_generate")
 
 -- A tokenizer of 64 tokens, the fixture's vocabulary size; a token per byte, é, € and the emoji 2, 3 and 4 tokens.
 local VOCAB, START, END = 64, 1, 2
@@ -49,26 +47,7 @@ local function script(s, ...)   -- the ids of a text's bytes, then more ids
     return ids
 end
 
--- A model that writes `ids` (its last again and again), and records what it was asked.
-local function scripted(ids, ctx)
-    local m = { vocab_size = VOCAB, ctx = ctx or 1000, pos = 0, prompts = {}, steps = {} }
-    local logits, i = ffi.new("float[?]", VOCAB), 0
-    local function nxt()
-        i = math.min(i + 1, #ids)
-        for t = 0, VOCAB - 1 do logits[t] = -1 - t end
-        logits[ids[i]] = 5
-        return logits
-    end
-    function m:reset() self.pos = 0 end
-    function m:prompt(p, o)
-        self.prompts[#self.prompts + 1] = p
-        if o and o.cut and o.cut() then return nil end
-        self.pos = self.pos + #p
-        return nxt()
-    end
-    function m:step(id) self.pos = self.pos + 1; self.steps[#self.steps + 1] = id; return nxt() end
-    return m, logits
-end
+local function scripted(ids, ctx) return NT.scripted(ids, VOCAB, ctx) end
 local function run(m, opts)
     opts.stops = opts.stops or STOPS
     return generate.run(m, tok, { 5, 6, 7 }, opts)
@@ -198,7 +177,7 @@ section("refusals", function()
 end)
 
 section("on the fixture's Llama", function()
-    local NAT = require("eval.nn.nn_test").native(base)
+    local NAT = NT.native(base)
     local path = require("eval.nn.nn_fixture").write(base).llama
     local g = assert(gguf.open(path))
     for _, ks in ipairs({ { "the twin", NAT.K }, NAT.N and { "the C library", NAT.S } or nil }) do
@@ -232,5 +211,5 @@ section("on the fixture's Llama", function()
     end
 end)
 
-os.execute("rm -rf " .. q(base))
+os.execute("rm -rf " .. util.shell_quote(base))
 T.finish()

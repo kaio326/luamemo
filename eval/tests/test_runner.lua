@@ -13,8 +13,7 @@ local check, section = T.check, T.section
 local util = require("luamemo.util")
 local q = util.shell_quote
 
-local base = H.tmp_path("runner_" .. (os.time() % 100000))
-assert(os.execute(("rm -rf %s && mkdir -p %s"):format(q(base), q(base))))
+local base = H.project("runner")
 
 section("a test file never waits for the runner's stdin", function()
     -- (the stand-in reads its stdin to the end, then passes; run on the real test file it is given, it ignores it)

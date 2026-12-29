@@ -401,8 +401,7 @@ section("G", function()
     check("… among all kinds too", found[1] and found[1].kind == "dependency", found[1] and found[1].title)
 
     -- memo index update, on this database, which takes no symbol row.
-    local home = H.tmp_path("sync-home")
-    os.execute(("rm -rf %q; mkdir -p %q"):format(home, home))
+    local home = H.project("sync-home")
     local env = H.memo_env(home, root) .. (" MEMO_SCOPE=repo:sync MEMO_EMBEDDER=hash MEMO_DB=%q"):format(os.getenv("MEMO_DB"))
     put("app/more.lua", "local M = {}\nfunction M.more() end\nreturn M\n")
     local out = H.with_trigger("no_symbols", "BEFORE INSERT ON lm_memories WHEN NEW.kind = 'symbol' BEGIN "

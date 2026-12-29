@@ -41,9 +41,10 @@
 -- (so an answer's size is bounded by its number of tokens) give nil and a reason.
 
 local bit = require("bit")
+local common = require("luamemo.nn.bpe_common")
 
 local band, bor = bit.band, bit.bor
-local byte, char, sub, find = string.byte, string.char, string.sub, string.find
+local byte, char, sub = string.byte, string.char, string.sub
 local concat = table.concat
 
 local M = {}
@@ -261,80 +262,23 @@ M._pre = function(name, text)          -- the pieces, as strings (tests and the 
 end
 
 -- ── BPE merges over one piece ──────────────────────────────────────────────────────────────────────────────────
--- llama.cpp's llm_tokenizer_bpe_session: a queue of adjacent pairs ordered by merge rank, then by position; a pair
--- popped after one of its sides changed is skipped (its sides no longer read as they did).
--- An entry is { rank, left, right, left's text, right's text }: the lower rank first, then the leftmost.
-local function less(x, y) return x[1] < y[1] or (x[1] == y[1] and x[2] < y[2]) end
-
-local function heap_push(h, e)
-    local i = #h + 1
-    h[i] = e
-    while i > 1 do
-        local p = math.floor(i / 2)
-        if not less(e, h[p]) then break end
-        h[i], h[p] = h[p], e
-        i = p
-    end
-end
-
-local function heap_pop(h)
-    local top, n = h[1], #h
-    local last = h[n]
-    h[n] = nil
-    n = n - 1
-    if n > 0 then
-        local i = 1
-        h[1] = last
-        while true do
-            local l, r, m = 2 * i, 2 * i + 1, i
-            if l <= n and less(h[l], h[m]) then m = l end
-            if r <= n and less(h[r], h[m]) then m = r end
-            if m == i then break end
-            h[i], h[m] = h[m], h[i]
-            i = m
-        end
-    end
-    return top
-end
-
 local Tok = {}
 Tok.__index = Tok
 
+local function joined(_, a, b) return a .. b end
+
 -- The ids of one byte-encoded piece, `syms` its symbols (one per byte, GPT-2-encoded).
 function Tok:_merge(syms, ns, out, no)
-    local ranks, vocab = self._ranks, self._vocab
-    local nxt, prv = {}, {}
-    for i = 1, ns do nxt[i] = i < ns and i + 1 or -1; prv[i] = i - 1 end
-    local heap = {}
-    local function pair(l, r)
-        if l < 1 or r < 1 then return end
-        local rank = ranks[syms[l] .. " " .. syms[r]]   -- (Tok:_tables says why this is llama.cpp's pair)
-        if rank then heap_push(heap, { rank, l, r, syms[l], syms[r] }) end
-    end
-    for i = 2, ns do pair(i - 1, i) end
-    while heap[1] do
-        local e = heap_pop(heap)
-        local l, r = e[2], e[3]
-        if syms[l] and syms[r] and syms[l] == e[4] and syms[r] == e[5] then
-            syms[l] = e[4] .. e[5]
-            syms[r] = false
-            nxt[l] = nxt[r]
-            if nxt[r] > 0 then prv[nxt[r]] = l end
-            pair(prv[l], l)
-            pair(l, nxt[l])
-        end
-    end
-    for i = 1, ns do
+    local vocab = self._vocab
+    for i = 1, common.merge(syms, ns, self._rank_of, joined) do
         local s = syms[i]
-        if s then
-            local id = vocab[s]
-            if id then
-                no = no + 1; out[no] = id
-            else
-                for k = 1, #s do                      -- each byte of the part, as a one-byte token, if one exists
-                    local b = vocab[sub(s, k, k)]
-                    if b then no = no + 1; out[no] = b end
-                end
+        local id = vocab[s]
+        if id then
+            no = no + 1; out[no] = id
+        else
+            for k = 1, #s do                          -- each byte of the part, as a one-byte token, if one exists
+                local b = vocab[sub(s, k, k)]
+                if b then no = no + 1; out[no] = b end
             end
         end
     end
@@ -350,12 +294,12 @@ end
 -- ("", "") — are never looked up, as in llama.cpp. Keyed this way the table is one insert per merge, with no strings
 -- made and no table per left part: built in a few ms, not ~20 (plan 7.8).
 function Tok:_tables()
-    if self._ranks then return end
+    if self._rank_of then return end
     local ranks = {}
     for i, m in ipairs(self._merges) do
         if ranks[m] == nil then ranks[m] = i - 1 end
     end
-    self._ranks = ranks
+    self._rank_of = function(a, b) return ranks[a .. " " .. b] end
     self._cache, self._ncache = {}, 0
 end
 
@@ -394,34 +338,13 @@ function Tok:encode(text, opts)
     local add_special = opts.add_special ~= false
     local parse_special = opts.parse_special == true
     self:_tables()
-    -- 1. special tokens, longest first: the fragments become { text } or { id }
-    local frags = (#text > 0) and { { text = text } } or {}
-    for _, sp in ipairs(self._specials) do
-        if parse_special or sp.type == T_USER then
-            local nf = {}
-            for _, f in ipairs(frags) do
-                if f.text then
-                    local s, init = f.text, 1
-                    while true do
-                        local a, b = find(s, sp.text, init, true)
-                        if not a then break end
-                        if a > init then nf[#nf + 1] = { text = sub(s, init, a - 1) } end
-                        nf[#nf + 1] = { id = sp.id }
-                        init = b + 1
-                    end
-                    if init <= #s then nf[#nf + 1] = { text = sub(s, init) } end
-                else
-                    nf[#nf + 1] = f
-                end
-            end
-            frags = nf
-        end
-    end
+    -- 1. the special tokens
+    local frags = common.fragments(text, parse_special and self._specials or self._user_specials)
     -- 2–5.
     local out, no = {}, 0
     if add_special and self.add_bos then no = no + 1; out[no] = self.bos end
     for _, f in ipairs(frags) do
-        if f.id then no = no + 1; out[no] = f.id else no = self:_text(f.text, out, no) end
+        if type(f) == "number" then no = no + 1; out[no] = f else no = self:_text(f, out, no) end
     end
     if add_special and self.add_eos then no = no + 1; out[no] = self.eos end
     return out
@@ -528,22 +451,26 @@ local function load(g)
     if add_bos and not bos then return nil, "add_bos_token is set but there is no BOS token" end
     if add_eos and not eos then return nil, "add_eos_token is set but there is no EOS token" end
 
-    -- the special tokens, longest first (llama.cpp sorts by length only; equal lengths here go by id)
-    local specials = {}
+    -- the special tokens, longest first (llama.cpp sorts by length only; equal lengths here go by id), and those of them
+    -- that are matched in any text
+    local specials, user = {}, {}
     for i = 1, n do
         local ty = types[i]
         if ty == T_UNKNOWN or ty == T_CONTROL or ty == T_USER then
-            specials[#specials + 1] = { id = i - 1, text = tokens[i], type = ty }
+            specials[#specials + 1] = { id = i - 1, text = tokens[i] }
         end
     end
     table.sort(specials, function(a, b)
         if #a.text ~= #b.text then return #a.text > #b.text end
         return a.id < b.id
     end)
+    for _, sp in ipairs(specials) do
+        if types[sp.id + 1] == T_USER then user[#user + 1] = sp end
+    end
 
     return setmetatable({
         n_vocab = n, bos = bos, eos = eos, add_bos = add_bos, add_eos = add_eos, pre = pre,
-        _tokens = tokens, _vocab = vocab, _types = types, _merges = merges, _specials = specials,
+        _tokens = tokens, _vocab = vocab, _types = types, _merges = merges, _specials = specials, _user_specials = user,
     }, Tok)
 end
 

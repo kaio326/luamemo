@@ -32,8 +32,7 @@ local util = require("luamemo.util")
 local tensor = require("luamemo.nn.tensor")
 local q = util.shell_quote
 
-local base = H.tmp_path("nn_kernels")
-assert(os.execute(("rm -rf %s && mkdir -p %s"):format(q(base), q(base))))
+local base = H.project("nn_kernels")
 
 -- the library, built as a user builds it (into <data dir>/native)
 local NT = require("eval.nn.nn_test")

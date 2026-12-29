@@ -262,8 +262,7 @@ end)
 -- With the stand-in shim: what reaches the model.
 
 local have_cc = (H.sh("command -v cc")) ~= ""
-local base = H.tmp_path("chat_format")
-os.execute(("rm -rf %q && mkdir -p %q"):format(base, base))
+local base = H.project("chat_format")
 
 local function build(name, flags) return H.stub_shim(base .. "/" .. name .. ".so", flags) end
 local shims = have_cc and {

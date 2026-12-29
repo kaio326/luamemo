@@ -19,8 +19,7 @@ local check, section, finish = T.check, T.section, T.finish
 local repo = (H.sh("pwd"))
 local lua = (H.sh("command -v '" .. H.lua_bin():gsub("'", "'\\''") .. "'"))
 local have_cc = (H.sh("command -v cc")) ~= ""
-local base = H.tmp_path("layouts")
-os.execute(("rm -rf %q && mkdir -p %q"):format(base, base))
+local base = H.project("layouts")
 
 -- The module and C paths of the caller without what could supply luamemo (the checkout, the
 -- working directory): only where the dependencies (luasocket …) are.

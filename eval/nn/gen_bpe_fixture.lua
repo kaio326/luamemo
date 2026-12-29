@@ -24,10 +24,14 @@
 package.path = "./?.lua;" .. package.path
 local json = require("luamemo.json")
 local bpe = require("luamemo.nn.bpe")
-local sodium = require("luamemo.native.sodium")
 local W = require("eval.nn.gguf_write")
 local corpus = require("eval.nn.bpe_corpus")
-local util = require("luamemo.util")
+local pins = require("eval.nn.pins")
+local q = require("luamemo.util").shell_quote
+local quoted = require("luamemo.vendor.dkjson").quotestring
+
+local args = pins.args("luajit eval/nn/gen_bpe_fixture.lua --llama-ref PATH --unicode-check PATH [--check-only]",
+    { "--llama-ref", "--unicode-check" })
 
 local REPO = "."
 local FIXDIR = REPO .. "/eval/fixtures/bpe"
@@ -37,21 +41,6 @@ local SPECIALS = {   -- text, token type (llama_token_type)
     { "<|endoftext|>", 3 }, { "<|im_start|>", 3 }, { "<|im_end|>", 3 }, { "<tool>", 4 }, { "<unk>", 2 },
     { "<|im", 4 }, { "", 1 }, { "<old>", 5 },
 }
-
-local args = {}
-do
-    local i = 1
-    while i <= #arg do
-        local a = arg[i]
-        if a == "--check-only" then args.check = true
-        elseif (a == "--llama-ref" or a == "--unicode-check") and arg[i + 1] then args[a] = arg[i + 1]; i = i + 1
-        else io.stderr:write("usage: gen_bpe_fixture.lua --llama-ref PATH --unicode-check PATH [--check-only]\n"); os.exit(2) end
-        i = i + 1
-    end
-    if not args["--llama-ref"] or not args["--unicode-check"] then
-        io.stderr:write("usage: gen_bpe_fixture.lua --llama-ref PATH --unicode-check PATH [--check-only]\n"); os.exit(2)
-    end
-end
 
 -- GPT-2's bytes_to_unicode (luamemo.nn.bpe's; llama.cpp's answers check it)
 local BYTE_ENC = {}
@@ -134,46 +123,25 @@ local vocab = {
     bos_token_id = 0, eos_token_id = 2, add_bos_token = true, add_eos_token = true,
 }
 
-local gguf_spec = corpus.vocab_gguf   -- the GGUF llama.cpp reads; the test writes the same one
-
 -- ── llama.cpp's answers ─────────────────────────────────────────────────────────────────────────────────────────
-local tmp = assert(io.popen("mktemp -d")):read("*l")
-local function q(s) return util.shell_quote(s) end
-local function write(path, s) local f = assert(io.open(path, "wb")); f:write(s); f:close() end
-local function lines_of(cmd)
-    local p = assert(io.popen(cmd))
-    local out = {}
-    for l in p:lines() do out[#out + 1] = l end
-    local ok = p:close()
-    if not ok then io.stderr:write("failed: " .. cmd .. "\n"); os.exit(1) end
-    return out
-end
-write(tmp .. "/vocab.gguf", W.bytes(gguf_spec(vocab)))
-write(tmp .. "/texts.bin", table.concat(texts, "\0"))
-local ids0 = lines_of(q(args["--llama-ref"]) .. " tokenize " .. q(tmp .. "/vocab.gguf") .. " " .. q(tmp .. "/texts.bin")
-                      .. " --add 0 --special 0")
-local ids1 = lines_of(q(args["--llama-ref"]) .. " tokenize " .. q(tmp .. "/vocab.gguf") .. " " .. q(tmp .. "/texts.bin")
-                      .. " --add 1 --special 1")
-local pieces = lines_of(q(args["--unicode-check"]) .. " split smollm " .. q(tmp .. "/texts.bin"))
+local tmp = pins.tmpdir()
+pins.write(tmp .. "/vocab.gguf", W.bytes(corpus.vocab_gguf(vocab)))     -- (the test writes the same file)
+pins.write(tmp .. "/texts.bin", table.concat(texts, "\0"))
+local tokenize = q(args["--llama-ref"]) .. " tokenize " .. q(tmp .. "/vocab.gguf") .. " " .. q(tmp .. "/texts.bin")
+local ids0 = pins.lines_of(tokenize .. " --add 0 --special 0")
+local ids1 = pins.lines_of(tokenize .. " --add 1 --special 1")
+local pieces = pins.lines_of(q(args["--unicode-check"]) .. " split smollm " .. q(tmp .. "/texts.bin"))
 os.execute("rm -rf " .. q(tmp))
 for _, l in ipairs({ ids0, ids1, pieces }) do
-    if #l ~= #texts then io.stderr:write(("%d answers for %d texts\n"):format(#l, #texts)); os.exit(1) end
+    if #l ~= #texts then pins.fail(("%d answers for %d texts"):format(#l, #texts)) end
 end
 
-local function h(s)
-    return (sodium.sha256(s):sub(1, 8):gsub(".", function(c) return ("%02x"):format(c:byte()) end))
-end
+local h = pins.h16
 local exp = { ("# %d texts: sha256[:16] of llama.cpp's ids (add 0, special 0), ids (add 1, special 1), "
                .. "pre-tokenizer pieces (hex, space-separated)"):format(#texts) }
 for i = 1, #texts do exp[#exp + 1] = h(ids0[i]) .. " " .. h(ids1[i]) .. " " .. h(pieces[i]) end
 -- vocab.json written in a fixed layout (luamemo.json's two backends order keys and escape "/" differently, and
 -- --check-only compares bytes)
-local function jstr(s)
-    return '"' .. s:gsub('[%c"\\]', function(c)
-        if c == '"' then return '\\"' elseif c == "\\" then return "\\\\" end
-        return ("\\u%04x"):format(c:byte())
-    end) .. '"'
-end
 local function jlist(list, enc)
     local o = {}
     for i, v in ipairs(list) do o[i] = enc(v) end
@@ -181,31 +149,17 @@ local function jlist(list, enc)
 end
 local vocab_json = table.concat({
     "{",
-    '  "note": ' .. jstr(vocab.note) .. ",",
+    '  "note": ' .. quoted(vocab.note) .. ",",
     '  "bos_token_id": ' .. vocab.bos_token_id .. ', "eos_token_id": ' .. vocab.eos_token_id .. ",",
     '  "add_bos_token": ' .. tostring(vocab.add_bos_token) .. ', "add_eos_token": ' .. tostring(vocab.add_eos_token) .. ",",
-    '  "tokens": ' .. jlist(tokens, jstr) .. ",",
+    '  "tokens": ' .. jlist(tokens, quoted) .. ",",
     '  "token_type": ' .. jlist(types, tostring) .. ",",
-    '  "merges": ' .. jlist(file_merges, jstr),
+    '  "merges": ' .. jlist(file_merges, quoted),
     "}",
 }, "\n") .. "\n"
 assert(json.decode(vocab_json).tokens[#tokens] == tokens[#tokens], "vocab.json does not read back")
-local files = {
+print(("%d texts, %d tokens, %d merges"):format(#texts, #tokens, #file_merges))
+os.exit(pins.save({
     [FIXDIR .. "/vocab.json"] = vocab_json,
     [FIXDIR .. "/expected.txt"] = table.concat(exp, "\n") .. "\n",
-}
-
-if args.check then
-    local same = true
-    for path, text in pairs(files) do
-        local f = io.open(path, "rb")
-        local cur = f and f:read("*a")
-        if f then f:close() end
-        if cur ~= text then same = false; print(path .. ": DIFFERS from what the generator writes") end
-    end
-    if same then print("bpe fixture: matches") end
-    os.exit(same and 0 or 1)
-end
-os.execute("mkdir -p " .. q(FIXDIR))
-for path, text in pairs(files) do write(path, text); print("wrote " .. path) end
-print(("%d texts, %d tokens, %d merges"):format(#texts, #tokens, #file_merges))
+}, args))

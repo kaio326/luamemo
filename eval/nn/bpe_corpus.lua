@@ -3,6 +3,9 @@
 -- tokenizer gives the same; both build the list here, so nothing but the answers is stored.
 --
 --   require("eval.nn.bpe_corpus").texts(repo) → { text, … }   (repo: the checkout's root)
+--   .sp_texts(repo) → those, then the edges of a SentencePiece-style vocabulary and mixes with its markers
+--                     (luamemo.nn.spbpe, plan 8.7a, checked against Hugging Face's tokenizers:
+--                     eval/nn/gen_spbpe_fixture.lua)
 --   .vocab_gguf(v) → an eval/nn/gguf_write spec of a vocabulary-only GGUF (v: eval/fixtures/bpe/vocab.json's table)
 --   .byte_vocab(markers, bytes[, size]) → tokens, types, id_of_byte: a small vocabulary for it, a token per byte
 --
@@ -13,11 +16,13 @@
 -- No text holds a NUL byte: llama_ref reads the texts NUL-separated.
 
 local json = require("luamemo.json")
+local rng = require("eval.lib").rng
 
 local M = {}
 
 M.SEED = 20261210
 M.MIXES = 1400
+M.SP_MIXES = 600
 
 local function u(cp)
     if cp < 0x80 then return string.char(cp) end
@@ -54,7 +59,7 @@ local EDGES = {
     "https://example.com/a?b=c&d=e#f", "user@example.org", "C:\\Users\\x", "#!/bin/bash\nset -eu\n", "$HOME/~",
 }
 
--- code point blocks the mixes draw from (ASCII three times as often)
+-- code point blocks the mixes draw from (ASCII three times as often; none holds a surrogate)
 local POOLS = {
     { 0x20, 0x7E }, { 0x20, 0x7E }, { 0x20, 0x7E }, { 0xA0, 0x24F }, { 0x370, 0x3FF }, { 0x400, 0x4FF },
     { 0x590, 0x6FF }, { 0x900, 0x97F }, { 0xE00, 0xE7F }, { 0x1100, 0x11FF }, { 0x2000, 0x206F }, { 0x2070, 0x22FF },
@@ -63,6 +68,22 @@ local POOLS = {
 }
 local WORDS = { " ", "  ", "\n", "\t", "'s", "'ll", "123", "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<tool>",
                 "<|im" }
+
+-- Add n random texts of 1 to 40 parts to `out`: one part in `one_in` is of `words`, the others a code point of POOLS.
+local function mixes(out, n, words, one_in)
+    local rnd = rng(M.SEED)
+    for _ = 1, n do
+        local parts = {}
+        for i = 1, rnd(40) do
+            if rnd(one_in) == 1 then parts[i] = words[rnd(#words)]
+            else
+                local p = POOLS[rnd(#POOLS)]
+                parts[i] = u(p[1] + rnd(p[2] - p[1] + 1) - 1)
+            end
+        end
+        out[#out + 1] = table.concat(parts)
+    end
+end
 
 -- The keys llama.cpp needs to load a vocabulary alone (llama_ref tokenize loads vocab_only). v.tokens, v.token_type
 -- (nil: every token normal), v.merges (nil: none); v.model / v.pre (nil: gpt2 / smollm); v.bos_token_id,
@@ -106,34 +127,40 @@ end
 
 function M.texts(repo)
     local out = {}
-    local function add(s)
-        assert(not s:find("\0", 1, true), "bpe_corpus: a text holds a NUL")
-        if #s > 0 then out[#out + 1] = s end
-    end
     for line in io.lines(repo .. "/eval/fixtures/wordpiece/corpus.jsonl") do
         local t = json.decode(line).text
-        if not t:find("\0", 1, true) then add(t) end
+        if t ~= "" and not t:find("\0", 1, true) then out[#out + 1] = t end
     end
-    for _, e in ipairs(EDGES) do add(e) end
-    local seed = M.SEED
-    local function rnd(n)
-        seed = (seed * 1103515245 + 12345) % 2147483648
-        return seed % n + 1
+    for _, e in ipairs(EDGES) do out[#out + 1] = e end
+    mixes(out, M.MIXES, WORDS, 6)
+    return out
+end
+
+-- What such a vocabulary has and GPT-2's does not: a space is the character ▁ (which a text can hold itself), the runs
+-- of a line break, of a space and of a tab have the first ranks of all merges (up to 31 long in Gemma 4's), a byte is a
+-- token written <0x0A>, and other markers. (<spare0>, [ledger], <grid> and <loud> are ordinary tokens that no merge
+-- makes; the names are made up, none is in Gemma's vocabulary.)
+local SP = u(0x2581)
+local SP_EDGES = {
+    SP, " " .. SP .. " ", "a" .. SP .. "b", SP .. SP .. "x", "\r", "a\rb", "\v\v x", "a" .. u(0xA0) .. "b", u(0xAD) .. "x",
+    u(0xFFFD), u(0xE000), u(0xE0041) .. "x", u(0x1F600) .. u(0x1F3FD), "\n<|turn>", " <|turn> ", "\n<turn|>\n",
+    "<|turn>user\nhi<turn|>\n<|turn>model\n", "<|turn><turn|>", "<turn|><|turn>", "<|turn", "<|turn>>", "<<|turn>",
+    "<|image|><image|><|image>", "<|\"|>x<|\"|>", "a <bos> b", "<bos><eos><pad><unk><mask>", "<|think|>",
+    "<|channel>thought\nx<channel|>y", "<spare0>", "<spare99> x", "[ledger]", "<grid><tr><td>x</td></tr></grid>",
+    "<0x0A>", "<0x0a> <0xFF>", "</s><s>", "<loud>b</loud> <h1>t</h1>",
+}
+local SP_WORDS = { " ", "  ", "   ", "\n", "\n\n", "\n\n\n", "\t", "\t\t", SP, "<|turn>", "<turn|>", "<bos>", "<eos>", "<|\"|>",
+                   "<|turn", "turn|>", "<spare0>", "<grid>", "<0x0A>", "user\n", "model\n", " the ", "the", "tion", " and ", "ing " }
+
+function M.sp_texts(repo)
+    local out = M.texts(repo)
+    for n = 1, 36 do
+        for _, c in ipairs({ "\n", " ", "\t", SP, "\r\n", " \n", "ab" }) do out[#out + 1] = c:rep(n) end
+        out[#out + 1] = "a" .. ("\n"):rep(n) .. "b"
+        out[#out + 1] = "a" .. (" "):rep(n) .. "b"
     end
-    local target = #out + M.MIXES
-    while #out < target do
-        local parts = {}
-        for _ = 1, rnd(40) do
-            if rnd(6) == 1 then
-                parts[#parts + 1] = WORDS[rnd(#WORDS)]
-            else
-                local p = POOLS[rnd(#POOLS)]
-                local cp = p[1] + rnd(p[2] - p[1] + 1) - 1
-                if not (cp >= 0xD800 and cp <= 0xDFFF) then parts[#parts + 1] = u(cp) end
-            end
-        end
-        add(table.concat(parts))
-    end
+    for _, e in ipairs(SP_EDGES) do out[#out + 1] = e end
+    mixes(out, M.SP_MIXES, SP_WORDS, 2)
     return out
 end
 

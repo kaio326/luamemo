@@ -4,11 +4,12 @@
 -- the answer there, and a time box ends it within a token's work, or in the prompt within a layer's.
 --
 --   local r = generate.run(m, tok, prompt, opts)
---       m: a luamemo.nn.llama model (reset here: the answer starts from an empty cache) · tok: its luamemo.nn.bpe
+--       m: a luamemo.nn.llama model (reset here: the answer starts from an empty cache) · tok: its tokenizer, a
+--           luamemo.nn.bpe or a luamemo.nn.spbpe
 --       prompt: text in the model's chat format (chat.wrap: control tokens in it are read as such, the BOS / EOS the
 --           file asks for added), or a list of token ids used as they are
---       opts.stops: { [id] = true }, the ids an answer ends at (chat.stops) — required: without them no answer is ever
---           whole (`ended` is never "stop")
+--       opts.stops: { [id] = true }, the ids an answer ends at (chat.stops for a GGUF, the tokenizer's `ends` for a
+--           luamemo.nn.spbpe) — required: without them no answer is ever whole (`ended` is never "stop")
 --       opts.max_tokens: the most tokens to write (default 256)
 --       opts.deadline: a time (seconds since the epoch, a fraction allowed; as os.time() gives it) to stop at: checked
 --           before every computation — the prompt and each of its layers, then each token's step. What is computed by
@@ -62,7 +63,7 @@ end
 
 function M.run(m, tok, prompt, opts)
     local stops = opts and opts.stops
-    if type(stops) ~= "table" then error("generate: opts.stops is needed (luamemo.chat's stops)", 2) end
+    if type(stops) ~= "table" then error("generate: opts.stops is needed (chat.stops, or a luamemo.nn.spbpe's ends)", 2) end
     local max_tokens = opts.max_tokens or M.MAX_TOKENS
     if type(max_tokens) ~= "number" or max_tokens < 1 then error("generate: max_tokens must be 1 or more", 2) end
     local deadline, on_token = opts.deadline, opts.on_token

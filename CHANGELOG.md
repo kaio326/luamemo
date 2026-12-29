@@ -272,6 +272,21 @@ shared helpers, are development tooling.
   whose tokenizer and weights hold different numbers of tokens, or with a token of more than 512 bytes of text, is
   refused with a reason. A time limit ends it within one token, or inside a long prompt
   within one layer's work: up to about 0.1 s late with SmolLM2 360M on one core. Nothing in luamemo uses it yet.
+- **Added (development): a model's answer as a JSON object that always parses (plan Phase 8.2).** `luamemo.fields`
+  starts the model inside `{ "title": "`, lets it write its own words, finds where each text really ends (quotation
+  marks a model forgot to escape, an object or code quoted in the text, or fields nobody asked for, do not break it)
+  and writes the JSON itself. A model that writes on after its object is stopped. With luamemo's own engine, SmolLM2
+  360M gave a valid object for 12 of 12 batches of real notes, where 1 of 12 could be read before. Valid is not useful:
+  those notes keep 0.8 % of the facts, against 28 % when the same model writes plain text. Nothing in luamemo uses it
+  yet.
+- **Added (development): Gemma 4's tokenizer in pure Lua (plan Phase 8.7).** `luamemo.nn.spbpe` cuts a text into the
+  numbered pieces Gemma 4 reads, number for number as Hugging Face's `tokenizers` does with Google's own
+  tokenizer.json: no difference over each of the 262,144 tokens' own texts, 60,000 random mixes of them, this
+  repository's files and 8,487 real notes. llama.cpp gives the same but for two things: it reads seven of Gemma's
+  special tokens in any text, and half a surrogate pair as a character. The vocabulary (11 MB) stays in the model's
+  file and is read there: opening it takes about 10 ms and 1.6 MB of Lua's memory, where the same tables in Lua take
+  55 MB. The byte-level tokenizer (`luamemo.nn.bpe`) shares its merging code, which made it about 12 % faster on its
+  test texts, with the same answers. Nothing in luamemo uses the new tokenizer yet.
 - **Added (development): a small classifier on frozen vectors, `luamemo.nn.head`.** Multinomial logistic regression
   trained in pure Lua (soft targets, a temperature fitted on held-out data, nothing allocated per training step); its
   saved weights carry the embedding space they were trained in and are refused in any other. Nothing in luamemo uses it

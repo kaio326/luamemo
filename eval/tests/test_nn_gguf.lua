@@ -15,8 +15,7 @@ local util = require("luamemo.util")
 local gguf = require("luamemo.nn.gguf")
 local q = util.shell_quote
 
-local base = H.tmp_path("nn_gguf_" .. (os.time() % 100000))
-assert(os.execute(("rm -rf %s && mkdir -p %s"):format(q(base), q(base))))
+local base = H.project("nn_gguf")
 local n_files = 0
 local function write_raw(name, bytes)
     n_files = n_files + 1
