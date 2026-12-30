@@ -671,17 +671,29 @@ local t1 = socket.gettime() - t0
 -- (this bare server isn't set up as an org: any answer — 404 — shows it was served)
 check("a slow client doesn't hold the server: the next request is answered at once", s1 ~= nil and t1 < 1.5,
     ("%s in %.2fs"):format(tostring(s1), t1))
+-- That client counts as open until the server has seen it close, a moment after the answer. One more while it does
+-- would be the third, and the first client would make room for it: the server is right, the test would be early.
+local function logged(line, n)
+    for _ = 1, 100 do
+        if H.count_of(H.slurp(clog) or "", line) >= n then return end
+        socket.sleep(0.05)
+    end
+end
+logged("GET /federation/key 404", 1)
 -- Newer, and never sends: the server heard from it last when it accepted it, so once that is logged nothing of it
 -- is left to read, however long the server is held up.
 local slow2 = dial(cport)
 local function accepted() return H.count_of(H.slurp(clog) or "", "ACCEPTED\n") end
-for _ = 1, 100 do if accepted() >= 3 then break end socket.sleep(0.05) end
+logged("ACCEPTED\n", 3)
 check("the server has accepted both unfinished connections", accepted() == 3, accepted())
 -- The server is stopped while the older one sends more and a third client connects, so it finds both at once: it
 -- must read what arrived before it chooses who makes room (it chose first until 2026-12-24, and closed the client
 -- that had just sent something whenever the server had been held up: macOS CI).
 os.execute("kill -STOP " .. cpid)
 slow1:send("X-Trickle: 1\r\n")                               -- the older one keeps sending
+-- (Sent first is not there first: TCP keeps the order within a connection, not between two. On a busy machine the new
+-- connection was there and this line not yet, 2 times in 605. So it gets the time to arrive, the server still stopped.)
+socket.sleep(0.3)
 local third = dial(cport, WHOLE)                             -- 2 open + this one > 2 per address
 os.execute("kill -CONT " .. cpid)
 local s2 = status_of(third)
