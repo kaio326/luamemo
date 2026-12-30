@@ -9,6 +9,7 @@
 --   local w, err = safetensors.open(path)  → weights | nil, why
 --   w:names()                              → the tensor names, sorted
 --   w:tensor(name)                         → { dtype, shape, numel, bytes, ptr } | nil, why  (ptr: const uint8_t*)
+--   w:random(name)                         → advice: this tensor is read a row here and a row there (mapfile's random)
 --   w.metadata                             → the file's __metadata__ table ({} when it has none)
 --   w:close()                              → unmaps; a tensor's ptr must not be used after it
 --
@@ -86,6 +87,12 @@ function Weights:tensor(name)
     local ptr, err = self._map:range(self._data + t.a, t.bytes)
     if not ptr then return nil, err end
     return { dtype = t.dtype, shape = t.shape, numel = t.numel, bytes = t.bytes, ptr = ptr }
+end
+
+function Weights:random(name)
+    local t = self._tensors[name]
+    if not t then return nil, "safetensors: no tensor " .. tostring(name) end
+    return self._map:random(self._data + t.a, t.bytes)
 end
 
 function Weights:close() self._map:close() end

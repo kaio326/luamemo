@@ -386,14 +386,14 @@ section("a whole run: before / after", function()
     check("a slower engine is a regression: exit 4", code == 4, out)
     check("…named, after a second measurement", out:find("REGRESSION", 1, true) and out:find("again (flagged)", 1, true), out)
     check("…while its output is the same", not out:find("OUTPUTS DIFFER", 1, true) and out:find("after = before", 1, true), out)
-    -- an engine that computes something else: a checkout whose llama.lua steps the next token instead
+    -- an engine that computes something else: a checkout whose lm.lua steps the next token instead
     local alt = base .. "/alt"
     assert(os.execute(("mkdir -p %s/eval/nn && cp -r luamemo %s/ && cp eval/nn/speed_run.lua %s/eval/nn/"):format(
         q(alt), q(alt), q(alt))))
-    local src = H.slurp(alt .. "/luamemo/nn/llama.lua")
-    local changed, n = src:gsub("one%[1%] = token\n", "one[1] = (token + 1) %% self.vocab_size\n")
-    check("the changed checkout was made (one line of llama.lua)", n == 1)
-    H.write_file(alt .. "/luamemo/nn/llama.lua", changed)
+    local src = H.slurp(alt .. "/luamemo/nn/lm.lua")
+    local changed, n = src:gsub("one%[1%] = one, token\n", "one[1] = one, (token + 1) %% m.vocab_size\n")
+    check("the changed checkout was made (one line of lm.lua)", n == 1)
+    H.write_file(alt .. "/luamemo/nn/lm.lua", changed)
     local o2, c2 = bench(("%s --kinds step --a . --a-lib %s --b %s --b-lib %s"):format(common, q(NAT.path), q(alt), q(NAT.path)))
     check("an engine that computes otherwise fails: exit 4, OUTPUTS DIFFER", c2 == 4 and o2:find("OUTPUTS DIFFER", 1, true), o2)
     local o3, c3 = bench(("%s --a . --b %s"):format(common, q(base)))

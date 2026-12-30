@@ -4,6 +4,7 @@
 --
 --   local map, err = mapfile.open(path)   → { ptr = const uint8_t*, size = bytes } | nil, why
 --   map:range(offset, length)             → a pointer to [offset, offset+length) | nil, why (never past the end)
+--   map:random(offset, length)            → advice to the system: that part is read here and there, don't read ahead
 --   map:close()                           → unmaps (also done when the map is collected); idempotent
 --
 -- What it refuses, before any pointer exists: a path that is not a readable file (a directory, a FIFO — opened
@@ -26,7 +27,9 @@ pcall(ffi.cdef, [[
     int   munmap(void *addr, size_t length);
     char *strerror(int errnum);
 ]])
+pcall(ffi.cdef, "int madvise(void *addr, size_t length, int advice); int getpagesize(void);")
 local C = ffi.C
+local MADV_RANDOM = 1   -- (Linux and macOS alike)
 
 local M = {}
 
@@ -53,6 +56,18 @@ function Map:range(offset, length)
         return nil, ("mapfile: bytes %s+%s are not inside the file (%d bytes)"):format(tostring(offset), tostring(length), self.size)
     end
     return self.ptr + offset
+end
+
+--- Advice: `length` bytes at `offset` are read a little at a time, all over (a table looked up by row), so a read should
+--- bring in only the pages it touches, not the ones after them. Nothing depends on it: a system that refuses reads
+--- ahead as before. → true | nil, why (a range outside the file).
+function Map:random(offset, length)
+    local p, err = self:range(offset, length)
+    if not p then return nil, err end
+    local page = C.getpagesize()
+    local skip = (page - offset % page) % page   -- (whole pages only: the first may hold what comes before the range)
+    if length > skip then C.madvise(ffi.cast("void *", p + skip), length - skip, MADV_RANDOM) end
+    return true
 end
 
 function Map:close()

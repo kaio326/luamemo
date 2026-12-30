@@ -20,6 +20,10 @@
 --   tensor.vector(g, name, n)      → float * to a copy of the tensor's n values | nil, why: a norm's weights or a
 --                                    bias (F32, F16 or BF16), read through their bits; a value that is not a finite
 --                                    number is refused (luamemo.native.floats)
+--   tensor.finite(name, p, n)      → p | nil, why: n floats at p, of the tensor `name`, are all finite numbers (their
+--                                    bits read). For a copy, not the file: the bits checked are then the bits used,
+--                                    whatever the file does after
+--   tensor.kernels(opts)           → opts.kernels (a luamemo.nn.kernels table), else kernels.load() | nil, why
 --   tensor.TYPES                   the GGUF type names the kernels compute → the kernels' names
 --   tensor.row(k, w, i, out)       weight w's row i as w.d_in floats into out (an F32 row read through its bits,
 --                                  the others dequantised by the kernels k)
@@ -34,7 +38,7 @@
 --       L.weight(name, d_in, d_out, matmul)      tensor.weight; `matmul`: read by matmuls only, so computed as
 --                                    llama.cpp computes it (kernels.matmul_type: repacked, where it does that)
 --       L.vector(name, n, optional)              tensor.vector (nil: absent and optional)
---       L.kernels(opts)            → opts.kernels, else kernels.load()
+--       L.kernels(opts)            tensor.kernels
 
 local ffi = require("luamemo.native.loader").ffi
 local floats = require("luamemo.native.floats")
@@ -99,6 +103,19 @@ function M.weight(g, name, d_in, d_out)
     return { name = name, type = kt, d_in = d_in, d_out = d_out, row_bytes = rb, ptr = t.ptr }
 end
 
+function M.finite(name, p, n)
+    if floats.first_nonfinite(ffi.cast("const uint32_t *", p), 0, n) then
+        return nil, name .. " holds a value that is not a finite number"
+    end
+    return p
+end
+
+function M.kernels(opts)
+    if opts.kernels then return opts.kernels end
+    local k, why = kernels.load()
+    return k, not k and tostring(why) or nil
+end
+
 function M.vector(g, name, n)
     local t, err = g:tensor(name)
     if not t then return nil, err end
@@ -113,11 +130,7 @@ function M.vector(g, name, n)
     else
         return nil, ("%s is %s: a vector must be F32, F16 or BF16"):format(name, t.type)
     end
-    -- (the copy checked, not the file: the bits checked are the bits used, whatever the file does after)
-    if floats.first_nonfinite(ffi.cast("const uint32_t *", out), 0, n) then
-        return nil, name .. " holds a value that is not a finite number"
-    end
-    return out
+    return M.finite(name, out, n)
 end
 
 function M.row(k, w, i, out)
@@ -177,9 +190,8 @@ function M.loader(g, arch)
     end
     function L.kernels(opts)
         if L.err then return end
-        local k, why = opts.kernels, nil
-        if not k then k, why = kernels.load() end
-        if not k then refuse(tostring(why)) end
+        local k, why = M.kernels(opts)
+        if not k then refuse(why) end
         return k
     end
     return L

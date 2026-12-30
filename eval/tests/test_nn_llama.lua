@@ -24,7 +24,7 @@
 --   * what the engine does not compute is refused by name: another architecture, rope scaling, rope_freqs, experts,
 --     a rope dimension that is not the head size, a weight type it has no kernel for, a wrong shape, a norm that holds
 --     a NaN; bad options and tokens outside the vocabulary are errors.
---   * LuaJIT records no trace through llama.lua (it turns the compiler off for its own functions, plan 7.9 (f))
+--   * LuaJIT records no trace through llama.lua or lm.lua (they turn the compiler off for their functions, plan 7.9 (f))
 -- Bit-exactness with llama.cpp itself is a dev check on real models (plan.md 6.7: CI has no llama.cpp).
 --
 --   luajit eval/tests/run.lua --only nn_llama
@@ -335,7 +335,7 @@ section("constants: each from the file's metadata, or llama.cpp's default when t
     local mb = assert(open_model(B_path, { kernels = K }))
     check("B: no freq_base in the file → 10000; no scale → 1/sqrtf(head size) as a float",
         mb.constants.freq_base == 10000 and mb.constants.kq_scale == f32(1 / f32(math.sqrt(64))))
-    check("B: the default context is the file's, at most 4096", mb.ctx == 4096 and llama.MAX_DEFAULT_CTX == 4096)
+    check("B: the default context is the file's, at most 4096", mb.ctx == 4096)
     check("B: a cache of f16 unless asked", mb.kv == "f16")
     local p0 = write_model("scale0", { d = 32, n_layer = 1, n_ff = 32, n_head = 2, n_head_kv = 2, vocab = 4,
         ctx_train = 16, eps = 1e-6, scale = 0 })
@@ -874,7 +874,7 @@ section("tokens and options: errors, not guesses", function()
             tostring(err))
     end
     check("a refused token leaves the position", m.pos == 0)
-    for _, o in ipairs({ { ctx = 0 }, { ctx = 2.5 }, { ctx = "8" } }) do
+    for _, o in ipairs({ { ctx = 0 }, { ctx = 2.5 }, { ctx = "8" }, { ctx = 0 / 0 }, { ctx = 1 / 0 }, { ctx = 2 ^ 24 + 1 } }) do
         local mm, why = open_model(A_path, { kernels = K, ctx = o.ctx })
         check(("ctx %s is refused"):format(tostring(o.ctx)), mm == nil and why:find("ctx", 1, true), why)
     end
@@ -1088,10 +1088,10 @@ section("luamemo.nn.tensor directly: vectors of each type, the refusals, buffers
     g:close()
 end)
 
--- plan 7.9 (f): llama.lua turns LuaJIT's compiler off for its own functions (a trace through the graph was recorded
--- until it was too long, retried, given up: 30–45 ms in a process's first prompt). A trace may still start elsewhere
--- and reach a llama.lua function: the recorder then sees its header (pc 0), finds the compiler off for it and stops
--- there. Any instruction of a body recorded means a trace went into the graph.
+-- plan 7.9 (f): llama.lua, and lm.lua which holds its step, turn LuaJIT's compiler off (a trace through the graph was
+-- recorded until it was too long, retried, given up: 30–45 ms in a process's first prompt). A trace may still start
+-- elsewhere and reach one of their functions: the recorder then sees its header (pc 0), finds the compiler off for it
+-- and stops there. Any instruction of a body recorded means a trace went into the graph.
 section("LuaJIT compiles none of llama.lua (its graph runs interpreted; the kernels' wrappers compiled)", function()
     if not jit.status() then
         io.write("[INFO] the JIT compiler is off in this LuaJIT: nothing to check\n")
@@ -1103,7 +1103,8 @@ section("LuaJIT compiles none of llama.lua (its graph runs interpreted; the kern
     local function on_record(_, func, pc)
         recorded = recorded + 1
         local fi = funcinfo(func, pc)
-        if pc ~= 0 and (fi.source or ""):find("luamemo/nn/llama.lua", 1, true) then
+        local source = fi.source or ""
+        if pc ~= 0 and (source:find("luamemo/nn/llama.lua", 1, true) or source:find("luamemo/nn/lm.lua", 1, true)) then
             in_llama = in_llama + 1
             where[#where + 1] = fi.loc
         end
@@ -1123,7 +1124,7 @@ section("LuaJIT compiles none of llama.lua (its graph runs interpreted; the kern
     jit.attach(on_record)
     check("12 prompts and 480 steps ran", ok, err)
     check("traces were recorded meanwhile (the check is not vacuous)", recorded > 0, recorded)
-    check("not one instruction of a llama.lua function's body recorded", in_llama == 0,
+    check("not one instruction of a llama.lua or lm.lua function's body recorded", in_llama == 0,
         ("%d, first at %s"):format(in_llama, tostring(where[1])))
 end)
 

@@ -112,7 +112,7 @@ value is in the result for the caller to compare.
 ### The engine's arithmetic: `nn/kern_check.sh`, `nn/arch_check.sh`, `nn/pool_check.sh`, `nn/quality_check.lua`
 
 The checks for a change to `nnkern/nnkern.c`, beside the test suite
-(`luajit eval/tests/run.lua --only nn_kernels,nn_llama,nn_bert,nn_fixture`). The three scripts build into a temporary
+(`luajit eval/tests/run.lua --only nn_kernels,nn_codes,nn_llama,nn_bert,nn_gemma4,nn_fixture`). The three scripts build into a temporary
 directory with `nnkern/build.sh`'s own flags and exit 1 on any difference. The library computes the same bits on every
 machine with one exception (plan 7.14): on arm64 with the dot product and half-precision arithmetic it starts on a fast
 path that rounds otherwise. There the checks compare both: the exact code (`nn_exact(1)`, in Lua `k.exact(true)`) bit
@@ -120,13 +120,33 @@ for bit, the fast path within limits.
 
 | Script | What it proves | What it needs |
 |---|---|---|
-| `kern_check.sh` | ggml's bits: all 2^32 floats through the half conversions, quantised blocks, dots, matmuls, attention, softmax, SwiGLU, the Hadamard transform, layer norm and GELU. Not RMS norm, RoPE or the residual add: `test_nn_fixture` compares those with llama.cpp, as part of whole models | a built llama.cpp with its x86-64 AVX-512 CPU library (`LLAMA_DIR`, default `~/llama.cpp`); not in CI |
+| `kern_check.sh` | ggml's bits: all 2^32 floats through the half conversions, quantised blocks, dots, matmuls, attention, softmax, SwiGLU, the Hadamard transform, layer norm and GELU. Not RMS norm, RoPE or the residual add: `test_nn_fixture` compares those with llama.cpp, as part of whole models. Nor the kernels over 2-, 4- and 8-bit codes (`nnkern/codes.h`), which ggml does not have: `test_nn_codes` compares them with their definition and the Lua twin | a built llama.cpp with its x86-64 AVX-512 CPU library (`LLAMA_DIR`, default `~/llama.cpp`); not in CI |
 | `arch_check.sh` | the same bits from the AVX-512, AVX2 and portable builds and from four arm64 builds (the baseline, with the dot product, and the exact code of the two with a fast path); the fast path's kernels, and no others, differ, each within its tolerance | x86-64 Linux, an aarch64 cross compiler and `qemu-user` (CI job `arch-check`) |
 | `pool_check.sh` | the same bits at any thread count, and a thread pool that survives forks, two callers and exit | a C compiler (the suite runs it) |
 | `quality_check.lua` | on real models, the library as it ships is as good as its exact code: a text's perplexity within 1 %, the same top token at 93 % of the positions or more, embeddings at a cosine of 0.999 or more, the nearest text as near. Exit 4 past a limit; without a fast path every bit must be the same | GGUF files (CI job `speed-arm`, on `speed_models.lua`'s) |
 
 Run `kern_check.sh` also with `--portable`, `--avx2` and `--asan`, and `pool_check.sh` with `--tsan` and `--asan`; each
 script's header lists its options.
+
+### Gemma 4's file: `nn/gemma4_convert.lua`
+
+`luamemo.nn.gemma4` and `luamemo.nn.spbpe` read one safetensors file of luamemo's own form (described at the top of
+`luamemo/nn/gemma4.lua`): the weights as Google trained them, 2, 4 or 8 bits each, laid out as the kernels read them,
+with the tokenizer beside them. This makes it, 2.0 GB in half a minute, the same bytes every time:
+
+```bash
+luajit eval/nn/gemma4_convert.lua DIR OUT
+# DIR: model.safetensors, config.json, tokenizer.json and generation_config.json of
+#      google/gemma-4-E2B-it-qat-mobile-transformers (the revision is named in the script's header)
+```
+
+What the engine does not compute is refused by name: every setting of the language model and every tensor of the file is
+either read or on the list of what is left out on purpose, each with its reason (`LEFT_OUT` and `OTHER` in
+`nn/gemma4_write.lua`): the parts that see and hear, the K and V weights of the layers that use another layer's, the
+scales of an 8-bit K/V cache, the model's last step 30·tanh(x / 30), which keeps the order of the scores, and the
+settings of training, of the tokenizer and of how the file is stored or run. Its tests, `test_nn_gemma4`, write a small
+model of Google's form, convert it and compare the engine with a plain float64 calculation of the same graph; no
+download is needed.
 
 ### The engine's speed against llama.cpp: `nn/speed_bench.lua`
 

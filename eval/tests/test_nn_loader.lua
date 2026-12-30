@@ -163,6 +163,38 @@ section("mapfile: every read is inside the file", function()
     check("no path: refused", mapfile.open(nil) == nil and mapfile.open("") == nil)
 end)
 
+section("random: the system is told not to read ahead, from the first page that begins in the range to its last", function()
+    ffi.cdef("int getpagesize(void);")
+    local page = ffi.C.getpagesize()
+    local p = write_st("random", {
+        a = { dtype = "U8", shape = { 3 * page }, data_offsets = { 0, 3 * page } },
+        t = { dtype = "U8", shape = { 4 * page }, data_offsets = { 3 * page, 7 * page } },
+    }, ("x"):rep(7 * page))
+    local w = assert(st.open(p))
+    -- how many bytes of the file's mapping carry the advice ("rr" in Linux's /proc/self/smaps)
+    local function advised()
+        local text, sum = H.slurp("/proc/self/smaps"), 0
+        if not text or not text:find("VmFlags:", 1, true) then return nil end
+        local size
+        for line in text:gmatch("[^\n]+") do
+            local from, to, path = line:match("^(%x+)%-(%x+) %S+ %S+ %S+ %d+%s*(.*)$")
+            if from then size = path:sub(-#"random.safetensors") == "random.safetensors" and tonumber(to, 16) - tonumber(from, 16) end
+            if size and line:find("^VmFlags:.* rr") then sum = sum + size end
+        end
+        return sum
+    end
+    local before = advised()
+    check("a tensor of the file", w:random("t") == true)
+    if before then
+        -- (t starts inside a page, after the header: its first page may hold what comes before it)
+        check("before: none; after: t's pages but the first", before == 0 and advised() == 4 * page, tostring(advised()))
+    end
+    check("one it does not have", select(2, w:random("u")):find("no tensor u", 1, true) ~= nil)
+    check("the bytes are what they were", ffi.string(w:tensor("t").ptr, 4 * page) == ("x"):rep(4 * page))
+    w:close()
+    check("closed: refused", w:random("t") == nil)
+end)
+
 -- ---------------------------------------------------------------------------------------------------------------
 -- A seeded fuzz: random bytes of a valid file's header replaced; whatever opens must keep every tensor inside it.
 section("fuzz: random byte flips in a valid header", function()

@@ -4,8 +4,8 @@
 -- the answer there, and a time box ends it within a token's work, or in the prompt within a layer's.
 --
 --   local r = generate.run(m, tok, prompt, opts)
---       m: a luamemo.nn.llama model (reset here: the answer starts from an empty cache) · tok: its tokenizer, a
---           luamemo.nn.bpe or a luamemo.nn.spbpe
+--       m: a luamemo.nn.llama or luamemo.nn.gemma4 model (reset here: the answer starts from an empty cache) · tok: its
+--           tokenizer, a luamemo.nn.bpe or a luamemo.nn.spbpe
 --       prompt: text in the model's chat format (chat.wrap: control tokens in it are read as such, the BOS / EOS the
 --           file asks for added), or a list of token ids used as they are
 --       opts.stops: { [id] = true }, the ids an answer ends at (chat.stops for a GGUF, the tokenizer's `ends` for a

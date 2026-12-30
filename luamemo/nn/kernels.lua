@@ -1,8 +1,9 @@
 -- luamemo.nn.kernels — the own engine's arithmetic, native or pure Lua, behind one interface (plan Phase 6.6).
 -- The native library is nnkern/nnkern.c built by nnkern/build.sh into <data dir>/native/nnkern.so; without it the
 -- pure-Lua twin (luamemo.nn.kernels_pure) gives the same results, slower. What the kernels compute is llama.cpp's
--- arithmetic on the same file (D17): see nnkern.c's header. On arm64 the native library may round some sums
--- differently, to be fast there: k.exact.
+-- arithmetic on the same file (D17): see nnkern.c's header; but the kernels of whole numbers (k.codes …) are luamemo's
+-- own, for a model llama.cpp has no kernels for. On arm64 the native library may round some sums differently, to be
+-- fast there: k.exact.
 --
 --   local k, why = kernels.load({ kernels = "auto" | "native" | "pure", path = "/…/nnkern.so" })
 --       auto (the default): the native library when it is there, else the twin. A library that is there but can't be
@@ -52,7 +53,7 @@
 --   k.softmax(s, n, npad, scale)         attention's softmax in place on n scores, of a row llama.cpp makes npad long
 --   k.swiglu(g, u, rows, n, out)         out = silu(g)·u on rows of n (out may be u)
 --   k.add(x, y, n)                       x = x + y (the residual)
---   k.attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, ctx, npos, npad, scale, S, kq, kp, A)
+--   k.attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, ctx, npos, npad, scale, S, kq, kp, A[, window])
 --                                        one layer's attention for n rows, every head (blocks of rows of a head shared
 --                                        among the threads): the rows are the last n of npos positions, already in the
 --                                        cache of ctx positions and kind kv (kernels.KV: K position by position,
@@ -68,7 +69,8 @@
 --                                        takes it). Scratch S: kernels.attn_scratch(ctx, hd) floats (a slot for each
 --                                        thread). kq, kp: nil, or n·nh rows of npad floats (row t·nh + i) whose first
 --                                        visible ones get the scores before / probabilities after the softmax (a
---                                        trace). Q and A: n rows of nh·hd floats
+--                                        trace). Q and A: n rows of nh·hd floats. window (a causal attention, without
+--                                        a trace): a row sees only the last `window` of its positions, itself included
 --   k.store_v(kv, x, rows, width, Vc, pos, ctx)  rows of width floats (a position's every kv head) into the V of a
 --                                        cache of ctx positions as positions pos … pos + rows − 1: value c of row r at
 --                                        ((p / KV_BLOCK)·width + c)·KV_BLOCK + p % KV_BLOCK, p = pos + r, as halves
@@ -84,9 +86,35 @@
 --                                        to whole blocks) | nil, why; untouched pages of a mapped buffer cost no memory
 --   k.layer_norm(x, n, eps, w, b, out)   BERT's layer norm of n floats, times w, plus b (b may be nil; out may be x)
 --   k.gelu(x, n, out)                    GELU as llama.cpp's table gives it (out may be x)
+--   k.scale(x, n, s)                     x = x·s
+--   A model whose matmuls work on whole numbers (plan 8.7b, luamemo.nn.gemma4): rows of 8-bit codes, each with the
+--   sum of its codes (int8_t *q, int32_t *sum). Whole sums, so the same bits on every build, arm64's fast path too.
+--   k.codes(x, rows, n, inv, q, sum)     rows of n floats → codes: x·inv rounded half to even, clipped to −128 … 127
+--                                        → how many x were NaN (no code can say so: the caller must stop at any)
+--   k.codes_gate(g, u, T, rows, n, q, sum), k.codes_gatef(g, y, T, rows, n, q, sum)
+--                                        T[g + 128]·u (codes) or ·y (floats) → codes the same way, and the same
+--                                        answer: T a gate's 256 activations, times the scales
+--   k.codes16(x, n, q, sum)              n floats → 16-bit codes round(x / step), as two rows of n codes at q (the
+--                                        high byte, then the low one) with their two sums; n at most CODE_MAX_WIDE →
+--                                        the step: the largest |x| / 32000; NaN when an x is no finite number, 1 when
+--                                        every |x| is below 32000·2^−126 (the codes are 0 in both cases)
+--   k.codes_linear(w, x, sum, rows, mode, f, q, out)
+--                                        rows of codes x (their sums at sum) times the weight w = { ptr, m, bits, d_in,
+--                                        d_out }: codes of 2, 4 or 8 bits in kernels.code_tile's layout, one float
+--                                        scale m[j] a row. y = (the exact whole sum)·m[j]; mode "codes": y made a code,
+--                                        into q and, times f, into out (either may be nil); "floats": y·f into out;
+--                                        "wide": x is codes16's two rows (w of 2 bits, d_in at most CODE_MAX_WIDE),
+--                                        y·f of the one row they make into out
+--   k.codes_row(W, stride, bits, n, scale, add, out)
+--                                        one weight row as floats: code·scale into out, or added to it (add true). Its
+--                                        groups of 4 bytes are stride bytes apart: 64 in a tile, 4 on its own
+--   kernels.code_tile(bits, d_in, d_out) → the bytes of such a weight, the bytes of a tile (16 rows) | nil, why (d_out
+--                                        a multiple of 16, d_in of 32 / bits and at most CODE_MAX_IN). Row j's code of
+--                                        input i: tile j / 16, byte 64·(i / (4·S)) + 4·(j % 16) + i % 4 of it, bits
+--                                        bits·(i / 4 % S) on, S = 8 / bits; stored as code + 2^(bits − 1)
 --   k.threads([n])                       compute with n threads (the caller's and n − 1 workers, plan 7.3): k.linear,
---                                        k.attention, k.swiglu, and k.quant, k.store_v and the row operations from
---                                        16,384 values; no n: ask. → the count in force. Any count gives the same
+--                                        k.codes_linear, k.attention, k.swiglu, and k.quant, k.store_v and the row
+--                                        operations from 16,384 values; no n: ask. → the count in force. Any count gives the same
 --                                        bits (each output is one thread's whole dot). The twin computes on the
 --                                        caller's thread: 1.
 --   k.threads_state()                    → workers running, workers asleep (for the tests)
@@ -108,7 +136,7 @@ local util = require("luamemo.util")
 
 local M = {}
 
-M.ABI = 16
+M.ABI = 17
 -- the instruction sets a build may need (nnkern.h's NN_ISA_*, by build.sh's --isa names): a library needing one that
 -- nn_isa_cpu() lacks is refused (x86-64's v2 … avxvnni; arm64's dotprod, fp16, i8mm)
 M.ISA = { v2 = 0x01, v3 = 0x02, v4 = 0x04, vnni512 = 0x08, avxvnni = 0x10, dotprod = 0x20, fp16 = 0x40, i8mm = 0x80 }
@@ -243,10 +271,37 @@ M.ATTN_FIELDS = [[
     const float *Q;
     const void *Kc, *Vc;
     float *S, *kq, *kp, *A;
-    int kv, causal, n, nh, group, hd, npos, npad;
+    int kv, causal, window, n, nh, group, hd, npos, npad;
     float scale;
 ]]
 local attn_args = ffi.typeof("struct {" .. M.ATTN_FIELDS .. "}")
+-- nn_codes_linear's, the same way (nnkern.h's struct nn_codes_linear)
+M.CODES_FIELDS = [[
+    const int8_t *x;
+    const int32_t *sum;
+    const uint8_t *W;
+    const float *m;
+    int8_t *q;
+    float *out;
+    int bits, rows, d_in, d_out, round, wide;
+    float f;
+]]
+local codes_args = ffi.typeof("struct {" .. M.CODES_FIELDS .. "}")
+
+-- (Σ of d_in products of an unsigned 8-bit weight and a code fits 32 bits up to CODE_MAX_IN; 256·high + low of
+-- nn_codes16's rows with 2-bit weights up to CODE_MAX_WIDE)
+M.CODE_MAX_IN, M.CODE_MAX_WIDE = 65536, 16384
+function M.code_tile(bits, d_in, d_out)
+    if bits ~= 2 and bits ~= 4 and bits ~= 8 then return nil, "kernels: codes of 2, 4 or 8 bits, not " .. tostring(bits) end
+    if type(d_in) ~= "number" or d_in < 1 or d_in % (32 / bits) ~= 0 or d_in > M.CODE_MAX_IN then
+        return nil, ("kernels: a row of %d-bit codes holds a multiple of %d values, at most %d, not %s"):format(bits,
+            32 / bits, M.CODE_MAX_IN, tostring(d_in))
+    end
+    if type(d_out) ~= "number" or d_out < 1 or d_out % 16 ~= 0 then
+        return nil, ("kernels: codes lie in tiles of 16 rows, not %s"):format(tostring(d_out))
+    end
+    return d_in * bits / 8 * d_out, d_in * 2 * bits
+end
 
 local CDEF = [[
     int  nn_abi(void);
@@ -298,6 +353,13 @@ local CDEF = [[
     void nn_store_v(int kv, const float *x, int rows, int width, void *Vc, int pos);
     void nn_layer_norm(const float *x, int n, float eps, const float *w, const float *b, float *out);
     void nn_gelu(const float *x, int n, float *out);
+    void nn_scale(float *x, int n, float s);
+    int  nn_codes(const float *x, int rows, int n, float inv, int8_t *q, int32_t *sum);
+    int  nn_codes_gate(const int8_t *g, const int8_t *u, const float *T, int rows, int n, int8_t *q, int32_t *sum);
+    int  nn_codes_gatef(const int8_t *g, const float *y, const float *T, int rows, int n, int8_t *q, int32_t *sum);
+    float nn_codes16(const float *x, int n, int8_t *q, int32_t *sum);
+    void nn_codes_linear(const void *args);
+    void nn_codes_row(const uint8_t *W, int stride, int bits, int n, float scale, int add, float *out);
     void nn_dequant_f16(const void *src, int n, float *out);
     void nn_dequant_bf16(const void *src, int n, float *out);
     void nn_dequant_q8_0(const void *src, int n, float *out);
@@ -338,7 +400,7 @@ local function finite(v) return type(v) == "number" and v == v and v ~= math.hug
 -- The checked interface over a table of nn_* functions (the library's namespace or the twin).
 local function wrap(fns, name, path)
     local k = { name = name, path = path }
-    local at = attn_args()   -- (k.attention's, filled at every call)
+    local at, ct = attn_args(), codes_args()   -- (k.attention's and k.codes_linear's, filled at every call)
     function k.quant(vt, x, rows, n, out)
         if not (TYPE[vt] and TYPE[vt].quant) then error("kernels.quant: no conversion to " .. tostring(vt), 2) end
         local _, why = M.row_bytes(vt, n)
@@ -401,7 +463,7 @@ local function wrap(fns, name, path)
         if not count(n) or x == nil or y == nil then error("kernels.add: bad count or pointer", 2) end
         fns.nn_add(x, y, n)
     end
-    function k.attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, ctx, npos, npad, scale, S, kq, kp, A)
+    function k.attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, ctx, npos, npad, scale, S, kq, kp, A, window)
         local t = M.KV[kv]
         if not t then error(("kernels.attention: no cache of kind %s (%s)"):format(tostring(kv), M.kv_names()), 2) end
         if type(causal) ~= "boolean" then error("kernels.attention: causal is true or false, not " .. tostring(causal), 2) end
@@ -416,7 +478,11 @@ local function wrap(fns, name, path)
                 :format(t.k, TYPE[t.k][1], hd), 2)
         end
         at.Q, at.Kc, at.Vc, at.S, at.kq, at.kp, at.A = Q, Kc, Vc, S, kq, kp, A
+        if window ~= nil and not (positive(window) and causal and kq == nil and kp == nil) then
+            error("kernels.attention: a window is a whole number ≥ 1, of a causal attention without a trace", 2)
+        end
         at.kv, at.causal, at.n, at.nh, at.group, at.hd = t.id, causal and 1 or 0, n, nh, group, hd
+        at.window = window or 0
         at.npos, at.npad, at.scale = npos, npad, scale
         fns.nn_attention(at)
     end
@@ -438,6 +504,60 @@ local function wrap(fns, name, path)
     function k.gelu(x, n, out)
         if not count(n) or x == nil or out == nil then error("kernels.gelu: bad count or pointer", 2) end
         fns.nn_gelu(x, n, out)
+    end
+    function k.scale(x, n, s)
+        if not count(n) or not finite(s) or x == nil then error("kernels.scale: bad count, scale or pointer", 2) end
+        fns.nn_scale(x, n, s)
+    end
+    function k.codes(x, rows, n, inv, q, sum)
+        if not (count(rows) and positive(n) and finite(inv)) or x == nil or q == nil or sum == nil then
+            error("kernels.codes: bad count, scale or pointer", 2)
+        end
+        return fns.nn_codes(x, rows, n, inv, q, sum)
+    end
+    function k.codes_gate(g, u, T, rows, n, q, sum)
+        if not (count(rows) and positive(n)) or g == nil or u == nil or T == nil or q == nil or sum == nil then
+            error("kernels.codes_gate: bad count or pointer", 2)
+        end
+        return fns.nn_codes_gate(g, u, T, rows, n, q, sum)
+    end
+    function k.codes_gatef(g, y, T, rows, n, q, sum)
+        if not (count(rows) and positive(n)) or g == nil or y == nil or T == nil or q == nil or sum == nil then
+            error("kernels.codes_gatef: bad count or pointer", 2)
+        end
+        return fns.nn_codes_gatef(g, y, T, rows, n, q, sum)
+    end
+    function k.codes16(x, n, q, sum)
+        if not positive(n) or n > M.CODE_MAX_WIDE or x == nil or q == nil or sum == nil then
+            error("kernels.codes16: bad count or pointer", 2)
+        end
+        return fns.nn_codes16(x, n, q, sum)
+    end
+    function k.codes_linear(w, x, sum, rows, mode, f, q, out)
+        local size, why = M.code_tile(w.bits, w.d_in, w.d_out)
+        if not size then error(why, 2) end
+        if mode ~= "codes" and mode ~= "floats" and mode ~= "wide" then
+            error("kernels.codes_linear: mode is codes, floats or wide, not " .. tostring(mode), 2)
+        end
+        if mode == "wide" and not (w.bits == 2 and rows == 2 and w.d_in <= M.CODE_MAX_WIDE) then
+            error(("kernels.codes_linear: wide takes two rows and a weight of 2 bits and at most %d inputs")
+                :format(M.CODE_MAX_WIDE), 2)
+        end
+        if not (count(rows) and finite(f)) or w.ptr == nil or w.m == nil or x == nil or sum == nil
+            or (out == nil and (q == nil or mode ~= "codes")) then
+            error("kernels.codes_linear: bad count, factor or pointer", 2)
+        end
+        ct.x, ct.sum, ct.W, ct.m, ct.q, ct.out = x, sum, w.ptr, w.m, mode == "codes" and q or nil, out
+        ct.bits, ct.rows, ct.d_in, ct.d_out, ct.f = w.bits, rows, w.d_in, w.d_out, f
+        ct.round, ct.wide = mode == "codes" and 1 or 0, mode == "wide" and 1 or 0
+        fns.nn_codes_linear(ct)
+    end
+    function k.codes_row(W, stride, bits, n, scale, add, out)
+        if (bits ~= 2 and bits ~= 4 and bits ~= 8) or not count(n) or n % (32 / bits) ~= 0 or not positive(stride)
+            or type(scale) ~= "number" or W == nil or out == nil then
+            error("kernels.codes_row: bad bits, count, stride, scale or pointer", 2)
+        end
+        fns.nn_codes_row(W, stride, bits, n, scale, add and 1 or 0, out)
     end
     function k.dequant(wt, src, n, out)
         if not (TYPE[wt] and TYPE[wt].dequant) then error("kernels.dequant: no dequantisation of " .. tostring(wt), 2) end

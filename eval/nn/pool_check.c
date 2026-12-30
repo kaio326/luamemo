@@ -10,12 +10,16 @@
  *   6. the row runs (rows_par): nn_gelu (out of place and in place), nn_add and nn_rms_norm give the same bytes with
  *      2, 3, 4, 8 and 13 threads as with 1; GELU's first call made by two OS threads at once (its table filled once,
  *      under pthread_once) gives both the 1-thread answer
- *   7. nn_attention (each kind of cache, causal and not, 1 … 40 rows; its workers share one scratch buffer, a slot
- *      each), nn_store_v, nn_swiglu and nn_fwht give the same bytes with 2, 3, 4, 8 and 13 threads as with 1
- *   8. exit with workers alive (returning from main: the destructor joins them)
+ *   7. nn_attention (each kind of cache, causal, with a window and not, 1 … 40 rows; its workers share one scratch
+ *      buffer, a slot each), nn_store_v, nn_swiglu and nn_fwht give the same bytes with 2, 3, 4, 8 and 13 threads as
+ *      with 1
+ *   8. codes.h's kernels (codes and their sums and NaN count, the gates, the matmuls of 2-, 4- and 8-bit weights) and
+ *      nn_scale the same way
+ *   9. exit with workers alive (returning from main: the destructor joins them)
  * All of it as the library ships; where that is the fast path (arm64: nnkern.h's nn_exact) 1 and 7 again on the exact
  * code.
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -271,10 +275,11 @@ static void check_attention(void) {
             if (memcmp(Vc, V1, vb)) { differ++; printf("     differs: store_v kind %d threads %d\n", kind, COUNTS[c]); }
             runs++;
         }
-        for (int causal = 0; causal < 2; causal++)
+        for (int mask = 0; mask < 3; mask++)   /* (every position; causal; causal with a window) */
             for (size_t k = 0; k < sizeof ns / sizeof ns[0]; k++) {
                 const size_t nb = sizeof(float) * ns[k] * NH * HD;
-                struct nn_attn at = { .kv = kind, .causal = causal, .Q = Q, .n = ns[k], .nh = NH, .group = GROUP, .hd = HD,
+                struct nn_attn at = { .kv = kind, .causal = mask > 0, .window = mask == 2 ? 45 : 0, .Q = Q, .n = ns[k],
+                                      .nh = NH, .group = GROUP, .hd = HD,
                                       .Kc = Kc, .Vc = V1, .npos = NPOS, .npad = NPAD, .scale = 0.125f, .S = S, .A = ref };
                 nn_threads(1);
                 nn_attention(&at);
@@ -285,7 +290,7 @@ static void check_attention(void) {
                     nn_attention(&at);
                     if (memcmp(o, ref, nb)) {
                         differ++;
-                        printf("     differs: attention kind %d causal %d rows %d threads %d\n", kind, causal, ns[k], COUNTS[c]);
+                        printf("     differs: attention kind %d mask %d rows %d threads %d\n", kind, mask, ns[k], COUNTS[c]);
                     }
                     runs++;
                 }
@@ -311,8 +316,61 @@ static void check_attention(void) {
     free(S); free(v); free(Q); free(ref); free(o); free(Kc); free(Vc); free(V1); free(g); free(u); free(a); free(b);
 }
 
+/* ── 8 ── */
+static void check_codes(void) {
+    enum { R = 21, D_IN = 1536, D_OUT = 336, N = R * D_IN, NO = R * D_OUT };   /* (N: above the row runs' threshold) */
+    float *x = malloc(sizeof(float) * N), *T = malloc(sizeof(float) * 256), *m = malloc(sizeof(float) * D_OUT);
+    int8_t *g = rbytes(N), *u = rbytes(N), *q = malloc(N), *ref = malloc(N);
+    uint8_t *W = rbytes((size_t)D_IN * D_OUT);
+    float *o = malloc(sizeof(float) * N), *oref = malloc(sizeof(float) * N);
+    int32_t sum[R], sref[R], gsum[R];
+    for (int i = 0; i < N; i++) x[i] = i % 5003 ? (float)((int)(rnd() % 24001) - 12000) / 1000.0f : NAN;   /* (counted) */
+    for (int i = 0; i < 256; i++) T[i] = (float)((int)(rnd() % 2001) - 1000) / 50.0f;
+    for (int j = 0; j < D_OUT; j++) m[j] = (float)(1 + rnd() % 1000) * 1e-6f;
+    for (int r = 0; r < R; r++) { gsum[r] = 0; for (int i = 0; i < D_IN; i++) gsum[r] += g[r * D_IN + i]; }
+    int differ = 0, bad_ref = 0;
+    for (int k = 0; k < 4; k++)   /* (nn_codes, nn_codes_gate, nn_codes_gatef, nn_scale) */
+        for (size_t c = 0; c <= N_COUNTS; c++) {
+            int8_t *to = c ? q : ref;
+            int32_t *s = c ? sum : sref;
+            float *f = c ? o : oref;
+            memset(to, 0x55, N);
+            memset(s, 0x55, sizeof sum);
+            memcpy(f, x, sizeof(float) * N);
+            nn_threads(c ? COUNTS[c - 1] : 1);
+            int bad = 0;
+            if (k == 0) bad = nn_codes(x, R, D_IN, 10.0f, to, s);
+            else if (k == 1) bad = nn_codes_gate(g, u, T, R, D_IN, to, s);
+            else if (k == 2) bad = nn_codes_gatef(g, x, T, R, D_IN, to, s);
+            else nn_scale(f, N, 39.19f);
+            if (!c) { bad_ref = bad; continue; }
+            if (memcmp(q, ref, N) || memcmp(sum, sref, sizeof sum) || memcmp(o, oref, sizeof(float) * N) || bad != bad_ref) {
+                differ++;
+                printf("     differs: codes op %d threads %d\n", k, COUNTS[c - 1]);
+            }
+        }
+    for (int bits = 2; bits <= 8; bits *= 2)
+        for (int rows = 1; rows <= R; rows += 4)
+            for (size_t c = 0; c <= N_COUNTS; c++) {
+                float *f = c ? o : oref;
+                int8_t *to = c ? q : ref;
+                memset(f, 0xff, sizeof(float) * NO);
+                memset(to, 0x55, NO);
+                const struct nn_codes_linear a = { .x = g, .sum = gsum, .W = W, .m = m, .q = to, .out = f, .bits = bits,
+                                                   .rows = rows, .d_in = D_IN, .d_out = D_OUT, .round = 1, .f = 0.37f };
+                nn_threads(c ? COUNTS[c - 1] : 1);
+                nn_codes_linear(&a);
+                if (c && (memcmp(q, ref, NO) || memcmp(o, oref, sizeof(float) * NO))) {
+                    differ++;
+                    printf("     differs: codes_linear %d bits rows %d threads %d\n", bits, rows, COUNTS[c - 1]);
+                }
+            }
+    report("codes.h: codes, gates, scale and the whole-number matmuls the same bytes with " COUNTS_TEXT " threads", differ == 0);
+    free(x); free(T); free(m); free(g); free(u); free(q); free(ref); free(W); free(o); free(oref);
+}
+
 int main(void) {
-    alarm(600);   /* a hang fails the run (SIGALRM) instead of stalling it */
+    alarm(600);  /* a hang fails the run (SIGALRM) instead of stalling it */
     check_same_bits();
     check_many();
     check_two_callers();
@@ -320,6 +378,7 @@ int main(void) {
     check_fork();
     check_rows();
     check_attention();
+    check_codes();
     if (!nn_exact(-1)) {
         printf("     the same two on the exact code:\n");
         nn_exact(1);
@@ -327,7 +386,7 @@ int main(void) {
         check_attention();
         nn_exact(0);
     }
-    /* 8: leave with workers running */
+    /* 9: leave with workers running */
     struct job j = make_job(lin_type("q8_0"), 1, 512, 192);
     free(run_job(&j, 4));
     free_job(&j);

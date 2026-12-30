@@ -45,6 +45,8 @@
  * with dotprod and fp16; plan 7.14, the owner's decision of 2026-12-26): there the types over Q8_0 input and a batch's
  * attention are summed as that CPU does it best (fast_linear.h, fast_attn.h), which differs from x86 by rounding, as
  * llama.cpp's ARM build does. nn_exact(1) gives the answer of every other machine there too.
+ * Not llama.cpp's: codes.h, the whole-number arithmetic of a model trained for it (plan 8.7: Gemma 4 E2B "mobile"),
+ * which has the same bits on every machine by itself.
  * Every float written is a number or the NaN 0x7fc00000 (canon: LuaJIT misreads other NaNs). nn_f16_to_f32 and the
  * other scalar conversions are exported for eval/nn/kern_check.c, not for Lua: they keep a NaN's payload.
  * An input block that holds an infinity or a NaN gives a NaN scale (and zeros), never a C float-to-int conversion of
@@ -3330,39 +3332,68 @@ static inline __attribute__((always_inline)) void attn_values(const struct attn 
 }
 #if NN_FAST
 #include "fast_attn.h"
+#else   /* (no fast path: never taken) */
+static inline int fa_takes(const struct attn *a, int nb) { (void)a; (void)nb; return 0; }
+static inline void fa_scores(const struct attn *a, const struct attn_block *b) { (void)a; (void)b; }
+static inline void fa_values(const struct attn *a, const struct attn_block *b) { (void)a; (void)b; }
 #endif
-static void attn_item(const struct attn *a, int c, int self) {
+/* with a window: the scores of the positions before a row's own become −∞, which the softmax makes 0 */
+static inline __attribute__((always_inline)) void attn_cut(const struct attn *a, const struct attn_block *b, const int window) {
+    if (!window) return;
+    for (int r = 0; r < b->nb; r++)
+        for (int j = 0; j < b->vis0 + r - a->g.window; j++) b->S[(size_t)r * a->g.npad + j] = -INFINITY;
+}
+/* An item: block t0 of rows of one head. skip: how many blocks of V the cache is taken to begin after (a's npad is
+ * already shorter by as much: attn_item_window). With skip and window constants of 0, the plain item. */
+static inline __attribute__((always_inline)) void attn_block_run(const struct attn *a, int c, int self, const int skip,
+                                                                 const int window) {
     const struct nn_attn *g = &a->g;
     const int hd = g->hd, i = c % g->nh, kvh = i / g->group, t0 = (a->nblk - 1 - c / g->nh) * NN_ATTN_BLOCK;
     const size_t w = a->f16 ? 2 : 4;            /* (V's bytes a value) */
     const size_t kh = g->kv == NN_KV_Q8_0 ? (size_t)(hd / QK8_0) * Q8_0_BYTES : (size_t)hd * w;
-    float *S = g->S + (size_t)self * NN_ATTN_BLOCK * (g->npad + hd);
+    const size_t ks = kh * a->nkv, bs = (size_t)a->nkv * hd * NN_KV_BLOCK * w;
+    float *S = g->S + (size_t)self * NN_ATTN_BLOCK * (g->npad + skip * NN_KV_BLOCK + hd);
     const struct attn_block b = {
         .i = i, .t0 = t0, .nb = g->n - t0 < NN_ATTN_BLOCK ? g->n - t0 : NN_ATTN_BLOCK,
-        .vis0 = a->vstep ? g->npos - g->n + t0 + 1 : g->npos, .ys = g->nh * hd,
-        .kh = kh, .ks = kh * a->nkv, .bs = (size_t)a->nkv * hd * NN_KV_BLOCK * w,
-        .K = (const uint8_t *)g->Kc + kvh * kh, .V = (const uint8_t *)g->Vc + (size_t)kvh * hd * NN_KV_BLOCK * w,
+        .vis0 = (a->vstep ? g->npos - g->n + t0 + 1 : g->npos) - skip * NN_KV_BLOCK, .ys = g->nh * hd,
+        .kh = kh, .ks = ks, .bs = bs,
+        .K = (const uint8_t *)g->Kc + kvh * kh + (size_t)skip * NN_KV_BLOCK * ks,
+        .V = (const uint8_t *)g->Vc + (size_t)kvh * hd * NN_KV_BLOCK * w + skip * bs,
         .Q = g->Q + ((size_t)t0 * g->nh + i) * hd, .A = g->A + ((size_t)t0 * g->nh + i) * hd,
         .S = S, .Qf = S + (size_t)NN_ATTN_BLOCK * g->npad,
     };
-#if NN_FAST
     if (fa_takes(a, b.nb)) {
         fa_scores(a, &b);
+        attn_cut(a, &b, window);
         attn_probs(a, &b, 1);
         fa_values(a, &b);
         return;
     }
-#endif
     attn_scores(a, &b);
+    attn_cut(a, &b, window);
     attn_probs(a, &b, 0);
     attn_values(a, &b);
+}
+static void attn_item(const struct attn *a, int c, int self) { attn_block_run(a, c, self, 0, 0); }
+/* The same with a window (nn_attn's: a row sees its last `window` positions, itself among them). The whole blocks of V
+ * before the window of the item's first row are left out: the cache is taken to begin after them, npad shorter by as
+ * much — so which positions an item computes depends on the item, not on the build. (As with the mask: a V outside a
+ * row's window that is not finite still makes the row NaN when its item computes that position.) */
+static void attn_item_window(const struct attn *full, int c, int self) {
+    const struct nn_attn *g = &full->g;
+    const int vis = g->npos - g->n + (full->nblk - 1 - c / g->nh) * NN_ATTN_BLOCK + 1;   /* (the first row's positions) */
+    const int skip = vis > g->window ? (vis - g->window) / NN_KV_BLOCK : 0;
+    struct attn near = *full;
+    near.g.npad -= skip * NN_KV_BLOCK;
+    attn_block_run(&near, c, self, skip, 1);
 }
 #undef ATTN_VIS
 #undef ATTN_MASK
 static void attn_chunk(const void *ctx, int c, int self) {
     const struct attn *a = (const struct attn *)ctx;
     const int i0 = (int)((int64_t)a->items * c / a->nchunks), i1 = (int)((int64_t)a->items * (c + 1) / a->nchunks);
-    for (int i = i0; i < i1; i++) attn_item(a, i, self);
+    if (a->g.window) for (int i = i0; i < i1; i++) attn_item_window(a, i, self);
+    else for (int i = i0; i < i1; i++) attn_item(a, i, self);
 }
 void nn_attention(const struct nn_attn *g) {
     const int nblk = (g->n + NN_ATTN_BLOCK - 1) / NN_ATTN_BLOCK, items = nblk * g->nh;
@@ -3439,3 +3470,6 @@ void nn_gelu(const float *x, int n, float *out) {
     const struct gelu_args a = { x, out };
     rows_par(gelu_range, &a, n, 1);
 }
+
+/* ── matmuls on whole numbers: 8-bit input codes, 2-, 4- and 8-bit weights (plan 8.7b) ─────────────────────────────── */
+#include "codes.h"

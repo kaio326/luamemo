@@ -951,6 +951,7 @@ end
 function M.nn_attention(args)   -- (nnkern.h's struct nn_attn)
     local kv, causal, n, nh, group, hd = args.kv, args.causal, args.n, args.nh, args.group, args.hd
     local npos, npad, scale, S, kq, kp = args.npos, args.npad, args.scale, args.S, args.kq, args.kp
+    local window = args.window
     local block = kernels.ATTN_BLOCK
     local q, a = ffi.cast(fp, args.Q), ffi.cast(fp, args.A)
     local kb, vb = ffi.cast(u8p, args.Kc), ffi.cast(u8p, args.Vc)
@@ -974,13 +975,22 @@ function M.nn_attention(args)   -- (nnkern.h's struct nn_attn)
             vis = npos - n + t + 1
             lim = npos - n + math.min(n, (floor(t / block) + 1) * block)   -- (the block's last row's vis)
         end
-        local K = kb + kvh * kh
+        -- (a window: the whole blocks of V before that of the block's first row left out, the positions counted from
+        -- there — nnkern.c's attn_item_window)
+        local skip, pad = 0, npad
+        if window > 0 then
+            local first = npos - n + floor(t / block) * block + 1
+            skip = math.max(0, floor((first - window) / KV_BLOCK)) * KV_BLOCK
+            vis, lim, pad = vis - skip, lim - skip, npad - skip
+        end
+        local K = kb + kvh * kh + skip * ks
         local Ai = a + c * hd
         local qb = ffi.cast(u8p, q + c * hd)
         if conv then conv(q + c * hd, 1, hd, qx); qb = ffi.cast(u8p, qx) end
         for j = 0, vis - 1 do Si[j] = canon(f32(dot(qb, 0, K, j * ks, hd))) end
+        if window > 0 then for j = 0, vis - window - 1 do Si[j] = -huge end end
         if kq ~= nil then ffi.copy(ffi.cast(fp, kq) + c * npad, Si, 4 * vis) end
-        M.nn_softmax(Si, vis, npad, scale)
+        M.nn_softmax(Si, vis, pad, scale)
         if kp ~= nil then ffi.copy(ffi.cast(fp, kp) + c * npad, Si, 4 * vis) end
         -- p: the floats the softmax stored (read as floats, as they were stored; canon's NaN), for a V of halves made
         -- F16 values in place (nnkern.c's quant_f16f): once a row, not once an output
@@ -988,12 +998,12 @@ function M.nn_attention(args)   -- (nnkern.h's struct nn_attn)
         local pj = function(j) return Si[j] end
         local ve
         if f16 then
-            ve = function(d, j) return f16_to_f32(rd16(vb, 2 * v_index(rstride, kvh * hd + d, j))) end
+            ve = function(d, j) return f16_to_f32(rd16(vb, 2 * v_index(rstride, kvh * hd + d, skip + j))) end
         else
             local vbits = ffi.cast(u32p, vb)
-            ve = function(d, j) return rdf(vbits, v_index(rstride, kvh * hd + d, j)) end
+            ve = function(d, j) return rdf(vbits, v_index(rstride, kvh * hd + d, skip + j)) end
         end
-        if v16 then vp16(pj, vis, lim, ve, hd, Ai) else vp(f16, pj, vis, npad, ve, hd, Ai) end
+        if v16 then vp16(pj, vis, lim, ve, hd, Ai) else vp(f16, pj, vis, pad, ve, hd, Ai) end
     end
 end
 
@@ -1009,6 +1019,108 @@ function M.nn_store_v(kv, x, rows, width, Vc, pos)
             o[v_index(width, c, pos + r)] = f16 and M.bits_to_f16(b) or b
         end
     end
+end
+
+-- ── matmuls on whole numbers (nnkern/codes.h, plan 8.7b) ──────────────────────────────────────────────────────────
+-- v (rounded to a float) → its code: rounded half to even, clipped to −128 … 127 (a NaN: 127); and whether v is a NaN
+local function code_of(v)
+    if v ~= v then return 127, true end
+    return nearest_int(v < 127 and (v > -128 and v or -128) or 127), false
+end
+-- rows of n codes at q, their sums at sum, of value(i) → how many values were NaN
+local function code_rows(value, rows, n, q, sum)
+    local o, s, bad = ffi.cast(i8p, q), ffi.cast("int32_t *", sum), 0
+    for r = 0, rows - 1 do
+        local t = 0
+        for i = r * n, r * n + n - 1 do
+            local c, nan = code_of(value(i))
+            if nan then bad = bad + 1 end
+            o[i] = c
+            t = t + c
+        end
+        s[r] = t
+    end
+    return bad
+end
+function M.nn_codes(x, rows, n, inv, q, sum)
+    local xb = ffi.cast(u32p, x)
+    inv = f32(inv)
+    return code_rows(function(i) return f32(rdf(xb, i) * inv) end, rows, n, q, sum)
+end
+function M.nn_codes_gate(g, u, T, rows, n, q, sum)
+    local gb, ub, tb = ffi.cast(i8p, g), ffi.cast(i8p, u), ffi.cast(u32p, T)
+    return code_rows(function(i) return f32(rdf(tb, gb[i] + 128) * ub[i]) end, rows, n, q, sum)
+end
+function M.nn_codes_gatef(g, y, T, rows, n, q, sum)
+    local gb, yb, tb = ffi.cast(i8p, g), ffi.cast(u32p, y), ffi.cast(u32p, T)
+    return code_rows(function(i) return f32(rdf(tb, gb[i] + 128) * rdf(yb, i)) end, rows, n, q, sum)
+end
+
+function M.nn_codes16(x, n, q, sum)
+    local xb, o, s = ffi.cast(u32p, x), ffi.cast(i8p, q), ffi.cast("int32_t *", sum)
+    local top = 0
+    for i = 0, n - 1 do top = math.max(top, xb[i] % 0x80000000) end
+    s[0], s[1] = 0, 0
+    local step = top < 0x7f800000 and f32(from_bits(top) / 32000) or 0
+    if step < 2 ^ -126 then
+        for i = 0, 2 * n - 1 do o[i] = 0 end
+        return top >= 0x7f800000 and POS_NAN or 1
+    end
+    local hi, lo = 0, 0
+    for i = 0, n - 1 do
+        local v = nearest_int(f32(rdf(xb, i) / step))
+        local h = floor((v + 128) / 256)
+        o[i], o[n + i] = h, v - 256 * h
+        hi, lo = hi + h, lo + v - 256 * h
+    end
+    s[0], s[1] = hi, lo
+    return step
+end
+
+-- the weight code of input i, given the byte offset of a row's first group and the bytes from one group to the next
+-- (codes.h's layout: S = 8 / bits planes of 4 inputs a group)
+local function weight_code(W, at, stride, bits, i)
+    local S = 8 / bits
+    local group, plane = floor(i / (4 * S)), floor(i / 4) % S
+    return rshift(W[at + group * stride + i % 4], bits * plane) % 2 ^ bits - 2 ^ (bits - 1)
+end
+function M.nn_codes_linear(a)   -- (nnkern.h's struct nn_codes_linear)
+    local bits, rows, d_in, d_out = a.bits, a.rows, a.d_in, a.d_out
+    local x, W, m = ffi.cast(i8p, a.x), ffi.cast(u8p, a.W), ffi.cast(u32p, a.m)
+    local q, out = ffi.cast(i8p, a.q), ffi.cast(fp, a.out)
+    local round, wide, f = a.round ~= 0, a.wide ~= 0, a.f
+    local w = {}
+    for j = 0, d_out - 1 do
+        local at = floor(j / 16) * d_in * 2 * bits + 4 * (j % 16)
+        for i = 0, d_in - 1 do w[i] = weight_code(W, at, 64, bits, i) end
+        for r = 0, (wide and 1 or rows) - 1 do
+            local s = 0
+            for i = 0, d_in - 1 do
+                s = s + w[i] * (wide and 256 * x[i] + x[d_in + i] or x[r * d_in + i])
+            end
+            local y = f32(f32(s) * rdf(m, j))
+            if round then
+                y = code_of(y)
+                if q ~= nil then q[r * d_out + j] = y end
+            end
+            if out ~= nil then out[r * d_out + j] = canon(f32(y * f)) end
+        end
+    end
+end
+
+function M.nn_codes_row(W, stride, bits, n, scale, add, out)
+    local w, y, yb = ffi.cast(u8p, W), ffi.cast(fp, out), ffi.cast(u32p, out)
+    scale = f32(scale)
+    for i = 0, n - 1 do
+        local v = f32(weight_code(w, 0, stride, bits, i) * scale)
+        y[i] = canon(add ~= 0 and f32(rdf(yb, i) + v) or v)
+    end
+end
+
+function M.nn_scale(x, n, s)
+    local xf, xb = ffi.cast(fp, x), ffi.cast(u32p, x)
+    s = f32(s)
+    for i = 0, n - 1 do xf[i] = canon(f32(rdf(xb, i) * s)) end
 end
 
 -- The thread pool's interface (nnkern.c, plan 7.3): the twin computes on the caller's thread, with no workers.

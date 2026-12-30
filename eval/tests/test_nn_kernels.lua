@@ -38,14 +38,7 @@ local base = H.project("nn_kernels")
 local NT = require("eval.nn.nn_test")
 local NAT = NT.native(base)
 local lib_path, have_cc, built_out, built, K, N = NAT.path, NAT.have_cc, NAT.out, NAT.built, NAT.K, NAT.N
--- and built --portable (the baseline: on x86-64 the generic vector code a CPU without AVX2 runs, on arm64 NEON without
--- the dot product), compared with the twin too, so this CPU's run checks code it does not run itself
-local NP
-if built then
-    local out, code = H.sh(("XDG_DATA_HOME=%s bash nnkern/build.sh --portable 2>&1"):format(q(base .. "/portable")))
-    assert(code == 0, out)
-    NP = assert(kernels.load({ kernels = "native", path = base .. "/portable/luamemo/native/nnkern.so" }))
-end
+local NP = built and NT.portable(base) or nil   -- (compared with the twin too)
 -- the libraries the twin is compared with: { label, kernels }
 local LIBS = {}
 if N then LIBS = { { "", N }, { " (portable build)", NP } } end
@@ -65,14 +58,7 @@ local NEG_ZERO = from_bits(0x80000000)   -- (never the literal -0.0: arm64's Lua
 local FENCE = NT.fenced()
 local function floats(n, off) return FENCE.alloc((n + 8) * 4, "float *", off) end
 local function bytes(n, off) return FENCE.alloc(n + 64, "uint8_t *", off) end
-do
-    local in_section = section
-    section = function(name, fn, after)
-        local mark = FENCE.mark()
-        in_section(name, fn, after)
-        FENCE.release(mark)
-    end
-end
+section = FENCE.section(section)
 
 local function same_bytes(a, b, n)
     for i = 0, n - 1 do if a[i] ~= b[i] then return false, i end end
@@ -240,9 +226,7 @@ section("kernels.symbols: every declared function and every kernel the type list
     end
     check("no exported function needs a stack argument on arm64 (at most 8 integers and pointers, 8 floats)",
         protos > 40 and #wide == 0, protos .. " prototypes; " .. table.concat(wide, ", "))
-    local function squeeze(s) return (s or ""):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "") end
-    local fields = squeeze(hdr:match("struct nn_attn {(.-)}"))
-    check("kernels.ATTN_FIELDS is nnkern.h's struct nn_attn", fields ~= "" and fields == squeeze(kernels.ATTN_FIELDS), fields)
+    check("kernels.ATTN_FIELDS is nnkern.h's struct nn_attn", NT.struct_is("nn_attn", kernels.ATTN_FIELDS))
     -- the kinds of KV cache: each of kernels.KV's (and no other) as #define NN_KV_<NAME> <id>
     local kv_ok, n_kv, n_ids = true, 0, 0
     for name, id in hdr:gmatch("#define NN_KV_(%u+%d[%w_]*) (%d+)") do

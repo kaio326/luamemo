@@ -370,6 +370,15 @@ shared helpers, are development tooling.
   file and is read there: opening it takes about 10 ms and 1.6 MB of Lua's memory, where the same tables in Lua take
   55 MB. The byte-level tokenizer (`luamemo.nn.bpe`) shares its merging code, which made it about 12 % faster on its
   test texts, with the same answers. Nothing in luamemo uses the new tokenizer yet.
+- **Added (development): luamemo's own engine runs Gemma 4 E2B (plan Phase 8.7).** `luamemo.nn.gemma4` computes the
+  language part of Google's "mobile" version of the model, whose weights have 2, 4 or 8 bits. Its layers work on whole
+  numbers, with new kernels for them in C and in Lua (the same bits, on x86-64 and arm64). Along 5,087 places of real
+  answers it picks the same next word as a reference that computes the model with 8-bit weights in 96.2 % of them; that
+  reference, run with a cache of another precision, agrees with itself in 96.2 %, too. Fifteen batches of real notes, up
+  to 3,380 tokens each, gave fifteen finished answers in valid JSON: the three full ones in 26 to 28 seconds on two
+  threads of an i5-11400F, 35 to 37 with a build for CPUs without AVX-512. The peak was 907 MB, of which about 40 MB are
+  the engine's own memory and the rest pages of the model's file. `eval/nn/gemma4_convert.lua` makes that file (2.0 GB)
+  from Google's. Nothing in luamemo uses it yet.
 - **Added (development): a small classifier on frozen vectors, `luamemo.nn.head`.** Multinomial logistic regression
   trained in pure Lua (soft targets, a temperature fitted on held-out data, nothing allocated per training step); its
   saved weights carry the embedding space they were trained in and are refused in any other. Nothing in luamemo uses it

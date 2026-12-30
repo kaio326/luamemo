@@ -1,5 +1,5 @@
--- eval/nn/nn_test.lua — what the engine's tests share (test_nn_*, test_fields), eval/nn/nn_fixture.lua and
--- eval/nn/quality_check.lua: the C library built as a user builds it, a seeded generator, the GGUF type ids, the scale
+-- eval/nn/nn_test.lua — what the engine's tests share (test_nn_*, test_fields), eval/nn/nn_fixture.lua,
+-- eval/nn/gemma4_write.lua and eval/nn/quality_check.lua: the C library built as a user builds it, a seeded generator, the GGUF type ids, the scale
 -- fields of quantised blocks, a weight's values as the engine reads them, a model that says what it is told, and
 -- comparisons.
 --
@@ -10,12 +10,23 @@
 --                            and attention use what the library starts with, and fast says whether that is the fast
 --                            path (arm64, plan 7.14), whose results are only near the twin's (elsewhere S computes what
 --                            N does). Needs the test harness (a test file's own process).
---   NT.FAST_COSINE           the least cosine between the fast path's outputs of the test models and the exact ones
+--   NT.portable(base)        the same library built --portable, into <base>/portable → its kernels: the baseline (on x86-64
+--                            the generic vector code a CPU without AVX2 runs, on arm64 NEON without the dot product), so a
+--                            run on this CPU checks code it does not run itself. Only where NT.native could build
+--   NT.struct_is(name, fields)  whether nnkern.h's struct `name` has exactly these fields (white space aside) → true |
+--                            false, and the fields it has
+--   NT.FAST_COSINE        the least cosine between the fast path's outputs of the test models and the exact ones
 --   NT.random(seed)          → rnd() in (0, 1), normal(), irand(n) in 0 .. n − 1: eval/lib's MINSTD stream, the same
 --                            numbers every run and on every machine
 --   NT.TYPE_ID               a kernel type name ("q4_k") → its GGUF type id (12), from luamemo.nn.gguf.TYPES
 --   NT.each_scale(wt, n, f)  calls f(offset) for each fp16 scale field of n values of type wt, block after block (Q4_K:
 --                            d, then dmin); nothing for a type without block scales
+--   NT.pack_codes(code, bits, d_in, d_out)  a weight of codes (k.codes_linear's) of 2, 4 or 8 bits: code(j, i), the
+--                            whole number of row j and input i, in kernels.code_tile's layout → a uint8_t array
+--   NT.pack_tile(out, first, code, bits, d_in)  one tile of it: rows first … first + 15 into out (d_in · 2 · bits
+--                            bytes); eval/nn/gemma4_write.lua writes the real model's with it
+--   NT.half_even(v), NT.code_of(v)  v rounded to a whole number, a half to the even one; and that clipped to −128 … 127,
+--                            the code of a value divided by its scale: Gemma 4's rule, from its definition
 --   NT.values(K, wt, bytes, n)  the n values a weight's bytes hold, as the engine reads them (a 1-based list)
 --   NT.model(kv, o, make_weight, normal)  → B, a test model being built: the metadata kv with o.kv_extra added,
 --                            o.kv_set's entries in place of theirs (key → entry), o.drop's keys and tensor names left
@@ -40,11 +51,13 @@
 --   NT.fenced()              → F, buffers that end where unmapped memory begins: F.alloc(nbytes, ctype, off) a zeroed
 --                            buffer of nbytes (64-byte aligned) at the end of pages of its own, FENCE_BYTES of pages
 --                            mapped with no access after it, as ctype + off; F.mark() → the count made so far;
---                            F.release(mark) unmaps every one made since. A read or write past a buffer's end (a
+--                            F.release(mark) unmaps every one made since; F.section(section) → a test file's section(name,
+--                            fn, …) whose buffers are unmapped when it ends. A read or write past a buffer's end (a
 --                            kernel, C or Lua, handed a buffer smaller than its counts say) faults at that access —
 --                            one past an ffi.new array lands in LuaJIT's heap, silently, until a later collection
 --                            crashes somewhere else (plan 7.7: V's 256-position blocks written into a 12-float buffer)
 
+local bit = require("bit")
 local ffi = require("luamemo.native.loader").ffi
 local kernels = require("luamemo.nn.kernels")
 
@@ -80,7 +93,29 @@ function NT.fenced()
             live[i] = nil
         end
     end
+    function F.section(section)
+        return function(name, fn, ...)
+            local mark = F.mark()
+            section(name, fn, ...)
+            F.release(mark)
+        end
+    end
     return F
+end
+
+function NT.portable(base)
+    local H = require("eval.tests._harness")
+    local out, code = H.sh(("XDG_DATA_HOME=%s bash nnkern/build.sh --portable 2>&1"):format(
+        require("luamemo.util").shell_quote(base .. "/portable")))
+    assert(code == 0, out)
+    return assert(kernels.load({ kernels = "native", path = base .. "/portable/luamemo/native/nnkern.so" }))
+end
+
+function NT.struct_is(name, fields)
+    local function squeeze(s) return (s:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")) end
+    local hdr = require("eval.tests._harness").slurp("nnkern/nnkern.h") or ""
+    local has = squeeze(hdr:match("struct " .. name .. " {(.-)}") or "")
+    return has ~= "" and has == squeeze(fields), has
 end
 
 function NT.native(base)
@@ -141,6 +176,32 @@ function NT.each_scale(wt, n, f)
         for _, o in ipairs(at) do f(bytes * b + o) end
     end
 end
+
+-- (by nnkern/codes.h's description of the layout, value by value)
+function NT.pack_tile(out, first, code, bits, d_in)
+    local S, half, floor = 8 / bits, 2 ^ (bits - 1), math.floor
+    ffi.fill(out, d_in * 2 * bits)
+    for j = 0, 15 do
+        for i = 0, d_in - 1 do
+            local at = 64 * floor(i / (4 * S)) + 4 * j + i % 4
+            out[at] = out[at] + bit.lshift(code(first + j, i) + half, floor(i / 4) % S * bits)
+        end
+    end
+end
+function NT.pack_codes(code, bits, d_in, d_out)
+    local size, tile = kernels.code_tile(bits, d_in, d_out)
+    if not size then error(tile, 2) end
+    local b = ffi.new("uint8_t[?]", size)
+    for first = 0, d_out - 1, 16 do NT.pack_tile(b + first / 16 * tile, first, code, bits, d_in) end
+    return b
+end
+
+function NT.half_even(v)
+    local lo = math.floor(v)
+    local d = v - lo
+    return (d > 0.5 or (d == 0.5 and lo % 2 == 1)) and lo + 1 or lo
+end
+function NT.code_of(v) return math.max(-128, math.min(127, NT.half_even(v))) end
 
 function NT.values(K, wt, bytes, n)
     local vals = {}

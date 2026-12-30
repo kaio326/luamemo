@@ -68,6 +68,7 @@
 local ffi = require("luamemo.native.loader").ffi
 local kernels = require("luamemo.nn.kernels")
 local tensor = require("luamemo.nn.tensor")
+local lm = require("luamemo.nn.lm")
 local floats = require("luamemo.native.floats")
 
 -- This module's functions are never compiled by LuaJIT (plan 7.9 (f)): the graph is straight-line Lua around dozens of
@@ -79,15 +80,14 @@ jit.off(true, true)
 
 local M = {}
 
-local sqrt, floor, ceil, min, max = math.sqrt, math.floor, math.ceil, math.min, math.max
+local sqrt, ceil, min, max = math.sqrt, math.ceil, math.min, math.max
 
 local f32 = floats.f32   -- (v rounded to a float, as C's float arithmetic rounds each step)
 
-M.MAX_DEFAULT_CTX = 4096
 M.KV_PAD = 256   -- llama.cpp's n_kv padding (llama-kv-cache.cpp, get_n_kv)
 M.UBATCH = 512   -- llama.cpp's default n_ubatch: a prompt is computed this many tokens at a time
 
-local Model = {}
+local Model = { arch = "llama", step = lm.step }
 Model.__index = Model
 
 function M.load(g, opts)
@@ -129,8 +129,8 @@ function M.load(g, opts)
     c.kq_scale = (scale == nil or scale == 0) and f32(1 / f32(sqrt(c.hd))) or f32(scale)
     c.group = c.n_head / c.n_head_kv
 
-    local ctx = opts.ctx or min(c.n_ctx_train, M.MAX_DEFAULT_CTX)
-    if type(ctx) ~= "number" or ctx < 1 or ctx ~= floor(ctx) then return nil, "llama: ctx must be a whole number ≥ 1" end
+    local ctx, no = lm.context(opts.ctx, c.n_ctx_train)
+    if not ctx then return nil, "llama: " .. no end
     local kv = opts.kv or "f16"
     if not kernels.KV[kv] then
         return nil, ("llama: no KV cache of kind %s (%s)"):format(tostring(kv), kernels.kv_names())
@@ -175,7 +175,6 @@ function M.load(g, opts)
     m.cells = ceil(ctx / M.KV_PAD) * M.KV_PAD   -- (the positions the cache is laid out for; ctx is the limit)
     m.S = tensor.floats(kernels.attn_scratch(m.cells, c.hd))
     m.logits = tensor.floats(vocab)
-    m.one = {}   -- (step's token list)
     return m
 end
 
@@ -292,6 +291,7 @@ end
 function Model:_forward(ids, i0, n, out, dst, cut)
     local c, k, tr = self.c, self.k, self.trace
     self:_rows(n)
+    if not self.kc then self:_cache() end
     local pos = self.pos
     local d, x, h, O = c.n_embd, self.x, self.h, self.O
     for t = 0, n - 1 do tensor.row(k, self.tok, ids[i0 + t], x + t * d) end   -- each token's row
@@ -332,26 +332,10 @@ function Model:_forward(ids, i0, n, out, dst, cut)
     return logits
 end
 
--- (an error at the caller's caller unless every id is a token of the vocabulary and they fit the context)
-function Model:_check(ids, n)
-    for i = 1, n do
-        local t = ids[i]
-        if type(t) ~= "number" or t ~= floor(t) or t < 0 or t >= self.vocab_size then
-            error(("llama: token %s is not an id of this vocabulary (0..%d)"):format(tostring(t), self.vocab_size - 1), 3)
-        end
-    end
-    if self.pos + n > self.ctx then
-        error(("llama: the context is full (%d positions): %d used, %d more asked"):format(self.ctx, self.pos, n), 3)
-    end
-    if not self.kc then self:_cache() end
-end
-
 function Model:prompt(ids, opts)
     local want = opts and opts.logits or "last"
     if want ~= "last" and want ~= "all" then error("llama: prompt's logits are \"last\" or \"all\"", 2) end
-    if type(ids) ~= "table" or #ids < 1 then error("llama: prompt takes a list of one token id or more", 2) end
-    local n = #ids
-    self:_check(ids, n)
+    local n = lm.tokens(self, ids)
     local all
     if want == "all" then
         local cap = self.all_cap or 0
@@ -370,13 +354,6 @@ function Model:prompt(ids, opts)
         i = i + rows
     end
     return all or self.logits
-end
-
-function Model:step(token)
-    local one = self.one
-    one[1] = token
-    self:_check(one, 1)
-    return self:_forward(one, 1, 1, "last")
 end
 
 return M

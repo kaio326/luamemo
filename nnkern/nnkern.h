@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-#define NN_ABI 16   /* (16: nn_exact) */
+#define NN_ABI 17   /* (17: nn_codes …, nn_scale, nn_attn's window) */
 
 /* No function here takes more than eight integer and pointer arguments, nor more than eight floats: on arm64 all of
  * them travel in registers. Further ones go on the stack, which Apple's arm64 packs by size where Linux's gives each 8
@@ -35,8 +35,9 @@ unsigned nn_isa_built(void);
 unsigned nn_isa_cpu(void);
 
 /* Which arithmetic nn_linear_q8_0 / _q5_0 / _q4_0 / _q4_0x8 / _iq4_nl / _iq4_nlx8 and nn_attention compute with (plan
- * 7.14, the owner's decision of 2026-12-26). Exact: llama.cpp's x86-64 bits, as every other function here always gives
- * them — on every build, and the only answer of a build without the fast path. Fast, the default of an arm64 build with
+ * 7.14, the owner's decision of 2026-12-26). Exact: llama.cpp's x86-64 bits, as every other function here that computes
+ * something of llama.cpp's always gives them (nn_codes … nn_codes_row do not: codes.h) — on every build, and the only
+ * answer of a build without the fast path. Fast, the default of an arm64 build with
  * both dotprod and fp16: sums made for that CPU (nnkern/fast_linear.h, fast_attn.h), the same numbers up to rounding —
  * as far from x86's as llama.cpp's own ARM build is — and still the same bits for any number of threads.
  * n ≥ 0: 1 asks for exact, 0 for fast, where the build has it; n < 0 asks. Returns 1 when exact is in force, else 0. */
@@ -116,6 +117,7 @@ void nn_softmax(float *s, int n, int npad, float scale);
  * of channel c at ((j / NN_KV_BLOCK) · (nh / group) · hd + c) · NN_KV_BLOCK + j % NN_KV_BLOCK, so V takes memory as
  * positions are used — written by nn_store_v. n rows, the last n of npos positions; causal ≠ 0: row t sees the first
  * npos − n + t + 1 of them (a language model's mask), causal = 0: every row sees all npos (BERT's, since ABI 12);
+ * window > 0 (since ABI 17, with causal and without kq / kp): of those only the last `window` (0: all of them);
  * S: scratch, NN_ATTN_SLOTS slots (one per pool thread) of NN_ATTN_BLOCK · (npad + hd) floats; kq, kp: NULL or the
  * trace's scores / probabilities (ABI 7).
  * kv, the cache's kind (since ABI 14): K and V as floats; both as halves (llama.cpp's default); or K as nn_quant_q8_0's
@@ -131,7 +133,7 @@ struct nn_attn {
     const float *Q;
     const void *Kc, *Vc;
     float *S, *kq, *kp, *A;
-    int kv, causal, n, nh, group, hd, npos, npad;
+    int kv, causal, window, n, nh, group, hd, npos, npad;
     float scale;
 };
 void nn_attention(const struct nn_attn *args);
@@ -140,5 +142,36 @@ void nn_attention(const struct nn_attn *args);
 void nn_store_v(int kv, const float *x, int rows, int width, void *Vc, int pos);
 void nn_layer_norm(const float *x, int n, float eps, const float *w, const float *b, float *out);
 void nn_gelu(const float *x, int n, float *out);
+void nn_scale(float *x, int n, float s);
+
+/* A model whose matmuls work on whole numbers (since ABI 17; nnkern/codes.h has the layout of the weights): inputs are
+ * rows of 8-bit codes, each row with the sum of its codes, weights 2-, 4- or 8-bit codes with one scale a row. */
+/* rows of n floats → codes, code = x · inv rounded half to even and clipped to −128 … 127. Returns how many x were
+ * NaN (their code: 127): a caller must not go on with any. */
+int nn_codes(const float *x, int rows, int n, float inv, int8_t *q, int32_t *sum);
+/* T[g + 128] · u and T[g + 128] · y → codes the same way: a gate's code g through a table of its 256 activations,
+ * times the other branch's codes or floats */
+int nn_codes_gate(const int8_t *g, const int8_t *u, const float *T, int rows, int n, int8_t *q, int32_t *sum);
+int nn_codes_gatef(const int8_t *g, const float *y, const float *T, int rows, int n, int8_t *q, int32_t *sum);
+/* n floats → 16-bit codes as two rows of n (high and low byte) and their sums; returns the step: NaN when an x is no
+ * finite number, 1 when every |x| is below 32000 · 2^−126 (with codes of 0 in both cases) */
+float nn_codes16(const float *x, int n, int8_t *q, int32_t *sum);
+/* y = Σ codes · weights, times the weight row's m. round ≠ 0: y rounded and clipped to a code, at q (or NULL) and,
+ * times f, at out (or NULL). round = 0: y · f at out. wide ≠ 0 (bits 2 and rows 2): the rows are nn_codes16's, one
+ * output row, of 256 · high + low. */
+struct nn_codes_linear {
+    const int8_t *x;
+    const int32_t *sum;
+    const uint8_t *W;
+    const float *m;
+    int8_t *q;
+    float *out;
+    int bits, rows, d_in, d_out, round, wide;
+    float f;
+};
+void nn_codes_linear(const struct nn_codes_linear *args);
+/* one row of n weight codes as floats, code · scale into out (add ≠ 0: added to it); its groups of 4 bytes are stride
+ * bytes apart (64 in a tile, 4 in a row on its own) */
+void nn_codes_row(const uint8_t *W, int stride, int bits, int n, float scale, int add, float *out);
 
 #endif

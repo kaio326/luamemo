@@ -10,9 +10,9 @@
  * (NAN-ROWS, NAN-CACHE), and on a fast path a row longer than a step's kernel takes has the batch's bits (LONG-ROW).
  *   arch_check            the kernels (conversions, special values through the row conversions, dequantisations,
  *                         every linear type at 1–40 rows, those with a fast path at 70 rows of 267 outputs (272 repacked)
- *                         and at one row longer than a step's kernel takes, the graph ops, attention and its scores
- *                         over each kind of cache (NN_KV_*) of 50, 302 and 600 positions for 1–24 rows, the planted
- *                         NaNs)
+ *                         and at one row longer than a step's kernel takes, the graph ops, codes.h's whole-number
+ *                         kernels, attention and its scores over each kind of cache (NN_KV_*) of 50, 302 and 600
+ *                         positions for 1–24 rows, also with a window, the planted NaNs)
  *   arch_check --all-f16  every float bit pattern through nn_quant_f16 and nn_quant_f16f (their vector paths: F16C,
  *                         NEON's fcvtn)
  *   arch_check --isa      "built 0x.. cpu 0x..": nn_isa_built and nn_isa_cpu, the answer kernels.lua loads by; only
@@ -349,6 +349,88 @@ static void graph_ops(void) {
     zfree(x); zfree(y); zfree(w); zfree(b); zfree(o1); zfree(o3); zfree(s); zfree(cache);
 }
 
+/* codes.h: whole-number matmuls and what makes their inputs. The same bits everywhere, the fast path has none of it. */
+static void codes_cases(void) {
+    static const struct { int bits, d_in, d_out; } SH[] = {   /* (one group a row and a tile; several; past a chunk) */
+        { 2, 16, 16 }, { 2, 1536, 336 }, { 4, 8, 16 }, { 4, 1000, 336 }, { 8, 4, 16 }, { 8, 1532, 336 },
+    };
+    static const int NS[] = { 1, 2, 3, 4, 9 };
+    char shape[64], name[32];
+    for (size_t si = 0; si < sizeof SH / sizeof SH[0]; si++)
+        for (size_t ni = 0; ni < sizeof NS / sizeof NS[0]; ni++) {
+            const int bits = SH[si].bits, d_in = SH[si].d_in, d_out = SH[si].d_out, n = NS[ni];
+            const size_t wb = (size_t)d_in * bits / 8 * d_out, no = (size_t)n * d_out;
+            uint8_t *W = zalloc(wb);
+            for (size_t i = 0; i < wb; i++) W[i] = (uint8_t)(rnd() >> 32);
+            float *m = zalloc(d_out * 4), *o1 = zalloc(no * 4), *o3 = zalloc(no * 4);
+            /* (sizes that leave codes inside −128 … 127 and some past both ends) */
+            for (int j = 0; j < d_out; j++) m[j] = small_scale() * (bits == 2 ? 0.1f : bits == 4 ? 0.01f : 0.001f);
+            int8_t *x = zalloc((size_t)n * d_in), *q1 = zalloc(no), *q3 = zalloc(no);
+            int32_t *sum = zalloc(n * 4);
+            for (int r = 0; r < n; r++)
+                for (int i = 0; i < d_in; i++) sum[r] += x[(size_t)r * d_in + i] = (int8_t)(rnd() >> 32);
+            for (int mode = 0; mode < 3; mode++) {   /* codes, floats, and two rows as one of 16 bits */
+                if (mode == 2 && !(bits == 2 && n == 2)) continue;
+                struct nn_codes_linear a = { .x = x, .sum = sum, .W = W, .m = m, .bits = bits, .rows = n, .d_in = d_in,
+                                             .d_out = d_out, .round = mode == 0, .wide = mode == 2, .f = 0.37f };
+                const size_t rows = mode == 2 ? 1 : n;
+                a.q = mode ? NULL : q1; a.out = o1;
+                nn_threads(1); nn_codes_linear(&a);
+                a.q = mode ? NULL : q3; a.out = o3;
+                nn_threads(3); nn_codes_linear(&a);
+                snprintf(shape, sizeof shape, "n%d_%dx%d", n, d_in, d_out);
+                snprintf(name, sizeof name, "codes_%s_%dbit", mode == 0 ? "round" : mode == 1 ? "float" : "wide", bits);
+                line(name, shape, fnv(o1, rows * d_out * 4), fnv(o3, rows * d_out * 4));
+                if (mode == 0) line(name, "codes", fnv(q1, no), fnv(q3, no));
+            }
+            zfree(W); zfree(m); zfree(o1); zfree(o3); zfree(x); zfree(q1); zfree(q3); zfree(sum);
+        }
+    /* rows above rows_par's threshold (16,384 values), 1531: a tail in every vector width */
+    enum { R = 13, N = 1531, ALL = R * N };
+    float *x = zalloc(ALL * 4), *T = zalloc(256 * 4), *o1 = zalloc(ALL * 4), *o3 = zalloc(ALL * 4);
+    int8_t *g = zalloc(ALL), *u = zalloc(ALL), *q1 = zalloc(ALL), *q3 = zalloc(ALL);
+    int32_t *s1 = zalloc(R * 4), *s3 = zalloc(R * 4);
+    for (int i = 0; i < ALL; i++) { x[i] = frand(); g[i] = (int8_t)(rnd() >> 32); u[i] = (int8_t)(rnd() >> 32); }
+    for (int i = 0; i < 256; i++) T[i] = frand();
+    static const char *const MADE[] = { "codes", "codes_gate", "codes_gatef" };
+    for (int k = 0; k < 3; k++) {
+        int count[2];
+        for (int t = 0; t < 2; t++) {
+            int8_t *q = t ? q3 : q1;
+            int32_t *s = t ? s3 : s1;
+            nn_threads(t ? 3 : 1);
+            count[t] = k == 0 ? nn_codes(x, R, N, 51.3f, q, s) : k == 1 ? nn_codes_gate(g, u, T, R, N, q, s)
+                              : nn_codes_gatef(g, x, T, R, N, q, s);
+        }
+        line(MADE[k], "13x1531", fnv(q1, ALL), fnv(q3, ALL));
+        line(MADE[k], "sums", fnv(s1, R * 4), fnv(s3, R * 4));
+        line(MADE[k], "nans", (uint64_t)count[0], (uint64_t)count[1]);
+    }
+    const float step = nn_codes16(x, ALL / 2, q1, s1);   /* (two rows of codes) */
+    uint32_t sb;
+    memcpy(&sb, &step, 4);
+    line("codes16", "9951", fnv(q1, ALL / 2 * 2), fnv(q1, ALL / 2 * 2));
+    line("codes16", "step", sb, sb);
+    line("codes16", "sums", fnv(s1, 8), fnv(s1, 8));
+    for (int bits = 2; bits <= 8; bits *= 2)
+        for (int add = 0; add < 2; add++) {
+            enum { NR = 1536 };
+            uint8_t *W = zalloc(NR * 8 / 4 * 16);   /* (the widest: 384 groups 64 bytes apart) */
+            for (int i = 0; i < NR * 2 * 16; i++) W[i] = (uint8_t)(rnd() >> 32);
+            for (int i = 0; i < NR; i++) o1[i] = x[i];
+            nn_codes_row(W, 64, bits, NR, 0.0123f, add, o1);
+            snprintf(shape, sizeof shape, "%dbit_%s", bits, add ? "added" : "set");
+            line("codes_row", shape, fnv(o1, NR * 4), fnv(o1, NR * 4));
+            zfree(W);
+        }
+    memcpy(o1, x, ALL * 4);
+    memcpy(o3, x, ALL * 4);
+    nn_threads(1); nn_scale(o1, ALL, 39.19f);
+    nn_threads(3); nn_scale(o3, ALL, 39.19f);
+    line("scale", "19903", fnv(o1, ALL * 4), fnv(o3, ALL * 4));
+    zfree(x); zfree(T); zfree(o1); zfree(o3); zfree(g); zfree(u); zfree(q1); zfree(q3); zfree(s1); zfree(s3);
+}
+
 static void attention_cases(void) {
     const int nh = 6, group = 3, nkv = nh / group;
     /* (rows: a step; less than the 4 fast_attn.h takes; 4; a last block of 3; one of 8) */
@@ -382,32 +464,35 @@ static void attention_cases(void) {
             snprintf(name, sizeof name, "store_v_%s", cname);
             line(name, ps, fnv(Vc, (size_t)ctx * W * es), fnv(Vc, (size_t)ctx * W * es));
             float *S = zalloc((size_t)NN_ATTN_SLOTS * NN_ATTN_BLOCK * (npad + hd) * 4);
-            /* causal (a language model's mask) and not (BERT's: every row sees all npos positions) */
-            for (int causal = 1; causal >= 0; causal--)
+            /* causal (a language model's mask), not (BERT's: every row sees all npos positions), and causal with a
+             * window of 45 positions: some of a cache of 50, and of the others whole blocks of V left out */
+            static const struct { const char *name; int causal, window; } MASK[] = { { "", 1, 0 }, { "_all", 0, 0 }, { "_window", 1, 45 } };
+            for (size_t mi = 0; mi < sizeof MASK / sizeof MASK[0]; mi++)
                 for (size_t ni = 0; ni < sizeof NS / sizeof NS[0]; ni++) {
-                    const int n = NS[ni];
+                    const int n = NS[ni], causal = MASK[mi].causal, window = MASK[mi].window;
                     float *Q = zalloc((size_t)n * nh * hd * 4), *A1 = zalloc((size_t)n * nh * hd * 4),
                           *A3 = zalloc((size_t)n * nh * hd * 4);
                     /* (the scores too: a last bit of K · q rarely shows in an output, softmax rounds it away) */
                     const size_t sb = (size_t)n * nh * npad * 4;
                     float *S1 = zalloc(sb), *S3 = zalloc(sb);
                     for (int i = 0; i < n * nh * hd; i++) Q[i] = frand();
-                    struct nn_attn at = { .kv = kind, .causal = causal, .Q = Q, .n = n, .nh = nh, .group = group, .hd = hd,
-                                          .Kc = Kc, .Vc = Vc, .npos = npos, .npad = npad, .scale = 0.125f, .S = S,
-                                          .kq = S1, .A = A1 };
+                    struct nn_attn at = { .kv = kind, .causal = causal, .window = window, .Q = Q, .n = n, .nh = nh,
+                                          .group = group, .hd = hd, .Kc = Kc, .Vc = Vc, .npos = npos, .npad = npad,
+                                          .scale = 0.125f, .S = S, .kq = window ? NULL : S1, .A = A1 };
                     nn_threads(1);
                     nn_attention(&at);
                     at.A = A3;
-                    at.kq = S3;
+                    at.kq = window ? NULL : S3;
                     nn_threads(3);
                     nn_attention(&at);
                     char shape[64];
                     snprintf(shape, sizeof shape, "n%d_pos%d", n, npos);
                     const int fast = attn_fast(n, hd) * nh;
-                    snprintf(name, sizeof name, "attention_%s%s", cname, causal ? "" : "_all");
+                    snprintf(name, sizeof name, "attention_%s%s", cname, MASK[mi].name);
                     result(name, shape, A1, A3, n * nh, hd, fast);
-                    snprintf(name, sizeof name, "scores_%s%s", cname, causal ? "" : "_all");
-                    result(name, shape, S1, S3, n * nh, npad, kind == NN_KV_Q8_0 ? 0 : fast);   /* (a Q8_0 K's: exact) */
+                    snprintf(name, sizeof name, "scores_%s%s", cname, MASK[mi].name);
+                    if (!window)   /* (a window's scores are not given out) */
+                        result(name, shape, S1, S3, n * nh, npad, kind == NN_KV_Q8_0 ? 0 : fast);   /* (a Q8_0 K's: exact) */
                     zfree(Q); zfree(A1); zfree(A3); zfree(S1); zfree(S3);
                 }
             zfree(kv); zfree(Kc); zfree(Vc); zfree(S);
@@ -512,7 +597,7 @@ static double tolerance(const char *name) {
 static int compare_values(const char *pa, const char *pb) {
     FILE *f[2] = { fopen(pa, "rb"), fopen(pb, "rb") };
     if (!f[0] || !f[1]) { perror("arch_check: --compare"); return 2; }
-    struct { char name[32]; double worst; long n, differ; int fail; } k[96];   /* (n, differ: of the fast rows) */
+    struct { char name[32]; double worst; long n, differ; int fail; } k[128];  /* (n, differ: of the fast rows) */
     const int max = (int)(sizeof k / sizeof k[0]);
     int nk = 0;
     for (;;) {
@@ -615,6 +700,7 @@ int main(int argc, char **argv) {
     dequants();
     linear_cases();
     graph_ops();
+    codes_cases();
     attention_cases();
     linear_nan_cases();
     attention_nan_cases();
