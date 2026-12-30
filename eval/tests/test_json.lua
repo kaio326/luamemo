@@ -23,6 +23,7 @@ local function sqlite_accepts(text) return db:value("SELECT json_valid(?)", { te
 
 local LIST = getmetatable(json.empty_array)
 local function is_list(t) return getmetatable(t) == LIST end
+local MINUS_ZERO = -1 / math.huge   -- (never the constant -0.0: older LuaJITs on arm64 read it as 0)
 -- The same value: numbers by their sign too (-0), or as `digits` ("%.14g") writes them; a list only like a list.
 local function same(a, b, digits)
     if type(a) == "number" and type(b) == "number" then
@@ -111,7 +112,7 @@ section("texts whose value is known", function()
         { "0.1234567890123456789" }, { "100000000000000000000000" }, { "0.00000000000000000000000000000012345" },
         { "123456789012345e22" }, { "123456789012345e23" }, { "123456789012345e-22" }, { "123456789012345e-23" }, { "1e22" }, { "1e23" },
         { "9007199254740991e-5" }, { "5e-324" }, { "2.2250738585072014e-308" }, { "1.7976931348623157e308" },
-        { "1e-400", 0 }, { "-1e-400", -0.0 }, { "0e99999999999999999999", 0 }, { "-0.0e-99999999999999999999", -0.0 },
+        { "1e-400", 0 }, { "-1e-400", MINUS_ZERO }, { "0e99999999999999999999", 0 }, { "-0.0e-99999999999999999999", MINUS_ZERO },
         { "5e-99999999999999999999", 0 }, { "0." .. ("0"):rep(400) .. "1", 0 }, { "1" .. ("0"):rep(300), 1e300 },
     }) do
         local got, why = json.decode(c[1])
@@ -220,7 +221,7 @@ section("what is written", function()
         { "other characters as they are", "é€😀\226\128\168", '"é€😀\226\128\168"' }, { "an empty string", "", '""' },
         { "a blank, and bytes that are no UTF-8, as they are", "a b\128\255", '"a b\128\255"' },
         { "2^53 + 2: 14 digits", 2 ^ 53 + 2, "9.007199254741e+15" }, { "-2^53 - 2: 14 digits", -2 ^ 53 - 2, "-9.007199254741e+15" },
-        { "0.1", 0.1, "0.1" }, { "14 digits", 1 / 3, "0.33333333333333" }, { "-0", -0.0, "-0" }, { "-2.5e-7", -2.5e-7, "-2.5e-07" },
+        { "0.1", 0.1, "0.1" }, { "14 digits", 1 / 3, "0.33333333333333" }, { "-0", MINUS_ZERO, "-0" }, { "-2.5e-7", -2.5e-7, "-2.5e-07" },
         { "a time in microseconds, with every digit", 1766900000123456, "1766900000123456" },
         { "2^53", 2 ^ 53, "9007199254740992" }, { "-2^53", -2 ^ 53, "-9007199254740992" }, { "2^60", 2 ^ 60, "1.1529215046068e+18" }, { "1e300", 1e300, "1e+300" },
     }) do

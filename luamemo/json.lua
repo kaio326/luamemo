@@ -173,6 +173,10 @@ end
 
 local function digit(c) return c >= ZERO and c <= NINE end
 
+-- (On arm64 LuaJIT keeps whole numbers as integers, which have no -0: before 2026, -v of a 0 and the constant -0.0 were 0.)
+local MINUS_ZERO = -1 / math.huge
+local function negative(v) return v == 0 and MINUS_ZERO or -v end
+
 local function read_number(b, s, p)
     local from, minus = p, b[p] == MINUS
     if minus then p = p + 1 end
@@ -211,12 +215,12 @@ local function read_number(b, s, p)
     -- Up to 15 digits and the power of ten are both exact, so one operation rounds as the number itself would be.
     if digits <= 15 and e >= -22 and e <= 22 then
         if e < 0 then m = m / TENS[-e] elseif e > 0 then m = m * TENS[e] end
-        return minus and -m or m, p
+        return minus and negative(m) or m, p
     end
     local v = tonumber(sub(s, first + 1, p))
     if not v then v = (m == 0 or e < 0) and 0 or math.huge end   -- (an exponent of very many digits)
     if v == math.huge then fail(from, "a number too large") end
-    return minus and -v or v, p
+    return minus and negative(v) or v, p
 end
 
 local read_value
