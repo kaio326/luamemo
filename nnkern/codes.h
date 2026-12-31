@@ -163,7 +163,11 @@ static inline ilanes16 dp4u64(ilanes16 acc, ubytes64 w, uint32_t x4) {
 #define CODE_T1 4
 #endif
 #define CODE_INLINE static inline __attribute__((always_inline))
+#if defined(__x86_64__) || defined(__aarch64__)
 #define CODE_UNROLL _Pragma("GCC unroll 8")
+#else
+#define CODE_UNROLL   /* (it keeps the sums in vector registers; clang refuses it for a CPU without any: riscv64) */
+#endif
 
 /* nt tiles × nr input rows: o[(r·nt + t)·16 + j] = Σ over the inputs of row j of tile t's planes (B bits each, from bit
  * `at` of the byte on, S of them a byte) · the input codes */
