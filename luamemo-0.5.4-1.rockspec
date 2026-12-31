@@ -182,6 +182,7 @@ build = {
         ["luamemo.kg"]                         = "luamemo/kg.lua",
         ["luamemo.learner_store"]              = "luamemo/learner_store.lua",
         ["luamemo.llm"]                        = "luamemo/llm.lua",
+        ["luamemo.llm_nn"]                     = "luamemo/llm_nn.lua",
         ["luamemo.maintenance"]                = "luamemo/maintenance.lua",
         ["luamemo.models"]                     = "luamemo/models.lua",
         ["luamemo.native.floats"]              = "luamemo/native/floats.lua",

@@ -4,7 +4,12 @@
 --        [--gguf-model PATH] [--threads N] [--prompt json|plain] [--full] [--ollama-model gemma4:e4b]
 --        [--ollama-url URL] [--out r.json] [--read NAME]
 --   luajit eval/summarizer_bench.lua --blind OUT NAME NAME...     (no model runs: see "--blind" below)
+--   luajit eval/summarizer_bench.lua --score NAME...              (no model runs: saved --read runs measured again)
 --
+-- --gguf-model takes what MEMO_GEN_MODEL does: a .gguf, or a model luamemo's own engine runs (gemma-4-E2B, a folder). The
+-- own engine is always sent the summarizer's own request (summarizers/gguf.request, with its length rule), and its answer
+-- is read as the summarizer reads it, by luamemo.fields: `raw` (below) is then the JSON object that makes of the answer,
+-- not the model's own text, so whatever parses is strict too (with --prompt plain, `raw` is the model's own text).
 -- The in-process model only (each needs --backend gguf: Ollama's adapter sends its own request):
 -- --threads N    its CPU threads (MEMO_GGUF_THREADS; memo maintain runs with MEMO_MAINTAIN_THREADS, 2)
 -- --prompt plain the JSON line of the prompt replaced by "Write the note as plain text, in at most six sentences.",
@@ -17,15 +22,18 @@
 --
 -- The same batches of real memories (consecutive sections of the owner's own notes in the corpus: planner, change-log,
 -- research, per-project notes — read locally, never sent anywhere) go through each backend with the SAME prompt
--- (summarizers/_common.summary_prompt) and the SAME parser — unless the in-process model's own flags above change
--- its request — and for each batch it measures
+-- (summarizers/_common.summary_prompt) and the SAME parser — but for luamemo's own engine, and for what the in-process
+-- model's own flags above change — and for each batch it measures
 --   seconds       wall time of the call (the in-process model's load is reported apart)
 --   parsed        the output is a JSON object with a title and a body (strict: the whole output; lenient: the
 --                 first {…} in it — what an adapter without constrained decoding would have to do); with --prompt
 --                 plain, a first line and a body that are not the prompt's placeholder
 --   coverage      the share of the sources' salient tokens (numbers, identifiers, file names, camelCase, ALLCAPS)
 --                 that the summary keeps
---   invented      the share of the summary's salient tokens found in NO source (a hallucination proxy)
+--   invented      the share of the summary's salient tokens found in NO source, however spelled (a hallucination proxy)
+--   respelled     the share found in no source as they are, but every part of them is there: "2026" of 2026-11-02,
+--                 "v0.3.0" for 0.3.0, "16-17" of 16 and 17. Until plan Phase 8.7d these counted as invented. A range
+--                 made up of real numbers is one of them too: a person's reading finds it, no metric here
 --   ratio         summary length / source length
 --   per100        salient tokens kept per 100 characters of summary (coverage rewards length; this does not)
 -- --read NAME writes every batch's sources and summary, for a person to read and mark what is reversed or false
@@ -87,6 +95,11 @@ do
             for j = i + 1, #arg do args.blind[#args.blind + 1] = plain_name(arg[j], "--blind") end
             if #args.blind < 3 then usage("--blind takes OUT and at least two NAMEs") end
             step = #arg   -- (everything after --blind is its own)
+        elseif a == "--score" then
+            args.score = {}
+            for j = i + 1, #arg do args.score[#args.score + 1] = plain_name(arg[j], "--score") end
+            if #args.score < 1 then usage("--score takes at least one NAME") end
+            step = #arg
         else usage("unknown arg: " .. tostring(a)) end
         i = i + step
     end
@@ -131,22 +144,107 @@ local function reading_md(title, intro, batches, summaries_of)
     return table.concat(md, "\n") .. "\n"
 end
 
+-- ── what a summary keeps ─────────────────────────────────────────────────────
+
+-- The salient tokens of a text: numbers, identifiers with an underscore or a dot, file names, camelCase, ALLCAPS —
+-- the very rule the fold review applies, so what is measured here is what the review would check.
+local salient, words = require("luamemo.fold").salient, require("luamemo.fold").words
+
+-- The parts of a token, as other spellings of it keep them: cut at "-" and "/", without a version's "v" ("v0.3.0-1" →
+-- "0.3.0", "1"; "2026-11-02" → "2026", "11", "02"). An underscore cuts nothing: it is part of a name.
+local function parts_of(token)
+    local out = {}
+    for p in token:lower():gmatch("[^%-/]+") do
+        p = p:gsub("^%.+", ""):gsub("%.+$", ""):gsub("^v(%d)", "%1")
+        if p ~= "" then out[#out + 1] = p end
+    end
+    return out
+end
+
+local function score(batch, summary)
+    local sources, parts = {}, {}
+    local total_len = 0
+    for _, m in ipairs(batch) do
+        local text = (m.title or "") .. " " .. (m.body or "")
+        for k in pairs(salient(text)) do sources[k] = true end
+        for w in words(text) do for _, p in ipairs(parts_of(w)) do parts[p] = true end end
+        total_len = total_len + #(m.body or "")
+    end
+    local mine = salient((summary.title or "") .. " " .. (summary.body or ""))
+    local n_src, kept, n_mine, invented, respelled = 0, 0, 0, 0, 0
+    for k in pairs(sources) do n_src = n_src + 1; if mine[k] then kept = kept + 1 end end
+    for k in pairs(mine) do
+        n_mine = n_mine + 1
+        if not sources[k] then
+            local known = true
+            for _, p in ipairs(parts_of(k)) do known = known and parts[p] end
+            if known then respelled = respelled + 1 else invented = invented + 1 end
+        end
+    end
+    -- (per100: facts kept per 100 characters of summary — "coverage" alone rewards length: a summary twice as long
+    -- keeps more, and SmolLM2-360M's lead in the spike was mostly that, plan P7)
+    local chars = #(summary.title or "") + #(summary.body or "")
+    return { coverage = n_src > 0 and kept / n_src or 0, invented = n_mine > 0 and invented / n_mine or 0,
+             respelled = n_mine > 0 and respelled / n_mine or 0,
+             ratio = total_len > 0 and #(summary.body or "") / total_len or 0,
+             per100 = chars > 0 and kept / chars * 100 or 0 }
+end
+
+-- (eval/lib.lua's median: the mean of the two middle values for an even count — this bench took the upper one before)
+local mean, median = require("eval.lib").mean, require("eval.lib").median
+
+-- Several batches' scores → each one's mean (none of them when no batch has a summary)
+local SCORES = { "coverage", "invented", "respelled", "ratio", "per100" }
+local function mean_scores(scores)
+    local out = {}
+    for _, name in ipairs(SCORES) do
+        local t = {}
+        for i, s in ipairs(scores) do t[i] = s[name] end
+        out[name] = mean(t)
+    end
+    return out
+end
+local function scores_text(s)
+    if not s.coverage then return "no summary to measure" end
+    return ("keeps %4.1f %% of the facts (%.2f per 100 characters) · invented %4.1f %%, respelled %4.1f %% · summary %3.0f %% of the source"):format(
+        100 * s.coverage, s.per100, 100 * s.invented, 100 * s.respelled, 100 * s.ratio)
+end
+
+-- The runs --read wrote under these names → { { name, model, prompt, batches }… }
+local function read_runs(names)
+    local dir, runs = require("eval.golden").data_dir("summaries"), {}
+    for _, name in ipairs(names) do
+        local path = dir .. "/" .. name .. ".json"
+        local f = io.open(path, "r")
+        if not f then die("no " .. path .. " (made by --read " .. name .. " with one --backend)") end
+        local run = json.decode(f:read("*a")); f:close()
+        if type(run) ~= "table" or type(run.batches) ~= "table" then die(path .. " is not a --read file") end
+        run.name = name
+        runs[#runs + 1] = run
+    end
+    return runs, dir
+end
+
+-- ── --score: saved runs measured again ───────────────────────────────────────
+
+if args.score then
+    for _, run in ipairs(read_runs(args.score)) do
+        local scores = {}
+        for _, b in ipairs(run.batches) do
+            if type(b.summary) == "table" then scores[#scores + 1] = score(b.sources, b.summary) end
+        end
+        print(("%-28s %s: %d of %d batches with a summary · %s"):format(run.name, tostring(run.model), #scores, #run.batches,
+            scores_text(mean_scores(scores))))
+    end
+    os.exit(0)
+end
+
 -- ── --blind: several runs' summaries, shuffled and unnamed, for a person to mark ─────────────────────────────────
 
 if args.blind then
-    local G = require("eval.golden")
     local lib = require("eval.lib")
-    local dir = G.data_dir("summaries")
-    local out_name, runs = args.blind[1], {}
-    for k = 2, #args.blind do
-        local path = dir .. "/" .. args.blind[k] .. ".json"
-        local f = io.open(path, "r")
-        if not f then die("no " .. path .. " (made by --read " .. args.blind[k] .. " with one --backend)") end
-        local run = json.decode(f:read("*a")); f:close()
-        if type(run) ~= "table" or type(run.batches) ~= "table" then die(path .. " is not a --read file") end
-        run.name = args.blind[k]
-        runs[#runs + 1] = run
-    end
+    local out_name = table.remove(args.blind, 1)
+    local runs, dir = read_runs(args.blind)
     -- (the same batches, or the summaries would be marked against sources they were not made from)
     local function sources_key(b)
         local t = {}
@@ -205,31 +303,6 @@ assert(#chunks >= args.batches, "only " .. #chunks .. " batches of " .. args.siz
 local batches, stride = {}, math.floor(#chunks / args.batches)
 for i = 1, args.batches do batches[i] = chunks[(i - 1) * stride + 1] end
 
--- ── what a summary keeps ─────────────────────────────────────────────────────
-
--- The salient tokens of a text: numbers, identifiers with an underscore or a dot, file names, camelCase, ALLCAPS —
--- the very rule the fold review applies, so what is measured here is what the review would check.
-local salient = require("luamemo.fold").salient
-
-local function score(batch, summary)
-    local sources = {}
-    local total_len = 0
-    for _, m in ipairs(batch) do
-        for k in pairs(salient((m.title or "") .. " " .. (m.body or ""))) do sources[k] = true end
-        total_len = total_len + #(m.body or "")
-    end
-    local mine = salient((summary.title or "") .. " " .. (summary.body or ""))
-    local n_src, kept, n_mine, invented = 0, 0, 0, 0
-    for k in pairs(sources) do n_src = n_src + 1; if mine[k] then kept = kept + 1 end end
-    for k in pairs(mine) do n_mine = n_mine + 1; if not sources[k] then invented = invented + 1 end end
-    -- (per100: facts kept per 100 characters of summary — "coverage" alone rewards length: a summary twice as long
-    -- keeps more, and SmolLM2-360M's lead in the spike was mostly that, plan P7)
-    local chars = #(summary.title or "") + #(summary.body or "")
-    return { coverage = n_src > 0 and kept / n_src or 0, invented = n_mine > 0 and invented / n_mine or 0,
-             ratio = total_len > 0 and #(summary.body or "") / total_len or 0,
-             per100 = chars > 0 and kept / chars * 100 or 0 }
-end
-
 -- ── the backends ─────────────────────────────────────────────────────────────
 
 local common = require("luamemo.summarizers._common")
@@ -239,8 +312,6 @@ local common = require("luamemo.summarizers._common")
 local function parse_strict(text)
     return (common.summary_of(json.decode(text)))
 end
--- (lenient: the in-process summarizer's own parser — the first {…} of the answer — so "parsed" is what it stores)
-local parse_lenient = require("luamemo.summarizers.gguf")._parse
 
 local backends = {}
 
@@ -271,20 +342,17 @@ local function parse_plain(text)
     return (common.summary_of({ title = first, body = rest }))
 end
 
--- The model's prompts go in its own chat format, as luamemo's summarizer writes them (generate.prompt):
+-- The model's prompts go in its own chat format, as luamemo's summarizer writes them (luamemo.llm):
 -- a bench that wrote its own markers once measured a model fed another model's format (plan W2).
 -- --full: the context and the request of summarizers/gguf.lua (gguf.request), not the bench's own.
+local llm, gguf = require("luamemo.llm"), require("luamemo.summarizers.gguf")
 local gguf_cfg = { gen_model = args.gguf_model, gen_n_ctx = args.full and 4096 or 8192, max_tokens = 700,
                    gguf_threads = args.threads }
-local function gguf_prompt(text)   -- → prompt, format, how (exits when luamemo can't write the model's format)
-    local prompt, name, how = require("luamemo.sensing.generate").prompt(text, gguf_cfg)
-    if not prompt then die(tostring(name)) end
-    return prompt, name, how
-end
 local function gguf_request(batch)   -- → the request's text, its answer's token limit
-    local text, max_tokens
-    if args.full then text, max_tokens = require("luamemo.summarizers.gguf").request(batch, gguf_cfg)
-    else text, max_tokens = common.summary_prompt(batch), gguf_cfg.max_tokens end
+    local text, max_tokens = nil, gguf_cfg.max_tokens
+    if args.full then text, max_tokens = gguf.request(batch, gguf_cfg)
+    elseif llm.own(gguf_cfg) then text = gguf.request(batch, gguf_cfg)
+    else text = common.summary_prompt(batch) end
     if args.prompt == "plain" then text = plain_prompt(text) end
     return text, max_tokens
 end
@@ -304,47 +372,42 @@ local function memory_mb()
 end
 
 backends.gguf = {
-    name = "in-process " .. tostring(args.gguf_model):match("([^/]+)$"),
+    name = "in-process " .. tostring(llm.basename(gguf_cfg)),
     setup = function(be)   -- (the format, once, for the report: what every prompt of the run is written in)
-        local _, markup, how = gguf_prompt("")
+        local prompt, markup, how = llm.prompt("", gguf_cfg)
+        if not prompt then die(tostring(markup)) end   -- (luamemo can't write the model's format)
         be.markup, be.markup_from = markup, how
     end,
     run = function(batch)
-        local gen = require("luamemo.sensing.generate")
         local text, max_tokens = gguf_request(batch)
-        local prompt = gguf_prompt(text)
         local t0 = socket.gettime()
-        local out, err = gen.complete(prompt, gguf_cfg, { max_tokens = max_tokens })
-        local secs = socket.gettime() - t0
-        if not out then return { secs = secs, err = err } end
         if args.prompt == "plain" then
-            local s = parse_plain(out)
-            return { secs = secs, strict = s, lenient = s, raw = out }
+            local out, err = llm.chat(text, gguf_cfg, { max_tokens = max_tokens })
+            local s = out and parse_plain(out)
+            return { secs = socket.gettime() - t0, strict = s, lenient = s, raw = out, err = err }
         end
-        return { secs = secs, strict = parse_strict(out), lenient = parse_lenient(out), raw = out }
+        -- (lenient: read as the summarizer reads it, so "parsed" is what it stores)
+        local sum, why, raw = gguf.ask(text, gguf_cfg, { max_tokens = max_tokens })
+        return { secs = socket.gettime() - t0, strict = raw and sum and parse_strict(raw), lenient = sum, raw = raw,
+                 -- (no summary, and more to say than that the answer held none: the call failed, or the own engine's reason)
+                 err = not sum and (not raw or llm.own(gguf_cfg)) and why or nil }
     end,
     memory = memory_mb,
     warm = function()   -- (the model's load is not the cost of a summary)
-        local gen = require("luamemo.sensing.generate")
         local t0 = socket.gettime()
-        gen.load(gguf_cfg)
-        gen.complete(gguf_prompt("say ok"), gguf_cfg, { max_tokens = 4 })
+        local ok, err = llm.chat("say ok", gguf_cfg, { max_tokens = 4 })
+        if not ok then die(tostring(err)) end
         return socket.gettime() - t0
     end,
 }
 
 -- ── run ──────────────────────────────────────────────────────────────────────
 
-local function mean(t) local s = 0; for _, v in ipairs(t) do s = s + v end return #t > 0 and s / #t or 0 end
--- (eval/lib.lua's: the mean of the two middle values for an even count — this bench took the upper one before)
-local median = require("eval.lib").median
-
 local result = { batches = #batches, size = args.size, backends = {} }
 for _, key in ipairs(BACKENDS) do
     if args.backend == "both" or args.backend == key then
         local be = backends[key]
-        local r = { name = be.name, secs = {}, strict = 0, lenient = 0, cov = {}, inv = {}, ratio = {}, per100 = {},
-                    errors = 0, outputs = {} }
+        local r = { name = be.name, secs = {}, strict = 0, lenient = 0, scores = {}, errors = 0, outputs = {} }
         if be.setup then be.setup(be) end
         if be.warm then r.load_secs = be.warm() end
         for i, batch in ipairs(batches) do
@@ -354,26 +417,22 @@ for _, key in ipairs(BACKENDS) do
             if o.strict then r.strict = r.strict + 1 end
             local best = o.strict or o.lenient
             if o.lenient then r.lenient = r.lenient + 1 end
-            if best then
-                local s = score(batch, best)
-                r.cov[#r.cov + 1], r.inv[#r.inv + 1], r.ratio[#r.ratio + 1] = s.coverage, s.invented, s.ratio
-                r.per100[#r.per100 + 1] = s.per100
-            end
+            if best then r.scores[#r.scores + 1] = score(batch, best) end
             r.outputs[i] = { summary = best, raw = o.raw, err = o.err }   -- (for --read; not in --out's JSON)
             io.stderr:write(("  %-34s batch %2d/%d  %6.1f s  %s\n"):format(be.name, i, #batches, o.secs,
                 best and "parsed" or ("NOT parsed" .. (o.err and (": " .. tostring(o.err):sub(1, 60)) or ""))))
         end
-        r.summary = { secs_mean = mean(r.secs), secs_median = median(r.secs) or 0, parsed_strict = r.strict / #batches,
-                      parsed_lenient = r.lenient / #batches, coverage = mean(r.cov), invented = mean(r.inv), ratio = mean(r.ratio),
-                      per100 = mean(r.per100), errors = r.errors }
+        r.summary = mean_scores(r.scores)
+        r.summary.secs_mean, r.summary.secs_median, r.summary.errors = mean(r.secs), median(r.secs) or 0, r.errors
+        r.summary.parsed_strict, r.summary.parsed_lenient = r.strict / #batches, r.lenient / #batches
         r.markup, r.markup_from = be.markup, be.markup_from   -- (the in-process model's chat format, and where it came from)
         r.memory = be.memory and be.memory() or nil
         result.backends[key] = r
         local s, m = r.summary, r.memory
-        print(("%-34s %6.1f s/batch (median %.1f)%s%s · parsed %3.0f %% strict, %3.0f %% lenient · keeps %4.1f %% of the facts (%.2f per 100 characters) · invented %4.1f %% · summary %3.0f %% of the source%s"):format(
+        print(("%-34s %6.1f s/batch (median %.1f)%s%s · parsed %3.0f %% strict, %3.0f %% lenient · %s%s"):format(
             be.name, s.secs_mean, s.secs_median, r.load_secs and (" (load " .. ("%.0f"):format(r.load_secs) .. " s)") or "",
             r.markup and (" · format " .. r.markup .. " (" .. r.markup_from .. ")") or "",
-            100 * s.parsed_strict, 100 * s.parsed_lenient, 100 * s.coverage, s.per100, 100 * s.invented, 100 * s.ratio,
+            100 * s.parsed_strict, 100 * s.parsed_lenient, scores_text(s),
             m and (" · peak memory %.0f MB (now %.0f: weights %.0f, private %.0f)"):format(m.peak, m.rss, m.file or 0, m.private or 0) or ""))
     end
 end

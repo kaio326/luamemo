@@ -389,6 +389,23 @@ section("scheduled work never uses a remote summarizer", function()
     check("a write claims the digest but not the summary (and starts one process)",
         #started == 1 and started[1].digest and not started[1].summarize
         and n("SELECT count(*) FROM lm_summarize_state WHERE scope = ?", scope) == 0, #started)
+    -- what model there is takes files and shells to find out: asked only when a summary is due, never by every write
+    local real_local, asked = maintenance.local_model, 0
+    local scope3 = "repo:bg-asked"
+    H.with(maintenance, "local_model", function(c) asked = asked + 1; return real_local(c) end, function()
+        luamemo.config.summarizer_adapter = "noop"
+        for i = 1, 3 do
+            assert(store.write({ scope = scope3, title = "asked " .. i, body = "note " .. i .. " about ladders", importance = 0.2, dedup_strategy = "append" }))
+            check(("write %d: %s"):format(i, i == 1 and "the summary is due, and the model asked about once" or "not due, nothing asked"),
+                asked == 1 and n("SELECT count(*) FROM lm_summarize_state WHERE scope = ?", scope3) == 1, asked)
+        end
+        maintenance.after_write("codeindex:bg-asked", luamemo.config)
+        check("… nor for a scope that is never summarized", asked == 1, asked)
+        luamemo.config.summarizer_adapter = "remotefake"
+    end)
+    check("slot_due agrees with the claim, and takes nothing", maintenance.slot_due("summarize", scope3) == false
+        and maintenance.slot_due("summarize", "repo:bg-new") == true and maintenance.slot_due("summarize", "repo:bg-new") == true
+        and maintenance.claim_slot("summarize", "repo:bg-new") == true and maintenance.slot_due("summarize", "repo:bg-new") == false)
     maintenance.spawner = nil
     local res = maintenance.run(scope, { summarize = true })
     check("a run asked to summarize says it skipped, and called nothing", res.summarize and res.summarize.skipped == "remote summarizer" and calls == 0)

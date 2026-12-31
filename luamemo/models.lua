@@ -250,9 +250,14 @@ function M.check(e, dir, opts)
     return true
 end
 
+--- Is what a model setting names a path? With a "/" it is; without one it is a name. A name is never looked for in the
+--- working directory: a file or folder a project brings along could otherwise stand in for the model the user named.
+--- (Not asked about a .gguf: luamemo.llm takes that for a file's name, with or without a "/".)
+function M.is_path(spec) return spec:find("/", 1, true) ~= nil end
+
 --- What a model setting names → the folder, and the listed entry when it is one | nil, why. A listed name must be
---- installed, and of the kind the setting is for; anything with a "/" is a folder's path, used as it is (the user's
---- own model).
+--- installed, and of the kind the setting is for; a path (is_path) is a folder's, used as it is (the user's own
+--- model).
 function M.resolve(spec, kind)
     if type(spec) ~= "string" or spec == "" then return nil, "no model named" end
     local e = M.get(spec)
@@ -264,11 +269,12 @@ function M.resolve(spec, kind)
         if not dir then return nil, spec .. ": " .. why end
         return dir, e
     end
-    if spec:find("/", 1, true) then
+    if M.is_path(spec) then
         if not util.is_dir(spec) then return nil, spec .. " is not a folder" end
         return spec, nil
     end
-    return nil, ("%s is neither a %s model luamemo lists (%s) nor a folder's path"):format(spec, kind, M.names(kind))
+    return nil, ("%s is neither a %s model luamemo lists (%s) nor a path (one here: ./%s)"):format(spec, kind,
+        M.names(kind), spec)
 end
 
 -- rm -rf, only of a folder directly under the models root.

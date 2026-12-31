@@ -379,6 +379,10 @@ section("raw conversation the digest consolidated", function()
 end)
 
 section("the pure parts and the code index", function()
+    local words = {}
+    for w in fold.words("Set A/B in --cache.lua; -- done. 16-17") do words[#words + 1] = w end
+    check("the words of a text: marks inside kept, those at the ends gone", table.concat(words, "|") == "Set|A/B|in|cache.lua||done|16-17",
+        table.concat(words, "|"))
     local sal = fold.salient("Set RETRY_MAX=5 in cache.lua; see build_key, camelCase and HTTP 500 at v0.4.2.")
     check("salient tokens: numbers, identifiers, file names, camelCase, ALLCAPS",
         sal["retry_max"] and sal["cache.lua"] and sal["build_key"] and sal["camelcase"] and sal["http"] and sal["v0.4.2"] and sal["500"]

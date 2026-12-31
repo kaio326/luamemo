@@ -72,14 +72,15 @@ function M.run(argv)
     -- The language model every generative feature shares (luamemo.llm): one setting, and what follows from it.
     local llm = require("luamemo.llm")
     local model = llm.model(lm.config)
+    local problem = model and llm.problem(lm.config)
     io.write(string.format("  language model: %s\n", model
-        and (llm.basename(lm.config) .. (llm.available(lm.config) and "" or "  (not loadable here: memo gguf status)"))
+        and (llm.basename(lm.config) .. (problem and "  (" .. problem .. ")" or ""))
         or "none (MEMO_GEN_MODEL unset)"))
     -- The chat format its prompts are written in (read from the model's template without loading its weights): with
     -- none it can write, every generative feature fails (FAIL below); an old runtime's guess is a WARN.
     local format_fail, format_warn, same_warn
-    if model and llm.available(lm.config) then
-        local markup, how, mark = require("luamemo.sensing.generate").format(lm.config)
+    if model and not problem then
+        local markup, how, mark = llm.format(lm.config)
         io.write(string.format("    format:       %s\n", markup and (markup .. "  (" .. how .. ")") or how))
         if mark == "assumed" then format_warn = "language model format: " .. how
         elseif not markup and mark ~= "unchecked" then format_fail = "language model format: " .. how end

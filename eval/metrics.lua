@@ -72,15 +72,8 @@ function M.record(m, rank, rows, bytes_of)
     end
 end
 
-local median = require("eval.lib").median
+local mean, median = require("eval.lib").mean, require("eval.lib").median
 local percentile = require("eval.lib").percentile   -- (nearest rank, p in 0..100)
-
-local function mean(t)
-    if #t == 0 then return nil end
-    local sum = 0
-    for _, v in ipairs(t) do sum = sum + v end
-    return sum / #t
-end
 
 --- The JSON-ready numbers. Keys of the older runners are kept (n_questions, recall@k, mrr,
 --- median_rank, tail_misses); the new ones: limit, miss_rate, bytes_to_hit_mean|median|p90,

@@ -583,11 +583,11 @@ function M.nudge_report(rows, say)
     return n
 end
 
---- The in-process model as a predictor → predict, or nil, why when no model/shim is available (`available(cfg)` is
---- false). The returned `predict(turn)` returns `{ signals, write }`, or nil, why when loading or generation fails on
+--- The in-process model as a predictor → predict, or nil, why when it can't be used (`problem(cfg)` says why). The
+--- returned `predict(turn)` returns `{ signals, write }`, or nil, why when loading or generation fails on
 --- an uncached turn. The model comes from MEMO_GEN_MODEL or the settings files (as memo reads them); answers are cached
 --- in gen.jsonl by turn AND model, so a run can stop and resume, and a different model is asked again. `deps`
---- (tests): { cfg, available, model, extract } replace the real config, llm.available, llm.model and
+--- (tests): { cfg, problem, model, extract } replace the real config, llm.problem, llm.model and
 --- luamemo.sensing.extract.
 function M.generative_predictor(dir, deps)
     deps = deps or {}
@@ -597,9 +597,12 @@ function M.generative_predictor(dir, deps)
         require("luamemo.settings").load_files()
         cfg = require("luamemo.cli._common").config_from_env({ warn = false })
     end
-    local available, model_of = deps.available or llm.available, deps.model or llm.model
-    if not available(cfg) then return nil, "no language model loads: set MEMO_GEN_MODEL (an instruct .gguf) or `memo config set MEMO_GEN_MODEL PATH`" end
-    local model = tostring(model_of(cfg))
+    local problem = (deps.problem or llm.problem)(cfg)
+    if problem then
+        return nil, "the language model can't be used: " .. problem .. " — memo config set MEMO_GEN_MODEL … takes "
+            .. "gemma-4-E2B or the path of an instruct .gguf"
+    end
+    local model = tostring((deps.model or llm.model)(cfg))
     local extract = deps.extract or require("luamemo.sensing.extract")
     local cache, path = {}, paths(dir).gen
     for _, row in ipairs(G.read_jsonl(path)) do

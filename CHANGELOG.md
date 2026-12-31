@@ -22,8 +22,9 @@ database's `-wal` file is folded back as it should be; one strict JSON reader fo
 libraries that could lose or change data; secrets redacted however deep they lie in a memory's metadata (a security fix);
 and, from plan Phase 6, the static embedder's model in half precision or
 8 bits, picked by `memo calibrate` for the machine's free memory, and the first parts of an engine of luamemo's own
-that computes what llama.cpp computes (development: nothing uses it yet). The entries marked "(development)" or "(tests)", and the eval runners'
-shared helpers, are development tooling.
+that computes what llama.cpp computes; and, from plan Phase 8, that engine writing the summaries with gemma-4-E2B,
+when you choose that model and have built the engine's C kernels in a checkout. The entries marked "(development)" or
+"(tests)", and the eval runners' shared helpers, are development tooling.
 
 - **Fixed (security): a crafted model file or a crafted vector in a database could crash luamemo.** LuaJIT keeps
   the type of each of its values in the spare bits of a NaN ("not a number"). A float read straight from a file or
@@ -298,7 +299,7 @@ shared helpers, are development tooling.
   question. For the static embedder 0.7 / 0.3 stays best. `memo tune-weights` marks the embedder's own blend as the one
   in force.
 - **Added (development): luamemo's own engine, the first parts — llama.cpp's arithmetic in Lua and C (plan Phase
-  6).** Nothing in luamemo uses it yet; it is the ground the in-process models can later move onto. `luamemo.nn.gguf`
+  6).** It is the ground the in-process models can move onto; the first is gemma-4-E2B, below. `luamemo.nn.gguf`
   reads a GGUF file (version 3) safely whatever it holds, on llama.cpp's own rules or stricter (it agrees with
   llama.cpp's reader on 27 real files). `luamemo.nn.bpe` is a GGUF's byte-level BPE tokenizer, id for id llama.cpp's
   (SmolLM2's pre-tokenizer; 3,459 test texts and 8,472 real memories, 0 differ), with `luamemo.nn.bpe_unicode`, the
@@ -316,14 +317,14 @@ shared helpers, are development tooling.
   and `test_nn_fixture` runs tiny models against llama.cpp's own answers, pinned in `eval/fixtures/nn/` — CI has
   no llama.cpp.
 - **Added (development): on x86-64 the engine is faster and lighter than llama.cpp with flash attention off, still bit
-  for bit the same; on arm64 it rounds its own way, to be fast there too (plan Phase 7).** Nothing in luamemo uses it
-  yet. It computes on several threads (`kernels.threads`; any count gives the same bits) and a prompt in batches (`Model:prompt`) instead of token by token. It also reads Q5_K,
-  Q3_K, Q2_K, IQ4_XS, IQ4_NL and Q4_0 weights, and can keep the K half of its cache in 8 bits (`kv = "q8_0"`). The
-  cache takes memory only for the positions a run writes, so a larger context limit costs nothing; the limit no longer
-  changes the results either (one that was no multiple of 256 did, in the last bits). `nnkern/build.sh` builds for the
-  instruction sets the CPU has and records them, and a library built for a CPU with more is refused instead of
-  crashing; on arm64 it uses the dot product, half-precision arithmetic and the 8-bit matrix products where the CPU has
-  them. Measured on an i5-11400F against llama.cpp b11829
+  for bit the same; on arm64 it rounds its own way, to be fast there too (plan Phase 7).** It computes on several
+  threads (`kernels.threads`; any count gives the same bits) and a prompt in batches (`Model:prompt`) instead of token
+  by token. It also reads Q5_K, Q3_K, Q2_K, IQ4_XS, IQ4_NL and Q4_0 weights, and can keep the K half of its cache in 8
+  bits (`kv = "q8_0"`). The cache takes memory only for the positions a run writes, so a larger context limit costs
+  nothing; the limit no longer changes the results either (one that was no multiple of 256 did, in the last bits).
+  `nnkern/build.sh` builds for the instruction sets the CPU has and records them, and a library built for a CPU with
+  more is refused instead of crashing; on arm64 it uses the dot product, half-precision arithmetic and the 8-bit
+  matrix products where the CPU has them. Measured on an i5-11400F against llama.cpp b11829
   with flash attention off, each engine at its best thread count, SmolLM2 135M and 360M in five weight types: a long
   prompt 1.3–1.8 times as fast, generation 1.07–1.17 times, 0.5–0.8 of the memory; MiniLM's embeddings 1.9–2.2 (short texts)
   and 1.7–1.9 times (long texts), and at least as fast as llama.cpp with flash attention on (1.6 and 1.02–1.16 times).
@@ -354,14 +355,13 @@ shared helpers, are development tooling.
   answers of up to 200 tokens are byte for byte what llama.cpp writes on x86-64 with flash attention off. A model file
   whose tokenizer and weights hold different numbers of tokens, or with a token of more than 512 bytes of text, is
   refused with a reason. A time limit ends it within one token, or inside a long prompt
-  within one layer's work: up to about 0.1 s late with SmolLM2 360M on one core. Nothing in luamemo uses it yet.
+  within one layer's work: up to about 0.1 s late with SmolLM2 360M on one core.
 - **Added (development): a model's answer as a JSON object that always parses (plan Phase 8.2).** `luamemo.fields`
   starts the model inside `{ "title": "`, lets it write its own words, finds where each text really ends (quotation
   marks a model forgot to escape, an object or code quoted in the text, or fields nobody asked for, do not break it)
   and writes the JSON itself. A model that writes on after its object is stopped. With luamemo's own engine, SmolLM2
   360M gave a valid object for 12 of 12 batches of real notes, where 1 of 12 could be read before. Valid is not useful:
-  those notes keep 0.8 % of the facts, against 28 % when the same model writes plain text. Nothing in luamemo uses it
-  yet.
+  those notes keep 0.8 % of the facts, against 28 % when the same model writes plain text.
 - **Added (development): Gemma 4's tokenizer in pure Lua (plan Phase 8.7).** `luamemo.nn.spbpe` cuts a text into the
   numbered pieces Gemma 4 reads, number for number as Hugging Face's `tokenizers` does with Google's own
   tokenizer.json: no difference over each of the 262,144 tokens' own texts, 60,000 random mixes of them, this
@@ -369,7 +369,7 @@ shared helpers, are development tooling.
   special tokens in any text, and half a surrogate pair as a character. The vocabulary (11 MB) stays in the model's
   file and is read there: opening it takes about 10 ms and 1.6 MB of Lua's memory, where the same tables in Lua take
   55 MB. The byte-level tokenizer (`luamemo.nn.bpe`) shares its merging code, which made it about 12 % faster on its
-  test texts, with the same answers. Nothing in luamemo uses the new tokenizer yet.
+  test texts, with the same answers.
 - **Added (development): luamemo's own engine runs Gemma 4 E2B (plan Phase 8.7).** `luamemo.nn.gemma4` computes the
   language part of Google's "mobile" version of the model, whose weights have 2, 4 or 8 bits. Its layers work on whole
   numbers, with new kernels for them in C and in Lua (the same bits, on x86-64 and arm64). Along 5,087 places of real
@@ -378,7 +378,23 @@ shared helpers, are development tooling.
   to 3,380 tokens each, gave fifteen finished answers in valid JSON: the three full ones in 26 to 28 seconds on two
   threads of an i5-11400F, 35 to 37 with a build for CPUs without AVX-512. The peak was 907 MB, of which about 40 MB are
   the engine's own memory and the rest pages of the model's file. `eval/nn/gemma4_convert.lua` makes that file (1.9 GB)
-  from Google's. Nothing in luamemo uses it yet.
+  from Google's.
+- **Added: luamemo's own engine can write the summaries (plan Phase 8.7).** `MEMO_GEN_MODEL` takes `gemma-4-E2B`, or the
+  path of a folder that holds its file, as well as the path of a `.gguf`; what it names picks the engine, for every
+  feature that asks a language model: the scheduled summaries, consolidate's merge, the digest's observations and
+  `memo sense --generative`. No GGUF runtime is needed, but the engine's C kernels are, and they are not part of the
+  package yet: `nnkern/build.sh` in a checkout builds them. `memo doctor` says what is missing when the model can't
+  run, for a `.gguf` too (it only pointed to `memo gguf status`, even when the file was not there). The model is asked
+  for a note under 1,500 characters, the prompt is cut to fit by counting its tokens, and an answer that is not a
+  finished title and body is an error, never a summary. On twelve batches of six real notes: twelve finished answers,
+  14.7 % of the concrete facts kept and 4.1 % invented, against 15.7 % and 3.7 % with gemma-4 E4B through llama.cpp,
+  which takes 7.2 GB of memory; 73 more batches gave 73 finished answers. A batch of twenty notes takes 27 seconds on
+  two threads of an i5-11400F and about 1 GB, which the MCP server gives back when its answer is done.
+- **Changed: a write no longer looks for the language model each time.** With `MEMO_GEN_MODEL` set, every saved memory
+  first asked whether that model could run, for the daily summary, and only then whether one was due. Now it is the other
+  way round: a write takes 0.4 ms instead of 1.3 (hash embedder, an i5-11400F).
+- **Changed (development): `eval/summarizer_bench.lua` no longer counts another spelling as an invention.** "2026" of
+  2026-11-02, or "v0.3.0" for 0.3.0, is now reported apart, as respelled; `--score NAME…` measures saved runs again.
 - **Added: `memo model install` goes on with a download that was cut short, and lists a language model.** What has
   arrived is kept when a download breaks off or is interrupted: the install tries again for as long as more arrives,
   and running it again later goes on where it stopped. Every file's SHA-256 is still checked before anything is put in

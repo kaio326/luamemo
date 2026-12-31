@@ -307,12 +307,14 @@
 #                   (the models luamemo lists — potion-base-8M-f16 and potion-base-8M-q8, the
 #                    static embedder's models in half precision and in 8 bits, and
 #                    potion-base-8M, the same in full precision; and gemma-4-E2B, the language
-#                    model for luamemo's own engine, a 1.9 GB download nothing uses yet: size,
-#                    licence, source, installed and intact or not, or how much of an
+#                    model luamemo's own engine runs for the summaries and memo sense
+#                    --generative, a 1.9 GB download, about 1 GB of memory while it works:
+#                    size, licence, source, installed and intact or not, or how much of an
 #                    unfinished install has arrived; install downloads one from luamemo's
 #                    GitHub releases into ~/.local/share/luamemo/models/, every file checked
-#                    against the SHA-256 the install ships, and prints, for a static model,
-#                    the settings that switch a project to it — nothing is switched for you;
+#                    against the SHA-256 the install ships, and prints the settings that
+#                    switch a project to it, and what a language model still needs to run
+#                    here (luamemo's C kernels) — nothing is switched for you;
 #                    a damaged model is repaired the same way; interrupted, the
 #                    same command goes on where it stopped; no NAME: the static model
 #                    for this machine's free memory (q8 with less than 1 GiB available, f16

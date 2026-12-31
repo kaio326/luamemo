@@ -85,6 +85,7 @@ void lmembed_free(void * handle) { (void) handle; }
 static char g_tmpl[TMPL_CAP];
 static int g_gen_loads = 0;   /* lmgen_load calls, for lmstub_state(3): which paths load the model */
 static int g_template_reads = 0;   /* lmgen_template_of calls, for lmstub_state(4) */
+static int g_gen_ctx = 0;     /* the context lmgen_load was last asked for, for lmstub_state(5) */
 static int g_quiet = -1, g_embed_threads = 0, g_gen_threads = 0;   /* what the runtime controls last set */
 
 /* The file's text into buf (NUL-terminated) → its length, or -1 when it can't be read or is too long. */
@@ -100,7 +101,8 @@ static int read_text(const char * path, char * buf, int cap) {
 
 void * lmgen_load(const char * path, int n_ctx, int n_gpu_layers) {
     static int handle;
-    (void) n_ctx; (void) n_gpu_layers;
+    (void) n_gpu_layers;
+    g_gen_ctx = n_ctx;
     g_gen_loads++;
     return read_text(path, g_tmpl, TMPL_CAP) < 0 ? NULL : &handle;
 }
@@ -193,8 +195,9 @@ void lmgen_set_threads(void * handle, int n, int n_batch) {
 #endif
 
 /* Stand-in only, in every variant: 0 → lmrt_quiet's last argument (-1: never called), 1 → the embedder's
- * threads, 2 → the generator's (0: never set), 3 → how many times lmgen_load ran, 4 → lmgen_template_of. */
+ * threads, 2 → the generator's (0: never set), 3 → how many times lmgen_load ran, 4 → lmgen_template_of, 5 → the
+ * context lmgen_load was last asked for. */
 int lmstub_state(int what) {
     return what == 0 ? g_quiet : what == 1 ? g_embed_threads : what == 2 ? g_gen_threads
-         : what == 3 ? g_gen_loads : g_template_reads;
+         : what == 3 ? g_gen_loads : what == 4 ? g_template_reads : g_gen_ctx;
 }

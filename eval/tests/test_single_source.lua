@@ -233,11 +233,11 @@ section("the language model: one setting", function()
     check("llm.model reads gen_model", llm.model(cfg) == fake and llm.basename(cfg) == "fake-gen.gguf")
     -- (available needs the runtime too: the runtime is made to be there, or not, so the answers do not depend on this machine)
     local gen = require("luamemo.sensing.generate")
-    H.with(gen, "available", function() return false end, function()
+    H.with(gen, "problem", function() return "no runtime" end, function()
         check("a model file is not enough: without the runtime it is not available", llm.available(cfg) == false)
         check("`auto` with a model the runtime cannot load: noop", common.adapter_name({ summarizer_adapter = "auto", gen_model = fake }) == "noop")
     end)
-    H.with(gen, "available", function() return true end, function()
+    H.with(gen, "problem", function() return nil end, function()
         check("with the model and the runtime it is available", llm.available(cfg) == true)
         check("`auto` follows the language model: gguf when it is available",
             common.adapter_name({ summarizer_adapter = "auto", gen_model = fake }) == "gguf")
@@ -259,7 +259,7 @@ section("the in-process summarizer end to end (the model stubbed)", function()
     -- (the model is stubbed: it answers `reply`; the stubs are put back whatever happens)
     local asked
     local function summarize_with(reply, mems, cfg)
-        return H.with(llm, "available", function() return true end, H.with, llm, "chat", function(prompt, c, opts)
+        return H.with(llm, "problem", function() return nil end, H.with, llm, "chat", function(prompt, c, opts)
             asked = { prompt = prompt, opts = opts }
             return reply
         end, gguf.summarize, mems, cfg)
@@ -272,6 +272,11 @@ section("the in-process summarizer end to end (the model stubbed)", function()
         and sum.metadata.model == "gemma-4-E4B-it-Q4_0.gguf" and sum.metadata.source_count == 2, tostring(err))
     check("the model was asked for the memories, with a bounded answer", asked and asked.prompt:find("deploy 1", 1, true)
         and asked.opts.max_tokens == 600)
+    H.with(llm, "chat", function() return '{"title": "T", "body": "B"} and that is all' end, function()
+        local s, why, text = gguf.ask("x", { gen_model = "/models/x.gguf" })
+        check("gguf.ask: the summary, no reason, the whole answer", s and s.title == "T" and why == nil
+            and text == '{"title": "T", "body": "B"} and that is all', tostring(why) .. " " .. tostring(text))
+    end)
     local none, nerr = summarize_with("I cannot do that.", mems, {})
     check("an answer without the object is an error, not an empty summary", none == nil and tostring(nerr):find("no {title, body}", 1, true) ~= nil, tostring(nerr))
     -- A full batch (20 long memories) in the default context: what summarize sends is gguf.request's prompt and token
@@ -311,8 +316,7 @@ section("model markup inside stored text cannot write the model's turn", functio
     check("a NUL in the text is dropped, so the closing markup is not cut off",
         not g6:find("\0", 1, true) and g6:find("beforeafter", 1, true) and g6:sub(-#"<end_of_turn>\n<start_of_turn>model\n") == "<end_of_turn>\n<start_of_turn>model\n", g6)
     local prompt
-    H.with(gen, "available", function() return true end, H.with, gen, "load", function() return true end,
-        H.with, gen, "markup", function() return "gemma" end,
+    H.with(gen, "problem", function() return nil end, H.with, gen, "markup", function() return "gemma" end,
         H.with, gen, "complete", function(text) prompt = text; return "NONE" end,
         require("luamemo.sensing.extract").run, { { role = "user", text = evil } }, { gen_model = "/models/x.gguf" })
     check("sensing's prompt (a user's turns, as extract.run sends it) goes through the same wrap",

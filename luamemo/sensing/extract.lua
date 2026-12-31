@@ -2,22 +2,22 @@
 --
 -- The heuristic sensor (sensing.heuristics) catches EXPLICIT signals via surface
 -- patterns ("no, that's wrong", "always ..."). This sensor uses the in-process
--- instruct model (sensing.generate) to catch signals the patterns miss —
+-- instruct model (luamemo.llm) to catch signals the patterns miss —
 -- implicit corrections, paraphrased rules, confirmations — reading the whole
 -- conversation at once. Same output shape as heuristics.detect, so the
 -- orchestrator treats both uniformly.
 --
--- Degrades to {} (no signals) whenever generation is unavailable (no model, no
--- shim) — the pipeline then runs heuristics-only. Deterministic
+-- Degrades to {} (no signals) whenever generation is unavailable (no model, or
+-- nothing to run it) — the pipeline then runs heuristics-only. Deterministic
 -- (greedy decode), so the same transcript yields the same signals.
 --
--- OPT-IN / experimental: enabled via opts.generative on sensing.process. The prompt
--- is tuned precision-first (a wrong reinforcement corrupts the shared signal), so the
--- small default model (gemma-3-1b-it) is conservative — it favours NONE over a guess.
--- Recall scales with model size: point MEMO_GEN_MODEL at a larger instruct GGUF to
--- catch more of the implicit/paraphrased signals the heuristics miss.
+-- OPT-IN / experimental: enabled via opts.generative on sensing.process, and only with a
+-- language model chosen (MEMO_GEN_MODEL: gemma-4-E2B or an instruct .gguf; none by default).
+-- The prompt is tuned precision-first (a wrong reinforcement corrupts the shared signal), on
+-- gemma-3-1b-it, which is conservative with it — it favours NONE over a guess. A larger model
+-- should catch more of the implicit/paraphrased signals the heuristics miss.
 
-local generate = require("luamemo.sensing.generate")
+local llm = require("luamemo.llm")
 
 local M = {}
 
@@ -65,7 +65,7 @@ local function turn_text(t)
     return t.text or t[1] or ""
 end
 
---- The instruction and the relayed turns, before any chat markup (run wraps it with generate.prompt).
+--- The instruction and the relayed turns, before any chat markup (llm.chat adds the model's own).
 function M.prompt_body(turns)
     local lines = {}
     for _, t in ipairs(turns) do
@@ -132,15 +132,9 @@ end
 --- run(turns, cfg) -> list of signal events (possibly empty), and an error string when generation failed. Never throws.
 function M.run(turns, cfg)
     if not turns or #turns == 0 then return {} end
-    if not generate.available(cfg) then return {} end
+    if not llm.available(cfg) then return {} end
     local ok, res, err = pcall(function()
-        -- (the format first: with this release's runtime, which reads it from the file, a model luamemo can't prompt
-        -- is refused before its weights are loaded; an older runtime reads it from the loaded model)
-        local prompt, perr = generate.prompt(M.prompt_body(turns), cfg)
-        if not prompt then return {}, perr end
-        local loaded, lerr = generate.load(cfg)
-        if not loaded then return {}, lerr end
-        local text, gerr = generate.complete(prompt, cfg)
+        local text, gerr = llm.chat(M.prompt_body(turns), cfg, { max_tokens = tonumber(cfg and cfg.max_tokens) or 256 })
         if not text then return {}, gerr or "generation failed" end
         local raw  = M.parse(text)
         local vocab = user_vocab(turns)

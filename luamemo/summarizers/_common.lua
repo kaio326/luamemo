@@ -29,9 +29,10 @@ function M.build_memory_lines(memories, body_clip)
 end
 
 --- The instruction a summarizer model is given for a batch of memories — one text for every backend (Ollama,
---- the in-process model), so what differs between them is the model, not the prompt. Asks for JSON
---- `{ "title": …, "body": … }`.
-function M.summary_prompt(memories, body_clip)
+--- the in-process model), so what differs between them is the model, not the prompt; but for one line. Asks for JSON
+--- `{ "title": …, "body": … }`. body_limit: that line, a body under so many characters, for a model that needs it
+--- (summarizers/gguf.lua: luamemo's own engine); worded and placed as it was measured (plan Phase 8.6).
+function M.summary_prompt(memories, body_clip, body_limit)
     local lines = {
         "Summarise the following memories into a single concise note.",
         "Preserve concrete facts (names, IDs, dates, decisions).",
@@ -39,6 +40,9 @@ function M.summary_prompt(memories, body_clip)
         "",
         "Memories:",
     }
+    if body_limit then
+        table.insert(lines, 2, ("Keep the body under %d characters: the most important facts only."):format(body_limit))
+    end
     for _, line in ipairs(M.build_memory_lines(memories, body_clip or 1500)) do
         lines[#lines + 1] = line
     end

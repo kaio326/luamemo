@@ -1,5 +1,8 @@
 -- luamemo.sensing.generate  (Phase 9 — in-process generation for "dreams" extraction)
 --
+-- The llama.cpp side of the language model: a .gguf on the GGUF shim. Its callers go through luamemo.llm, which picks
+-- between this and luamemo's own engine (luamemo.llm_nn) by what MEMO_GEN_MODEL names.
+--
 -- A general complete(prompt) primitive via LuaJIT FFI over the SAME gguf_shim.so
 -- (llama.cpp) used by the embedder — an instruct GGUF (e.g. gemma-4-E4B-it; Gemma 1–3 work too)
 -- loaded ON-DEMAND (cached, not resident during normal embedding). Greedy /
@@ -36,15 +39,12 @@ pcall(ffi.cdef, [[
 ]])
 
 local ffishim = require("luamemo.embedders.native.ffi_shim")
+local llm = require("luamemo.llm")   -- (the one place the model, its context and its time limit are read)
 
 local function env(name)
     local v = os.getenv("MEMO_GEN_" .. name)
     if v and v ~= "" then return v end
     return nil
-end
-
-local function model_path(cfg)
-    return require("luamemo.llm").model(cfg)   -- (luamemo.llm: the one place the model is named)
 end
 
 -- MEMO_GEN_MARKUP (cfg.gen_markup, else the environment): the name, nil when unset, or nil and why.
@@ -64,13 +64,12 @@ local OUTCAP = 8192
 local function ensure(cfg, lib)   -- (lib: the shim, when the caller has it already)
     if _handle then return _handle end
     lib = lib or ffishim.load(cfg)
-    local model = model_path(cfg)
-    if not model or model == "" then error("gen model required (cfg.gen_model or MEMO_GEN_MODEL)") end
-    local n_ctx = tonumber((cfg and cfg.gen_n_ctx) or env("NCTX")) or 4096
+    local model = llm.model(cfg)
+    if not model then error("gen model required (cfg.gen_model or MEMO_GEN_MODEL)") end
     -- GPU offload: 0 = CPU (default), N = N layers, -1 = all. A CUDA-built
     -- libllama + a 4B model here is the "good extraction" path; no-op on CPU builds.
     local n_gpu = tonumber((cfg and cfg.gen_n_gpu) or env("NGL")) or 0
-    local h = lib.lmgen_load(model, n_ctx, n_gpu)
+    local h = lib.lmgen_load(model, llm.n_ctx(cfg), n_gpu)
     if h == nil then error("failed to load gen model: " .. model) end
     ffishim.set_threads(lib, "lmgen_set_threads", h, cfg)
     _handle = h
@@ -78,11 +77,15 @@ local function ensure(cfg, lib)   -- (lib: the shim, when the caller has it alre
     return _handle
 end
 
---- Is in-process generation usable right now? (shim + model both present.)
-function M.available(cfg)
-    local m = model_path(cfg)
-    return (m ~= nil and m ~= "") and not ffishim.missing(cfg) and require("luamemo.util").exists(m)
+--- Why in-process generation can't be used right now, and what to do → text | nil (the shim and the model are there).
+function M.problem(cfg)
+    local m = llm.model(cfg)
+    if not m then return "no language model (MEMO_GEN_MODEL unset)" end
+    if not require("luamemo.util").exists(m) then return "there is no file " .. m end
+    return ffishim.missing(cfg)
 end
+
+function M.available(cfg) return M.problem(cfg) == nil end
 
 --- Load the shim and model once (cached in _handle) -> true | nil, err.
 function M.load(cfg)
@@ -93,16 +96,14 @@ end
 
 local has = ffishim.has
 
-M.STOPPED = "generate: stopped at the time limit — the answer was cut short, and is not used"
-
 --- complete(prompt, cfg, opts) -> string | nil, err, stopped. Greedy/deterministic. opts.max_tokens (cfg.max_tokens,
 --- 256); opts.deadline: an os.time() the generation stops at — between tokens, and inside the prompt's own
---- computation — giving nil, M.STOPPED, true: a fragment is never an answer (memo maintain --max-seconds). A shim
+--- computation — giving nil, llm.STOPPED, true: a fragment is never an answer (memo maintain --max-seconds). A shim
 --- built before lmgen_complete2 can't stop inside a generation: it runs to the end, as before.
 function M.complete(prompt, cfg, opts)
     local deadline = tonumber(opts and opts.deadline)
     -- (a time box already over: nothing to start — not even the model's load, gigabytes for an answer cut at once)
-    if deadline and os.time() >= deadline then return nil, M.STOPPED, true end
+    if llm.over(opts) then return nil, llm.STOPPED, true end
     local ok, res, stopped = pcall(function()
         local lib = ffishim.load(cfg)
         local h   = ensure(cfg, lib)
@@ -120,7 +121,7 @@ function M.complete(prompt, cfg, opts)
         return ffi.string(_outbuf, n)
     end)
     if not ok then return nil, "generate: " .. tostring(res) end
-    if stopped then return nil, M.STOPPED, true end
+    if stopped then return nil, llm.STOPPED, true end
     return res
 end
 
@@ -183,7 +184,7 @@ function M.markup(cfg)
     local f, ferr = from_setting(cfg)
     if ferr then return nil, ferr end
     if not f then
-        local model = model_path(cfg) or ""
+        local model = llm.model(cfg) or ""
         f = _formats[model]
         if not f then
             local ok, tmpl, terr = pcall(function()
@@ -207,7 +208,7 @@ function M.markup(cfg)
 end
 
 --- `text` as a prompt for the model of `cfg`, in its own format (M.markup, then chat.wrap) → prompt, name, how |
---- nil, err. What every caller that prompts the model uses: llm.chat, sensing's generative step, the summarizer bench.
+--- nil, err. Called by luamemo.llm (prompt, chat) for a .gguf; everything else that prompts the model calls those.
 function M.prompt(text, cfg)
     local name, how, defaults = M.markup(cfg)
     if not name then return nil, how end
@@ -221,8 +222,8 @@ function M.format(cfg)
     local f, ferr = from_setting(cfg)
     if ferr then return nil, ferr end
     if f then return f.name, f.how end
-    local model = model_path(cfg)
-    if not model or model == "" then return nil, "no language model (MEMO_GEN_MODEL unset)" end
+    local model = llm.model(cfg)
+    if not model then return nil, "no language model (MEMO_GEN_MODEL unset)" end
     local ok, tmpl, terr = pcall(function()
         local lib = ffishim.load(cfg)
         if has(lib, "lmgen_template_of") then return template_of_file(lib, model) end

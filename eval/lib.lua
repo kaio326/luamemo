@@ -6,6 +6,7 @@
 --   lib.uniform(seed)      → next(): a seeded number in (0, 1), the same sequence
 --   lib.shuffle(list, rng) → a new list, Fisher–Yates with that source
 --   lib.read_jsonl(path, opts) → rows (JSON Lines); opts.missing_ok: a missing file is {} instead of an error
+--   lib.mean(values)       → the arithmetic mean; nil for none
 --   lib.median(values)     → the median (the mean of the two middle values for an even count); nil for none
 --   lib.screen(text)       → text safe to print on a terminal: control characters (escape sequences) become "?",
 --                            line breaks and tabs kept
@@ -74,6 +75,13 @@ function M.read_jsonl(path, opts)
     end
     f:close()
     return rows
+end
+
+function M.mean(values)
+    if #values == 0 then return nil end
+    local sum = 0
+    for _, v in ipairs(values) do sum = sum + v end
+    return sum / #values
 end
 
 function M.median(values)

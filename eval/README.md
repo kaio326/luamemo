@@ -713,7 +713,8 @@ It is a reason to check `sqrt` on a real usage log (`memo usage`), not a measure
 
 ### Which model should summarize (`eval/summarizer_bench.lua`)
 
-Twelve batches of six consecutive sections of real notes, through each backend with the identical prompt and parser:
+Twelve batches of six consecutive sections of real notes, through each of these two backends with the identical prompt
+and parser:
 
 | | in-process gemma-4-E4B-it Q4_0 (CPU) | Ollama gemma4:e4b Q4_K_M (RTX 2060) |
 |---|---|---|
@@ -763,6 +764,28 @@ SmolLM2 and Granite write no usable JSON; in plain text they often repeat a note
 "invented" cannot see (an echo keeps facts and invents none). None was good enough to summarize by default, so luamemo
 has no default language model: without `MEMO_GEN_MODEL` folded memories are joined as they were. Greedy text repeats
 exactly at a fixed thread count, but can differ between 2 and 4 threads.
+
+**gemma-4-E2B on luamemo's own engine (plan Phase 8.7, 2026-12-30).** `--gguf-model` takes what `MEMO_GEN_MODEL` takes,
+so also a listed model's name or the path of a folder that holds one. "Invented" used to count another spelling of a
+source's token ("2026" of 2026-11-02, "v0.3.0" for 0.3.0); that is now reported apart, as "respelled", and
+`--score NAME…` measures saved runs again, which is how both rows here were counted (the table above keeps the old
+count, its 5.7 % is the 3.7 % and 2.0 % here). The same 12 batches of six notes, each model asked the way luamemo's
+summarizer asks it, so the rows compare the two as luamemo uses them, not the models alone: E2B's prompt also asks for a
+note under 1,500 characters, which decides much of "keeps" and "s/batch" (in the trial before this engine was built E2B
+kept 28.6 % without that line and 16.1 % with it), and its answer is read by `luamemo.fields`, not by the parser above:
+
+| model | parsed | keeps | invented | respelled | s/batch | peak memory | reversed · false · slip · fine |
+|---|---|---|---|---|---|---|---|
+| gemma-4 E4B Q4_0, llama.cpp, 4 threads | 12/12 | 15.7 % | 3.7 % | 2.0 % | 97.5 | 7.2 GB | 2 · 1 · 1 · 8 |
+| gemma-4-E2B, luamemo's engine, 2 threads | 12/12 | 14.7 % | 4.1 % | 4.1 % | 15.8 | 967 MB | 0 · 1 · 5 · 6 |
+
+On more of the same notes E2B's answer was whole every time: 60 batches of six (keeps 14.2 %, invented 3.7 %) and 13 of
+twenty, as maintenance builds them (6.4 %, 2.0 %). The peak grew to 1,110 MB over the 60 batches in one process, 62 MB of
+it the engine's own and the rest pages of the model's file, which the system can take back; maintenance does one batch a
+run.
+
+The last column is one reading of the summaries with the models' names hidden, each marked with its worst fault. It is
+a small sample, and the reader (an AI agent) knew one of E4B's reversals from the earlier reading.
 
 ### What a similarity threshold means (`eval/clustering_probe.lua`)
 

@@ -132,12 +132,21 @@ end
 
 -- ── what a text holds that a summary should keep ─────────────────────────────
 
+--- The words of a text, one by one, as salient reads them: letters, digits, _ . - / (at the ends only letters, digits
+--- and _) → an iterator. (eval/summarizer_bench.lua looks for a summary's tokens among them.)
+function M.words(text)
+    local next_word = tostring(text or ""):gmatch("[%w_%.%-/]+")
+    return function()
+        local w = next_word()
+        return w and (w:gsub("^[%.%-/]+", ""):gsub("[%.%-/]+$", ""))
+    end
+end
+
 --- The salient tokens of a text, as a set: numbers, identifiers with an underscore or a dot, file names,
 --- camelCase, ALLCAPS (three letters or more).
 function M.salient(text)
     local set = {}
-    for w in tostring(text or ""):gmatch("[%w_%.%-/]+") do
-        w = w:gsub("^[%.%-/]+", ""):gsub("[%.%-/]+$", "")
+    for w in M.words(text) do
         if #w >= 3 then
             local keep = w:find("%d") or w:find("_") or (w:find("%.") and w:find("%a")) or w:find("%l%u") or w:match("^%u%u%u+$")
             if keep then set[w:lower()] = true end

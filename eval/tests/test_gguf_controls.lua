@@ -109,6 +109,11 @@ section("threads: MEMO_GGUF_THREADS, for the language model and the embedder", f
     assert(gen.load({ gguf_shim_path = p, gen_model = model }))
     lib = require("luamemo.embedders.native.ffi_shim").load({ gguf_shim_path = p })
     check("unset: the model's threads are not touched", lib.lmstub_state(2) == 0, lib.lmstub_state(2))
+    check("… and its context is the setting's default", lib.lmstub_state(5) == 4096, lib.lmstub_state(5))
+    gen = fresh()
+    p = own_shim(shims.full)
+    assert(gen.load({ gguf_shim_path = p, gen_model = model, gen_n_ctx = 2048 }))
+    check("MEMO_GEN_NCTX: the context it is loaded with", H.stub_state(p, 5) == 2048, H.stub_state(p, 5))
 
     fresh()
     p = own_shim(shims.full)
@@ -122,17 +127,16 @@ section("threads: MEMO_GGUF_THREADS, for the language model and the embedder", f
 end)
 
 section("a deadline stops a generation in progress, and a fragment is never an answer", function()
-    local gen = fresh()
+    local gen, llm = fresh()
     local cfg = { gguf_shim_path = own_shim(shims.full), gen_model = model }
     local dt, out, err, stopped = timed(gen.complete, "notes @@SLOW", cfg, { deadline = os.time() + 2 })
-    check(("stopped at the deadline (%.1f s of a 3 s answer)"):format(dt), out == nil and stopped == true and err == gen.STOPPED
+    check(("stopped at the deadline (%.1f s of a 3 s answer)"):format(dt), out == nil and stopped == true and err == llm.STOPPED
         and dt > 0.9 and dt < 2.6, tostring(err))
     dt, out = timed(gen.complete, "notes @@SLOW", cfg)
     check(("no deadline: the whole answer (%.1f s)"):format(dt), out and out:find('"title": "Slow"', 1, true) and dt >= 2.9, out)
     dt, out = timed(gen.complete, "notes @@SLOW", cfg, { deadline = os.time() + 30 })
     check("a deadline that is not reached: the whole answer", out and out:find('"title": "Slow"', 1, true), out)
 
-    local llm = require("luamemo.llm")
     dt, out, err, stopped = timed(llm.chat, "notes @@SLOW", cfg, { deadline = os.time() + 2 })
     check("llm.chat passes the deadline on", out == nil and stopped == true and dt < 2.6, tostring(err))
     local s, serr
@@ -150,7 +154,7 @@ section("a deadline stops a generation in progress, and a fragment is never an a
     local o2, _, s2 = llm2.chat("notes", c0, { deadline = os.time() - 1 })
     local loads = H.stub_state(p0, 3)
     check("a deadline already passed: complete and llm.chat stop at once, with no model load",
-        o1 == nil and e1 == gen.STOPPED and s1 == true and o2 == nil and s2 == true and loads == 0, ("loads %d"):format(loads))
+        o1 == nil and e1 == llm2.STOPPED and s1 == true and o2 == nil and s2 == true and loads == 0, ("loads %d"):format(loads))
     -- (with a runtime that reads a template only from a loaded model, llm.chat's own check is what keeps it unloaded)
     local llm3
     gen, llm3 = fresh()
@@ -245,29 +249,19 @@ end, function()
 end)
 
 section("memo maintain --max-seconds stops a summary in progress, and writes nothing", function()
-    local home, proj = base .. "/home", base .. "/proj"
-    os.execute(("mkdir -p %q %q"):format(home, proj))
-    local dbfile, state = base .. "/maintain.db", base .. "/state.txt"
-    local shim = own_shim(shims.full)
-    local env = "env -u MEMO_GEN_MARKUP -u MEMO_GGUF_THREADS -u MEMO_MAINTAIN_THREADS " .. H.memo_env(home, proj)
-        .. (" MEMO_DB=%q MEMO_EMBEDDER=hash MEMO_GGUF_SHIM=%q MEMO_GEN_MODEL=%q MEMO_SUMMARIZER_ADAPTER=gguf"
-        .. " MEMO_SUMMARIZER_RETENTION_DAYS=0 MEMO_SUMMARIZER_WEIGHT_THRESHOLD=1000 STUB_STATE_FILE=%q"):format(dbfile, shim, model, state)
-    for i = 1, 3 do
-        local o, c = H.memo_in(env, proj, ("write --scope repo:slow --kind note --title %q --body %q"):format("note " .. i, "notes @@SLOW " .. i))
-        assert(c == 0, o)
-    end
+    local state = base .. "/state.txt"
+    local p = H.summarized_project(base .. "/slow", ("MEMO_GGUF_SHIM=%q MEMO_GEN_MODEL=%q MEMO_SUMMARIZER_ADAPTER=gguf STUB_STATE_FILE=%q")
+        :format(own_shim(shims.full), model, state))
+    p.write("repo:slow", { "notes @@SLOW 1", "notes @@SLOW 2", "notes @@SLOW 3" })
     local function counts()
-        local db = assert(require("luamemo.db").open(dbfile, { readonly = true }))
-        local s = db.query("SELECT count(*) AS n FROM lm_memories WHERE kind = 'summary'")[1].n
-        local v = db.query("SELECT count(*) AS n FROM lm_memories WHERE kind != 'summary' AND tier >= 1")[1].n
-        db.close()
-        return s, v
+        local summaries, shown = p.rows("repo:slow")
+        return #summaries, shown
     end
     -- (the answer takes 20 s here, the box 2: "cut" is a few seconds, "not cut" 20 and more — far apart on any runner.
     -- The box is counted in whole seconds, os.time() + 2, so it lasts 1 to 2 s: always longer than memo's start —
     -- a box of 1 could be over before the model is reached, and then nothing loads at all)
-    local dt, out, code = timed(H.memo_in, env .. " MEMO_GGUF_THREADS=8 STUB_SLOW_SECONDS=20", proj,
-        "maintain --scope repo:slow --summarize --max-seconds 2")
+    local dt, out, code = timed(p.memo, "maintain --scope repo:slow --summarize --max-seconds 2",
+        "MEMO_GGUF_THREADS=8 STUB_SLOW_SECONDS=20")
     local s, v = counts()
     check(("--max-seconds 2: back in seconds (%.1f s; the answer takes 20)"):format(dt), code == 0 and dt < 8, out)
     check("… no summary written, the three notes as they were", s == 0 and v == 3, ("summaries %d, notes %d"):format(s, v))
@@ -277,7 +271,7 @@ section("memo maintain --max-seconds stops a summary in progress, and writes not
     check("… with llama.cpp's log quiet", st:find("quiet=1", 1, true) ~= nil, st)
 
     os.remove(state)
-    dt, out, code = timed(H.memo_in, env .. " MEMO_MAINTAIN_THREADS=3", proj, "maintain --scope repo:slow --summarize --max-seconds 30")
+    dt, out, code = timed(p.memo, "maintain --scope repo:slow --summarize --max-seconds 30", "MEMO_MAINTAIN_THREADS=3")
     s, v = counts()
     check(("positive control — a time box the answer fits in: the summary is written (%.1f s)"):format(dt),
         code == 0 and s == 1 and v == 0, out .. (" summaries %d, visible notes %d"):format(s, v))

@@ -6,9 +6,9 @@
 -- `memo model install [NAME]` — download a listed model (no name: luamemo.models.pick_static for this machine's
 -- free memory, potion-base-8M-q8 with less than 1 GiB available, potion-base-8M-f16 otherwise; unlike memo
 -- calibrate, it does not look at what is installed or set) from luamemo's GitHub releases, check every file against
--- the SHA-256 this install ships, put it in place; then print, for a static model, the settings that switch a project to
--- it. Nothing is switched for you: the embedder is a project's choice. Cut short, the same command goes on where it
--- stopped. At a terminal each download shows its progress.
+-- the SHA-256 this install ships, put it in place; then print the settings that switch a project to it, and, for a
+-- language model, what it still needs to run here. Nothing is switched for you: the models are a project's choice. Cut
+-- short, the same command goes on where it stopped. At a terminal each download shows its progress.
 -- --quiet: only what is downloaded and the result (memo calibrate's offer, which sets the project up itself).
 -- Exit: 0 ok, 1 not possible / failed, 2 usage.
 
@@ -23,7 +23,14 @@ local function kind_text(e)
 end
 
 local function switch_text(e)
-    if e.kind ~= "static" then return "  Nothing in luamemo uses it yet: the summaries will (a later version).\n" end
+    if e.kind == "language" then
+        local missing = require("luamemo.llm").problem({ gen_model = e.name })
+        return table.concat({
+            "  To use it in a project (from that project's folder), for its summaries and memo sense --generative:",
+            "    memo config set MEMO_GEN_MODEL " .. e.name,
+            "  then restart the MCP server in your client.",
+        }, "\n") .. "\n" .. (missing and "  It can't run here yet — " .. missing .. "\n" or "")
+    end
     return table.concat({
         "  To use it in a project (from that project's folder):",
         "    memo config set MEMO_EMBEDDER static",

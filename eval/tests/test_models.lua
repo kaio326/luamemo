@@ -833,10 +833,12 @@ section("memo model", function()
         and out:find("tiny-lang — language model, ", 1, true) ~= nil and out:find("unfinished: 12 bytes of ", 1, true) ~= nil
         and out:find(root .. "/.tiny-lang-ab12cd3.part); memo model install tiny-lang goes on", 1, true) ~= nil, out)
     out, code = H.memo_in(lang_env, proj, "model install tiny-lang")
-    check("install, a language model: gone on with, installed, no embedder's settings printed", code == 0
+    check("install, a language model: gone on with, installed, the one setting that uses it, no embedder's", code == 0
         and out:find("going on after 12 bytes", 1, true) ~= nil
         and out:find("installed, checksums match: " .. root .. "/tiny-lang-ab12cd3", 1, true) ~= nil
-        and out:find("Nothing in luamemo uses it yet", 1, true) ~= nil and not out:find("memo config set", 1, true), out)
+        and out:find("memo config set MEMO_GEN_MODEL tiny-lang\n", 1, true) ~= nil and not out:find("MEMO_EMBED", 1, true), out)
+    check("… and what it still needs to run here: the C kernels, not built in this home",
+        out:find("It can't run here yet — kernels: no native library", 1, true) ~= nil, out)
     -- an install that is ended (the stand-in curl; each in a process group of its own, which bash's job control gives it)
     local curl_env = lang_env .. " PATH=" .. util.shell_quote(bin .. ":" .. os.getenv("PATH"))
     local part = root .. "/.tiny-lang-ab12cd3.part/model.safetensors.part"

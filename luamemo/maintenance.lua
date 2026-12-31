@@ -21,6 +21,7 @@
 --   release_claim(tbl, key_col, stamp_col, key)       give such a slot back (due again at once: the backup's, on a failure)
 --   claim_slot(name, scope)      the same for a scope's "digest" / "summarize" slot; its interval is the slot's setting
 --                                (SLOTS says where each lives and which setting)
+--   slot_due(name, scope)        would claim_slot find it due? A read, takes nothing
 --   release(what, scope)         give a claimed slot back (the process did not start)
 --   defer(what, scope)           try a claimed slot again in a couple of minutes (another run holds the lock)
 --   run(scope, what, opts)       the work itself (what `memo maintain` does) → { scope, backup, skipped | digest,
@@ -82,16 +83,21 @@ end
 -- A microsecond time as the text a stamp column holds (not tostring: a number this large prints as 1.79e+15)
 local function us_text(us) return ("%.0f"):format(us) end
 
+-- Is the slot due? A read, no write lock: nearly every write asks, and nearly always it is not. → due or not, now, and
+-- the time a stamp must lie before
+local function is_due(tbl, key_col, stamp_col, key, interval_s)
+    local now = util.now_us()
+    local due_before = now - math.max(0, tonumber(interval_s) or 0) * 1000000
+    return not db.first(("SELECT 1 AS x FROM %s WHERE %s = ? AND CAST(%s AS INTEGER) > ?"):format(tbl, key_col, stamp_col),
+        key, due_before), now, due_before
+end
+
 --- Take a time slot at most once per interval → true for the ONE caller that wins it. Atomic (an upsert whose WHERE
 --- lets only the first caller past the interval through), so any number of writes and processes race safely.
 --- `tbl` is an internal table with a unique key_col and a stamp_col holding microseconds.
 function M.claim(tbl, key_col, stamp_col, key, interval_s)
-    local now = util.now_us()
-    local due_before = now - math.max(0, tonumber(interval_s) or 0) * 1000000
-    -- (a read first: a slot that is not due — nearly every call — takes no write lock)
-    if db.first(("SELECT 1 AS x FROM %s WHERE %s = ? AND CAST(%s AS INTEGER) > ?"):format(tbl, key_col, stamp_col), key, due_before) then
-        return false
-    end
+    local due, now, due_before = is_due(tbl, key_col, stamp_col, key, interval_s)
+    if not due then return false end
     local row = db.first(("INSERT INTO %s (%s, %s) VALUES (?, ?) ON CONFLICT (%s) DO UPDATE SET %s = excluded.%s "
         .. "WHERE CAST(%s.%s AS INTEGER) <= ? RETURNING %s"):format(tbl, key_col, stamp_col, key_col, stamp_col, stamp_col,
         tbl, stamp_col, key_col),
@@ -116,6 +122,12 @@ M.SLOTS = {
 function M.claim_slot(name, scope)
     local s = M.SLOTS[name]
     return M.claim(s.tbl, "scope", s.col, scope, settings.number(cfg, s.interval))
+end
+
+--- Would claim_slot find the slot due? Takes nothing: for a caller with something costly to find out before it claims.
+function M.slot_due(name, scope)
+    local s = M.SLOTS[name]
+    return (is_due(s.tbl, "scope", s.col, scope, settings.number(cfg, s.interval)))
 end
 
 -- Stamp the slots `what` names for a scope with value_of(slot) (a failure to write one is not worth stopping for)
@@ -171,9 +183,12 @@ function M.spawn_command(scope, what)
     return util.detached_memo(words, M.NICE)
 end
 
---- Is the scheduled summary on, and possible (a model on this machine)? c: a config.
-local function scheduled_summaries(c)
-    return (settings.number(c, M.SLOTS.summarize.interval) or 0) > 0 and M.local_model(c)
+--- Is the scope's scheduled summary on, due, and possible (a model on this machine)? c: a config. In that order: to
+--- find the model takes files and a shell or two, more than the rest of a write. (A scope no maintenance touches never
+--- claims its slot, which would stay due for ever; nor does a remote model's.)
+local function summary_due(scope, c)
+    return (settings.number(c, M.SLOTS.summarize.interval) or 0) > 0 and not policy.maintenance_skip(scope)
+        and M.slot_due("summarize", scope) and M.local_model(c)
 end
 
 local busy = false
@@ -186,7 +201,7 @@ function M.after_write(scope, c)
     local what = {}
     local ok, res = pcall(function()
         if c.auto_digest_enabled and require("luamemo.digest").claim(scope) then what.digest = true end
-        if scheduled_summaries(c) and require("luamemo.summarizer").claim(scope) then what.summarize = true end
+        if summary_due(scope, c) and require("luamemo.summarizer").claim(scope) then what.summarize = true end
         if what.digest or what.summarize then return M.dispatch(what, scope, {}) end
         return false
     end)

@@ -866,9 +866,11 @@ end)
 section("the script: Google's four files into one the engine and the tokenizer open", function()
     local q = util.shell_quote
     local TOKENIZER = "eval/fixtures/spbpe/tokenizer.json"
-    local model = calibrated(google("wg", 2, { vocab = 1472 }))   -- (the fixture's 1,460 tokens, in whole tiles)
+    local model = calibrated(google("wg", 2, { vocab = 1472 }))   -- (the fixture's 1,460 tokens and 12 more: whole tiles)
+    local tokenizer = json.decode(H.slurp(TOKENIZER))
+    for id = 1460, 1471 do tokenizer.model.vocab["filler" .. id] = id end
     local dir = H.project("nn_gemma4_convert", {
-        ["config.json"] = json.encode(model.config), ["tokenizer.json"] = H.slurp(TOKENIZER),
+        ["config.json"] = json.encode(model.config), ["tokenizer.json"] = json.encode(tokenizer),
         ["generation_config.json"] = json.encode({ bos_token_id = 2, eos_token_id = { 1, 106 } }),
         ["model.safetensors"] = spill.bytes((select(2, google_tensors(model)))),
     })
@@ -882,6 +884,26 @@ section("the script: Google's four files into one the engine and the tokenizer o
     local ids = tok:encode("a text for the model")
     check("its tokenizer reads a text, its model computes it", #ids > 0 and NT.finite(m:prompt(ids), model.vocab), #ids)
     check("its ends are the model's", tok.ends[1] and tok.ends[106] and not tok.ends[2])
+    -- the same file as MEMO_GEN_MODEL's folder: the whole way from luamemo.llm to an answer, the graph not a stand-in
+    -- (test_llm_nn's is one). Random weights write nonsense, always the same: what the token loop itself writes with this
+    -- file and its tokenizer. Both on the library as it ships (fast on arm64): luamemo.llm loads the file NAT.N came from,
+    -- which NT.native left computing exactly for this whole process
+    if NAT.built then
+        NAT.N.exact(not NAT.fast)
+        H.put(dir, "as-setting/model.safetensors", H.slurp(dir .. "/out.safetensors"))
+        H.setenv("XDG_DATA_HOME", base .. "/data")
+        local llm, cfg = require("luamemo.llm"), { gen_model = dir .. "/as-setting", gguf_threads = 2 }
+        local text, why = llm.chat("a text for the model", cfg, { max_tokens = 20 })
+        local again = llm.chat("a text for the model", cfg, { max_tokens = 20 })
+        local want = assert(require("luamemo.nn.generate").run(assert(gemma4.load(w, { kernels = NAT.N })), tok,
+            (llm.prompt("a text for the model", cfg)), { stops = tok.ends, max_tokens = 20 }))
+        check("named by MEMO_GEN_MODEL it answers what the engine gives for that prompt, twice", #want.ids > 0 and want.text ~= ""
+            and text == want.text and text == again, ("%s, not %q but %q"):format(tostring(why), want.text, tostring(text)))
+        local values, refusal = llm.fields("a text for the model", { "title", "body" }, cfg, { max_tokens = 20 })
+        check("nonsense is no summary: the limit is named", values == nil and refusal:find("20 tokens", 1, true) ~= nil, refusal)
+        llm.release()
+        NAT.N.exact(true)
+    end
     script(q(dir) .. " " .. q(dir .. "/again.safetensors"))
     check("the same input, the same bytes", H.slurp(dir .. "/again.safetensors") == H.slurp(dir .. "/out.safetensors"))
     for _, args in ipairs({ "", q(dir), "--help x" }) do

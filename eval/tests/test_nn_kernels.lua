@@ -212,6 +212,8 @@ section("kernels.symbols: every declared function and every kernel the type list
             and define("NN_ATTN_BLOCK") == kernels.ATTN_BLOCK and define("NN_KV_BLOCK") == kernels.KV_BLOCK,
         ("%s %s %s %s"):format(define("NN_ABI"), define("NN_ATTN_SLOTS"), define("NN_ATTN_BLOCK"),
             define("NN_KV_BLOCK")))
+    local most = tonumber((H.slurp("nnkern/nnkern.c") or ""):match("#define NN_MAX_THREADS (%d+)"))
+    check("kernels.MAX_THREADS is nnkern.c's NN_MAX_THREADS", most ~= nil and most == kernels.MAX_THREADS, most)
     -- on arm64 every argument in a register: more than eight integers and pointers go on the stack, which is likely
     -- what broke nn_attention on macOS (nnkern.h); floats have eight registers of their own
     local protos, wide = 0, {}

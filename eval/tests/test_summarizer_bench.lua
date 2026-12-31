@@ -106,6 +106,28 @@ section("arguments", function()
     end
 end)
 
+section("--score: saved runs measured again, other spellings apart from inventions", function()
+    local sources = { { scope = "repo:a", sources = { { title = "release 0.3.0", body = "Phases 16 and 17 ended on 2026-11-02; see copilot-instructions.md." } } } }
+    -- (11 tokens: 2 as they are; v0.3.0, 2026, 16-17 other spellings; copilot_instructions.md and 8081 in no source)
+    run_file("spelled", "m", { { title = "0.3.0", body = "On 2026-11-02 v0.3.0, 2026, 16-17." } }, sources)
+    run_file("invents", "m", { { title = "0.3.0", body = "Port 8081, copilot_instructions.md, 17/18." } }, sources)
+    local code, out = bench("--score spelled invents")
+    local a, b = out:match("(spelled[^\n]*)\n(invents[^\n]*)")
+    check("other spellings of what the sources hold are not inventions", code == 0 and a and a:find("invented  0.0 %%, respelled 60.0 %%"), out)
+    check("a name with a letter changed, a number and a range with one that is nowhere are", b and b:find("invented 75.0 %%, respelled  0.0 %%"), out)
+    -- (a batch the model gave no summary of, as --read saves it: left out of the means, and said)
+    run_file("half", "m", { { title = "port", body = "The staging port is 8081." } })
+    run_file("nothing", "m", {})
+    code, out = bench("--score half nothing")
+    a, b = out:match("(half[^\n]*)\n(nothing[^\n]*)")
+    check("a batch without a summary is counted, not scored", code == 0 and a and a:find("1 of 2 batches with a summary", 1, true)
+        and a:find("keeps 100.0 %% of the facts") and a:find("invented  0.0 %%"), out)
+    check("a run without any: no numbers", b and b:find("0 of 2 batches with a summary · no summary to measure", 1, true) and not b:find("keeps", 1, true), out)
+    code, out = bench("--score nosuchrun")
+    check("a run that is not there: named, exit 1", code == 1 and out:find("nosuchrun", 1, true), out)
+    check("no name, or one that is a path: how it is used, exit 2", (bench("--score")) == 2 and (bench("--score ../x")) == 2)
+end)
+
 section("the plain prompt's JSON line is the one summarizers/_common writes", function()
     -- (--prompt plain replaces exactly this line; were it reworded there, the bench would stop at its next plain run)
     local text = require("luamemo.summarizers._common").summary_prompt({ { title = "t", body = "b" } })
@@ -124,17 +146,7 @@ section("--read: NAME.json for one backend; with two, none, and an older one rem
     local model = base .. "/chatml.model"
     H.write_file(model, "{{ '<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' }}")
     local db = base .. "/bench-tiny.db"
-    local script = base .. "/build.lua"
-    H.write_file(script, table.concat({ 'package.path = "./?.lua;./?/init.lua;" .. package.path',
-        'local memory = require("luamemo")',
-        'memory.setup({ embedder_local = "hash", embed_dim = 384, skip_embed_probe = true })',
-        'local b = {}',
-        'for i = 1, 4 do b[i] = { scope = "repo:fx", kind = "fact", title = "note " .. i, body = "body of note " .. i .. " with words " .. i, metadata = { role = "note" } } end',
-        'assert(memory.store.write_many(b, { dedup_strategy = "append" }))',
-        -- (the label every benchmark database carries: the bench reads no other)
-        [[assert(require("luamemo.db").run("INSERT OR REPLACE INTO lm_meta (key, value) VALUES ('bench', '1')"))]] }, "\n") .. "\n")
-    local _, bcode = H.sh(("MEMO_NO_MAINTENANCE=1 MEMO_DB=%s %s %s"):format(q(db), q(LUA_BIN), q(script)))
-    check("the bench database was built", bcode == 0)
+    H.bench_db(db, { "body of note 1 with words 1", "body of note 2 with words 2", "body of note 3 with words 3", "body of note 4 with words 4" })
     -- (an Ollama URL with no host fails before any connection: a closed local port is refused at once on most
     -- machines, but on some — WSL — the connection hangs until the 15-minute timeout)
     local run = ("--db %s --batches 2 --size 2 --gguf-model %s --ollama-url http:///api/generate"):format(q(db), q(model))

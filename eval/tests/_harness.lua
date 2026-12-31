@@ -712,8 +712,9 @@ function H.own_stub(from)
 end
 
 --- What the stand-in shim at `shim` recorded (lmstub_state): 0 lmrt_quiet's argument, 1 the embedder's threads,
---- 2 the generator's, 3 lmgen_load calls, 4 lmgen_template_of calls. (The file itself is loaded: the same path gives the
---- library luamemo loaded, so the same state — ffi_shim.load would answer whichever shim it loaded first.)
+--- 2 the generator's, 3 lmgen_load calls, 4 lmgen_template_of calls, 5 the context lmgen_load was asked for. (The file
+--- itself is loaded: the same path gives the library luamemo loaded, so the same state — ffi_shim.load would answer
+--- whichever shim it loaded first.)
 function H.stub_state(shim, what)
     local ffi = require("luamemo.native.loader").ffi
     pcall(ffi.cdef, "int lmstub_state(int what);")
@@ -741,6 +742,57 @@ end
 --- Run `memo ARGS` in project dir `proj` with environment prefix `env` → output, exit code.
 function H.memo_in(env, proj, args)
     return H.sh(("cd %q && %s %q %s </dev/null"):format(proj, env, (H.sh("pwd")) .. "/cli/memo", args))
+end
+
+--- A project under `dir` whose memories are all old enough to be summarized, for `memo maintain --summarize` run by hand
+--- (no write starts one): the hash embedder, none of this machine's language-model settings. vars: more shell
+--- assignments ("NAME=value …"), what they set wins. → {
+---   env      the shell prefix, for memo_in and H.mcp
+---   memo(args, more_vars) → output, exit code
+---   write(scope, bodies)    one note a body, "note 1", "note 2" …
+---   rows(scope) → the summaries { title, body, model }, how many notes are still shown }
+function H.summarized_project(dir, vars)
+    local q = require("luamemo.util").shell_quote
+    local home, proj, dbfile = dir .. "/home", dir .. "/proj", dir .. "/memory.db"
+    os.execute(("mkdir -p %s %s"):format(q(home), q(proj)))
+    local p = { env = "env -u MEMO_GEN_MARKUP -u MEMO_GGUF_THREADS -u MEMO_MAINTAIN_THREADS " .. H.memo_env(home, proj)
+        .. (" MEMO_DB=%s MEMO_EMBEDDER=hash MEMO_SUMMARIZER_RETENTION_DAYS=0 MEMO_SUMMARIZER_WEIGHT_THRESHOLD=1000"
+        .. " MEMO_NO_MAINTENANCE=1 %s"):format(q(dbfile), vars or "") }
+    function p.memo(args, more_vars) return H.memo_in(p.env .. " " .. (more_vars or ""), proj, args) end
+    function p.write(scope, bodies)
+        for i, body in ipairs(bodies) do
+            local out, code = p.memo(("write --scope %s --kind note --title %s --body %s"):format(q(scope), q("note " .. i), q(body)))
+            assert(code == 0, out)
+        end
+    end
+    function p.rows(scope)
+        local db = assert(require("luamemo.db").open(dbfile, { readonly = true }))
+        local summaries = db.query("SELECT title, body, json_extract(metadata, '$.model') AS model FROM lm_memories "
+            .. "WHERE kind = 'summary' AND scope = ?", scope)
+        local shown = db.query("SELECT count(*) AS n FROM lm_memories WHERE kind != 'summary' AND tier >= 1 AND scope = ?", scope)[1].n
+        db.close()
+        return summaries, shown
+    end
+    return p
+end
+
+--- A benchmark database at `path`, one note a body, for eval/summarizer_bench.lua: with the label every one of them
+--- carries (the bench reads no other).
+function H.bench_db(path, bodies)
+    local q, script = require("luamemo.util").shell_quote, path .. ".lua"
+    H.write_file(script, ([[
+package.path = "./?.lua;./?/init.lua;" .. package.path
+local memory = require("luamemo")
+memory.setup({ embedder_local = "hash", embed_dim = 384, skip_embed_probe = true })
+local notes = {}
+for i, body in ipairs(require("luamemo.json").decode(%q)) do
+    notes[i] = { scope = "repo:fx", kind = "fact", title = "note " .. i, body = body, metadata = { role = "note" } }
+end
+assert(memory.store.write_many(notes, { dedup_strategy = "append" }))
+assert(require("luamemo.db").run("INSERT OR REPLACE INTO lm_meta (key, value) VALUES ('bench', '1')"))
+]]):format(require("luamemo.json").encode(bodies)))
+    local out, code = H.sh(("MEMO_NO_MAINTENANCE=1 MEMO_DB=%s %s %s 2>&1"):format(q(path), q(H.lua_bin()), q(script)))
+    assert(code == 0, "the bench database was not built: " .. out)
 end
 
 --- Run the MCP server (mcp/server.lua) over stdio, as a client does: initialize, then

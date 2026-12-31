@@ -107,7 +107,7 @@ S{ env = "MEMO_GGUF_NCTX", key = "gguf_n_ctx", type = "integer", min = 1, group 
 S{ env = "MEMO_GGUF_NGL", key = "gguf_n_gpu", type = "integer", implied = 0, min = -1, group = "embedder",
    aliases = { "MEMO_GEMMA_NGL" }, doc = "GPU layers for the GGUF embedder: 0 CPU, N layers, -1 all." }
 S{ env = "MEMO_GGUF_THREADS", key = "gguf_threads", type = "integer", min = 1, group = "embedder",
-   doc = "CPU threads the in-process GGUF models (the embedder and the language model) compute with, in the foreground: a search, a write, memo sense (unset: llama.cpp's own choice). Background maintenance uses MEMO_MAINTAIN_THREADS instead." }
+   doc = "CPU threads the in-process models (the GGUF embedder and the language model, whichever engine runs it) compute with, in the foreground: a search, a write, memo sense (unset: llama.cpp's own choice; 4 on luamemo's own engine, or the machine's when it has fewer). Background maintenance uses MEMO_MAINTAIN_THREADS instead." }
 S{ env = "MEMO_GGUF_SHIM", key = "gguf_shim_path", type = "string", group = "embedder",
    aliases = { "MEMO_GEMMA_SHIM" }, doc = "Path of the GGUF shim (default: the one gguf/build.sh makes, ~/.local/share/luamemo/native/gguf_shim.so; memo gguf install sets this)." }
 S{ env = "MEMO_CA_FILE", type = "string", group = "embedder", mcp_env = true,
@@ -227,7 +227,7 @@ S{ env = "MEMO_BACKUP_INTERVAL_HOURS", key = "backup_interval_hours", type = "in
 S{ env = "MEMO_BACKUP_KEEP", key = "backup_keep", type = "integer", default = 7, min = 1, group = "maintenance",
    doc = "How many of those automatic backups of a database are kept: the newest; an older one is removed when a new one is taken — except, once the database holds less than half the memories an earlier backup holds, the newest backup that still holds at least half, kept until you delete it (the session brief names it). Backups made with memo backup are never removed." }
 S{ env = "MEMO_MAINTAIN_THREADS", key = "maintain_threads", type = "integer", default = 2, min = 1, group = "maintenance",
-   doc = "CPU threads the in-process GGUF models compute with inside memo maintain (a summary, the digest's embeddings) — the background run a write starts, and one run by hand; the background run also has a lower priority (nice 10), so it never competes with the agent at full speed. The code map's background refresh is run the same way." }
+   doc = "CPU threads the in-process models compute with inside memo maintain (a summary, the digest's embeddings) — the background run a write starts, and one run by hand; the background run also has a lower priority (nice 10), so it never competes with the agent at full speed. The code map's background refresh is run the same way." }
 S{ env = "MEMO_INDEX_REFRESH", key = "index_refresh", type = "boolean", default = true, group = "maintenance",
    doc = "The code map is brought up to date before it is read (index_search, index_outline, index_explore, index_status; memo index search, …): only the files that changed are read, and only the code whose text changed is embedded. false: only by memo index update or memo index refresh, run by hand." }
 S{ env = "MEMO_INDEX_REFRESH_BUDGET_MS", key = "index_refresh_budget_ms", type = "integer", default = 2000, min = 0,
@@ -281,13 +281,13 @@ S{ env = "MEMO_MISS_THRESHOLD", key = "miss_threshold", type = "number", min = 0
    implied = function(cfg) return (M.same_memory(cfg)) end, group = "learning",
    doc = "Similarity at which a new write reveals a memory a search missed (unset: the dedup threshold — one definition of \"the same memory\")." }
 S{ env = "MEMO_GEN_MODEL", key = "gen_model", type = "string", group = "learning",
-   doc = "GGUF instruct model, in-process, for every generative feature: memo sense --generative, the scheduled summaries (MEMO_SUMMARIZER_ADAPTER=auto), consolidate's merge and the wording of the digest's observations." }
+   doc = "The language model, in-process, for every generative feature: memo sense --generative, the scheduled summaries (MEMO_SUMMARIZER_ADAPTER=auto), consolidate's merge and the wording of the digest's observations. gemma-4-E2B (memo model install gemma-4-E2B), or the path of a folder that holds that model's file: run by luamemo's own engine, which needs its C kernels (nnkern/build.sh). Or the path of an instruct .gguf: run by the GGUF runtime (memo gguf). memo doctor says what is missing." }
 S{ env = "MEMO_GEN_MARKUP", key = "gen_markup", type = "string", values = require("luamemo.chat").markups(), group = "learning",
-   doc = "Chat format of the language model's turns: gemma4 (<|turn>), gemma (Gemma 1–3's <start_of_turn>), chatml (<|im_start|>) or granite (<|start_of_role|>). Unset: read from the chat template the model ships; a model with none, or one in another format, gets no prompt until this is set (memo doctor shows what was found). Set, no template is read: the template's default system turn and its empty thinking block are then not sent — leave it unset for a model whose template names its format." }
+   doc = "Chat format of a .gguf language model's turns (luamemo's own engine knows its model's): gemma4 (<|turn>), gemma (Gemma 1–3's <start_of_turn>), chatml (<|im_start|>) or granite (<|start_of_role|>). Unset: read from the chat template the model ships; a model with none, or one in another format, gets no prompt until this is set (memo doctor shows what was found). Set, no template is read: the template's default system turn and its empty thinking block are then not sent — leave it unset for a model whose template names its format." }
 S{ env = "MEMO_GEN_NCTX", key = "gen_n_ctx", type = "integer", implied = 4096, min = 1, group = "learning",
-   doc = "Context size of the generative model." }
+   doc = "Context size of the language model, in tokens: the prompt and the answer (at most what the model was trained with, on luamemo's own engine)." }
 S{ env = "MEMO_GEN_NGL", key = "gen_n_gpu", type = "integer", implied = 0, min = -1, group = "learning",
-   doc = "GPU layers for the generative model: 0 CPU, N layers, -1 all." }
+   doc = "GPU layers for a .gguf language model: 0 CPU, N layers, -1 all. luamemo's own engine computes on the CPU." }
 
 -- ── federation ──────────────────────────────────────────────────────────────
 S{ env = "MEMO_ROLE", key = "role", type = "string", values = { "solo", "dev", "org" }, group = "federation",

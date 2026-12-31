@@ -84,12 +84,23 @@ the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
 - **The digest** promotes memories proven useful, folds related ones into observations
   and lets stale scratch notes fade.
 - **Summarizing:** old, low-weight memories are summarized once a day by the language
-  model you configured (`MEMO_GEN_MODEL`; without one they are joined as they were). Its
-  prompts are written in the chat format its template names (Gemma 4, Gemma 1–3, ChatML
-  or Granite), with what the template adds unasked: its default system turn, and the
-  empty thinking block a thinking model's template opens a plain answer with (Qwen3.5);
-  for a model whose template names another format, set `MEMO_GEN_MARKUP` — `memo
-  doctor` shows which format is in use.
+  model you configured (`MEMO_GEN_MODEL`; without one they are joined as they were). It is
+  one of two kinds, both run inside luamemo's own process, on this machine:
+  - **`gemma-4-E2B`**, on luamemo's own engine: nothing else to install but the model
+    (`memo model install gemma-4-E2B`, 1.9 GB) and the engine's C kernels. The kernels
+    are not part of the package yet: `nnkern/build.sh` in a checkout of luamemo builds
+    them in a few seconds, with gcc or clang. A batch of 20 memories takes about half a
+    minute on two threads of a desktop CPU and about 1 GB of memory, most of it pages of
+    the model's file that the system can take back. An answer that is not a finished
+    title and body is never stored: its memories stay as they were.
+  - **An instruct `.gguf`** of your own (its path), on the GGUF runtime (`memo gguf
+    install`). Its prompts are written in the chat format its template names (Gemma 4,
+    Gemma 1–3, ChatML or Granite), with what the template adds unasked: its default
+    system turn, and the empty thinking block a thinking model's template opens a plain
+    answer with (Qwen3.5); for a model whose template names another format, set
+    `MEMO_GEN_MARKUP`.
+
+  `memo doctor` shows the model, its format, and what is missing when it can't run.
 - **Folding never deletes at once.** A memory folded into a summary or an observation is
   archived — hidden, kept for 30 days — and then reviewed against what replaced it. It is
   deleted only if it was never shown useful or the summary holds its facts; otherwise the
@@ -117,7 +128,7 @@ the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
 | `memo calibrate` | Set up a project: embedder, database, existing knowledge, MCP clients (`--help`) |
 | `memo mcp [--project P]` · `--print-config` | The MCP server, as clients start it / the entry that starts it ([mcp/README.md](mcp/README.md)) |
 | `memo gguf [status / install]` | The in-process GGUF embedder's runtime: what is in use; install the release's prebuilt one |
-| `memo model [status / install [NAME] [--quiet]]` | The models luamemo lists (potion-base-8M-f16 and potion-base-8M-q8, the static embedder's models in half precision and in 8 bits, and potion-base-8M, the same model in full precision; and gemma-4-E2B, the language model for luamemo's own engine, a 1.9 GB download that nothing uses yet): size, licence, source, installed or not, or how much of an unfinished install has arrived; install downloads one — interrupted, the same command goes on where it stopped — (no NAME: the static model for this machine's free memory — q8 with less than 1 GiB available, f16 otherwise; unlike `memo calibrate`, it does not look at what is installed or set), checked against the SHA-256 this install ships, and prints, for a static model, the settings that switch a project to it (`--quiet`: only the download and its result, as `memo calibrate`'s offer shows it) |
+| `memo model [status / install [NAME] [--quiet]]` | The models luamemo lists (potion-base-8M-f16 and potion-base-8M-q8, the static embedder's models in half precision and in 8 bits, and potion-base-8M, the same model in full precision; and gemma-4-E2B, the language model luamemo's own engine runs, a 1.9 GB download: see "Summarizing" above): size, licence, source, installed or not, or how much of an unfinished install has arrived; install downloads one — interrupted, the same command goes on where it stopped — (no NAME: the static model for this machine's free memory — q8 with less than 1 GiB available, f16 otherwise; unlike `memo calibrate`, it does not look at what is installed or set), checked against the SHA-256 this install ships, and prints the settings that switch a project to it and what a language model still needs to run here (`--quiet`: only the download and its result, as `memo calibrate`'s offer shows it) |
 | `memo maintain [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet] [--max-seconds N]` | The maintenance that runs beside the agent — the digest, one batch of summarizing, the review of folded memories whose grace period is over, the learned reranker's training, the usage log's retention. A write that makes it due starts it in the background, silent (`<database>.maintenance.log` has the result); run by hand it prints a line per scope, and what went wrong. `--max-seconds N` (default 900): no part is started after N seconds, for the whole run however many scopes `--all` takes, and the review stops there, and so does an in-process language model's answer in progress (a summary cut short is never stored: its memories stay as they were; an observation whose wording is cut short is made from its best member's text instead); N must be a positive number or it is a usage error. The in-process models compute with `MEMO_MAINTAIN_THREADS` threads (2) here, and a run a write starts has a lower priority (`nice -n 10`) |
 | `memo usage [--scope S] [--days N] [--gap SECONDS] [--json]` | What the usage log says about how your agent really uses memory — searches, follow-ups within `--gap` seconds (default 120: asked again / in other words), what was said afterwards, where a memory confirmed useful stood in the results. The search lines need `MEMO_FEEDBACK_ENABLED=true`; reads only. With `MEMO_SENSE_NUDGE` on (no usage log needed) it also says how often the prompt hook's nudge fired, why, at what cost in tokens, and what the agent wrote after a nudge and after a prompt without one (`--json` lists those memories) |
 | `memo eval status / install / fetch / run / history / build-corpus` | The retrieval benchmarks on your machine — R@k, miss rate, bytes to the right memory — from an optional, checksum-checked kit ([eval/README.md](eval/README.md)) |

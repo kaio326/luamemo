@@ -112,7 +112,8 @@
 --                                        a multiple of 16, d_in of 32 / bits and at most CODE_MAX_IN). Row j's code of
 --                                        input i: tile j / 16, byte 64·(i / (4·S)) + 4·(j % 16) + i % 4 of it, bits
 --                                        bits·(i / 4 % S) on, S = 8 / bits; stored as code + 2^(bits − 1)
---   k.threads([n])                       compute with n threads (the caller's and n − 1 workers, plan 7.3): k.linear,
+--   k.threads([n])                       compute with n threads, at most kernels.MAX_THREADS (the caller's and n − 1
+--                                        workers, plan 7.3): k.linear,
 --                                        k.codes_linear, k.attention, k.swiglu, and k.quant, k.store_v and the row
 --                                        operations from 16,384 values; no n: ask. → the count in force. Any count gives the same
 --                                        bits (each output is one thread's whole dot). The twin computes on the
@@ -152,6 +153,7 @@ function M.isa_names(bits)
     if rest ~= 0 then out[#out + 1] = ("0x%x"):format(rest) end
     return table.concat(out, ",")
 end
+M.MAX_THREADS = 64  -- (nnkern.c's NN_MAX_THREADS: the most k.threads takes)
 M.ATTN_SLOTS = 64   -- (nnkern.h's NN_ATTN_SLOTS: k.attention's scratch slots, one per thread)
 M.ATTN_BLOCK = 16   -- (NN_ATTN_BLOCK: the rows of a head one slot holds)
 M.KV_BLOCK = 256    -- (NN_KV_BLOCK: the positions of a block of the cache's V)
@@ -567,7 +569,9 @@ local function wrap(fns, name, path)
         fns["nn_dequant_" .. wt](src, n, out)
     end
     function k.threads(n)
-        if n ~= nil and not (positive(n) and n <= 64) then error("kernels.threads: 1 … 64 threads, not " .. tostring(n), 2) end
+        if n ~= nil and not (positive(n) and n <= M.MAX_THREADS) then
+            error(("kernels.threads: 1 … %d threads, not %s"):format(M.MAX_THREADS, tostring(n)), 2)
+        end
         return tonumber(fns.nn_threads(n or 0))
     end
     function k.exact(on)

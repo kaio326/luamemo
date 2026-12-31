@@ -383,13 +383,14 @@ end)
 
 section("the in-process model: refused when none loads, cached per model", function()
     local turns = { { id = "g1", text = "no, that's wrong", context = "c" }, { id = "g2", text = "fine", context = "c" } }
-    local none, why = Tn.generative_predictor(dir, { cfg = {}, available = function() return false end, model = function() return nil end })
-    check("no model loads: the report refuses instead of caching empty answers", none == nil and why:find("MEMO_GEN_MODEL", 1, true), why)
+    local none, why = Tn.generative_predictor(dir, { cfg = { gen_model = "/no/such/model.gguf" } })
+    check("a model that can't be used: refused, with the reason, instead of caching empty answers", none == nil
+        and why:find("there is no file /no/such/model.gguf", 1, true) and why:find("MEMO_GEN_MODEL", 1, true), why)
     os.remove(dir .. "/gen.jsonl")
     local calls = 0
     local fake = { run = function(exchange) calls = calls + 1
         return exchange[2].text:find("wrong") and { { kind = "correction" } } or {} end }
-    local function deps(model) return { cfg = {}, available = function() return true end, model = function() return model end, extract = fake } end
+    local function deps(model) return { cfg = {}, problem = function() return nil end, model = function() return model end, extract = fake } end
     local p1 = Tn.generative_predictor(dir, deps("/m/a.gguf"))
     local r1, r2 = p1(turns[1]), p1(turns[2])
     check("the model is asked once per turn and its signals used; it never writes", calls == 2 and r1.signals.correction and next(r2.signals) == nil
@@ -413,7 +414,7 @@ section("the in-process model: refused when none loads, cached per model", funct
     local gen_mod = require("luamemo.sensing.generate")
     gen_mod.reset()
     local lcalls, lm_calls = 0, 0
-    local brep, berr = H.with(shim, "missing", function() return false end, H.with, shim, "load",
+    local brep, berr = H.with(shim, "missing", function() return nil end, H.with, shim, "load",
         function()
             lcalls = lcalls + 1
             return { lmgen_load = function() lm_calls = lm_calls + 1; return nil end }
@@ -430,8 +431,7 @@ section("the in-process model: refused when none loads, cached per model", funct
 
     -- generation failure through real extract.run: turn 1 caches, turn 2 (complete returns nil) aborts without caching turn 2
     local step = 0
-    local prep, perr = H.with(gen_mod, "available", function() return true end, H.with, gen_mod, "load", function() return true end,
-        H.with, gen_mod, "markup", function() return "gemma" end,
+    local prep, perr = H.with(gen_mod, "problem", function() return nil end, H.with, gen_mod, "markup", function() return "gemma" end,
         H.with, gen_mod, "complete", function()
             step = step + 1
             if step == 1 then return "CORRECTION: that wrong" end
@@ -458,7 +458,7 @@ section("the in-process model: refused when none loads, cached per model", funct
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
 local Tn = require("eval.golden_turns")
 local gp = assert(Tn.generative_predictor(arg[1], {
-    available = function(c) return c.gen_model == "/fake/from-rc.gguf" end,
+    problem = function(c) return c.gen_model ~= "/fake/from-rc.gguf" and "not the settings file's model" or nil end,
     extract = { run = function() return {} end },
 }))
 gp({ id = "rc1", text = "hello", context = "" })

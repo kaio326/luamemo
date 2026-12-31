@@ -1,7 +1,7 @@
 -- eval/tests/test_eval_lib.lua — the helpers every eval runner shares (eval/lib.lua): the seeded generator gives the
 -- same numbers as the copies it replaced (results that depend on a seed must not move), the shuffle is a
--- deterministic permutation, JSON Lines errors name the bad line, the median is the median, text for a terminal
--- loses its escape sequences, and every runner's --embedder is set up one way (embedder_setup).
+-- deterministic permutation, JSON Lines errors name the bad line, the mean and the median are those, text for a
+-- terminal loses its escape sequences, and every runner's --embedder is set up one way (embedder_setup).
 --
 -- Run: luajit eval/tests/run.lua --only eval_lib   (only through the runner)
 
@@ -81,7 +81,8 @@ section("JSON Lines", function()
     check("…unless missing_ok, then it is empty", #lib.read_jsonl(path, { missing_ok = true }) == 0)
 end)
 
-section("median", function()
+section("mean and median", function()
+    check("the mean, and nil for none (never 0, which would read as a measurement)", lib.mean({ 1, 2, 6 }) == 3 and lib.mean({}) == nil)
     check("odd count", lib.median({ 3, 1, 2 }) == 2)
     check("even count: the mean of the two middle values", lib.median({ 4, 1, 3, 2 }) == 2.5)
     check("none: nil", lib.median({}) == nil)
