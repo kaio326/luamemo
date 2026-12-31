@@ -4,7 +4,7 @@
 --   luajit eval/nn/gemma4_convert.lua DIR OUT
 --       DIR: model.safetensors, config.json, tokenizer.json and generation_config.json, as Google publishes them
 --            (google/gemma-4-E2B-it-qat-mobile-transformers, revision dd693ff40353f057ca5f07e945ad867f4afbf2ec)
---       OUT: the file to write (2.0 GB; written as OUT.tmp, then renamed)
+--       OUT: the file to write (1.9 GB; written as OUT.tmp, then renamed)
 
 local dir = arg[0]:match("^(.*)/[^/]*$") or "."
 package.path = ("%s/../../?.lua;%s/../../?/init.lua;"):format(dir, dir) .. package.path

@@ -263,6 +263,16 @@ check("AEAD rejects other additional data", na.aead_decrypt(ct, "other", nonce, 
 check("AEAD rejects a truncated ciphertext", na.aead_decrypt("short", "hdr", nonce, key) == nil)
 check("AEAD with an empty message", na.aead_decrypt(na.aead_encrypt("", nil, nonce, key), nil, nonce, key) == "")
 check("SHA-256('abc')", hex(na.sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+do
+    local text, same = ("0123456789abcdef"):rep(40) .. "end", true
+    for _, size in ipairs({ 1, 7, 63, 64, 65, 1000 }) do
+        local at = 1 - size
+        local function piece() at = at + size; if at <= #text then return text:sub(at, at + size - 1) end end
+        if na.sha256_pieces(piece) ~= na.sha256(text) then same = false end
+    end
+    check("SHA-256 in pieces of any size: the whole text's; no piece at all: the empty text's", same
+        and na.sha256_pieces(function() end) == na.sha256(""))
+end
 check("HMAC-SHA256 (RFC 4231 #2)", hex(na.hmac_sha256("Jefe", "what do ya want for nothing?"))
     == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
 check("HKDF-SHA256 (RFC 5869 #1)", hex(na.hkdf_sha256(unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"),

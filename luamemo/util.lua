@@ -491,8 +491,16 @@ function M.file_size(p)
     return n
 end
 
---- A size for people: "29.5 MB", "667.6 KB", "202 bytes".
+--- The bytes free for this user on the file system a folder is on → n | nil (df can't say).
+function M.free_bytes(dir)
+    -- (POSIX's format, a line a file system: … available, "capacity%", where it is mounted)
+    local kb = M.sh("LC_ALL=C df -Pk " .. M.shell_quote(dir)):match("(%d+)%s+%d+%%%s+/[^\n]*$")
+    return kb and tonumber(kb) * 1024 or nil
+end
+
+--- A size for people: "1.9 GB", "29.5 MB", "667.6 KB", "202 bytes".
 function M.size_text(n)
+    if n >= 1073741824 then return ("%.1f GB"):format(n / 1073741824) end
     if n >= 1048576 then return ("%.1f MB"):format(n / 1048576) end
     if n >= 1024 then return ("%.1f KB"):format(n / 1024) end
     return n .. " bytes"

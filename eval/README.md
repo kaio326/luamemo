@@ -132,7 +132,7 @@ script's header lists its options.
 
 `luamemo.nn.gemma4` and `luamemo.nn.spbpe` read one safetensors file of luamemo's own form (described at the top of
 `luamemo/nn/gemma4.lua`): the weights as Google trained them, 2, 4 or 8 bits each, laid out as the kernels read them,
-with the tokenizer beside them. This makes it, 2.0 GB in half a minute, the same bytes every time:
+with the tokenizer beside them. This makes it, 1.9 GB in half a minute, the same bytes every time:
 
 ```bash
 luajit eval/nn/gemma4_convert.lua DIR OUT

@@ -112,9 +112,22 @@ is published once per model listed, by the owner:
    luajit eval/release/static_copy.lua potion-base-8M q8 ~/models/nn/potion-base-8M /tmp/potion-base-8M-q8
    luajit eval/release/model_assets.lua potion-base-8M-q8 /tmp/potion-base-8M-q8 /tmp/model-assets
    ```
+   gemma-4-E2B is made from a folder holding Google's `model.safetensors`, `config.json`, `tokenizer.json` and
+   `generation_config.json` (about half a minute, the same bytes every time), and its `LICENSE` is
+   https://www.apache.org/licenses/LICENSE-2.0.txt:
+   ```bash
+   mkdir /tmp/gemma-4-E2B
+   luajit eval/nn/gemma4_convert.lua ~/models/gemma-4-E2B-mobile /tmp/gemma-4-E2B/model.safetensors
+   curl -fsS -o /tmp/gemma-4-E2B/LICENSE https://www.apache.org/licenses/LICENSE-2.0.txt
+   luajit eval/release/model_assets.lua gemma-4-E2B /tmp/gemma-4-E2B /tmp/model-assets
+   ```
+   GitHub takes files under 2 GiB (this one is 1.9); another conversion of the same revision needs another name in
+   `models.lua`, because an asset's name carries only the source's revision.
 3. Publish with the `gh` commands it prints: `gh release create models-1 …` the first time,
-   `gh release upload models-1 …` for a model added later. Then `memo model install` on a clean
-   machine.
+   `gh release upload models-1 …` for a model added later. Then, on a clean machine,
+   `memo model install NAME` for each model published (without a name it installs only the static
+   model picked for that machine).
 
-Adding a model is a change to `models.lua` (name, kind, dimensions, source, revision, licence,
-notice, each file's size and SHA-256) and to its tests; a Gemma-licensed model is never mirrored.
+Adding a model is a change to `models.lua` (name, kind, a static model's dimensions, source,
+revision, licence, notice, each file's size and SHA-256) and to its tests. A model under the Gemma
+Terms of Use is never mirrored (Gemma 4 is not: it is under the Apache License 2.0).

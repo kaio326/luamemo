@@ -10,7 +10,7 @@
 --   x25519_base(sk32) → pk32 ; x25519(sk32, pk32) → shared32 | nil (all-zero result refused)
 --   aead_encrypt(msg, ad, nonce24, key32) → ciphertext (msg + 16-byte tag)   (XChaCha20-Poly1305)
 --   aead_decrypt(ct, ad, nonce24, key32)  → msg | nil, "authentication failed"
---   sha256(msg) ; hmac_sha256(key, msg) ; hkdf_sha256(ikm, salt, info, len)  (RFC 5869)
+--   sha256(msg) ; sha256_pieces(piece) ; hmac_sha256(key, msg) ; hkdf_sha256(ikm, salt, info, len)  (RFC 5869)
 --   to_base64(bytes) → text (standard alphabet, padded) ; from_base64(text) → bytes | nil
 --   version() → "1.0.18" …
 -- All values are Lua strings of raw bytes.
@@ -44,6 +44,10 @@ int crypto_auth_hmacsha256_init(void *state, const unsigned char *key, size_t ke
 int crypto_auth_hmacsha256_update(void *state, const unsigned char *in, unsigned long long inlen);
 int crypto_auth_hmacsha256_final(void *state, unsigned char *out);
 int crypto_hash_sha256(unsigned char *out, const unsigned char *in, unsigned long long inlen);
+size_t crypto_hash_sha256_statebytes(void);
+int crypto_hash_sha256_init(void *state);
+int crypto_hash_sha256_update(void *state, const unsigned char *in, unsigned long long inlen);
+int crypto_hash_sha256_final(void *state, unsigned char *out);
 size_t sodium_base64_encoded_len(const size_t bin_len, const int variant);
 char *sodium_bin2base64(char * const b64, const size_t b64_maxlen, const unsigned char * const bin,
                         const size_t bin_len, const int variant);
@@ -165,6 +169,19 @@ function M.sha256(msg)
     L(); need(msg, nil, "message")
     local out = buf(32)
     lib.crypto_hash_sha256(out, msg, #msg)
+    return ffi.string(out, 32)
+end
+
+--- The SHA-256 of what piece() gives, a string at a time, until it gives nil (a file larger than the memory).
+function M.sha256_pieces(piece)
+    L()
+    local st, out = buf(tonumber(lib.crypto_hash_sha256_statebytes())), buf(32)
+    lib.crypto_hash_sha256_init(st)
+    for s in piece do
+        need(s, nil, "a piece")
+        lib.crypto_hash_sha256_update(st, s, #s)
+    end
+    lib.crypto_hash_sha256_final(st, out)
     return ffi.string(out, 32)
 end
 

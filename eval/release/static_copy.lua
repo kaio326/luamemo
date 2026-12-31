@@ -35,7 +35,7 @@ if format ~= "f16" and format ~= "q8" then
 end
 local e = models.get(name)
 if not e or e.kind ~= "static" then
-    io.stderr:write(("%s is not a static model luamemo lists (%s)\n"):format(name, models.names()))
+    io.stderr:write(("%s is not a static model luamemo lists (%s)\n"):format(name, models.names("static")))
     os.exit(2)
 end
 local function refuse(why) io.stderr:write("static_copy: ", why, "; nothing written\n"); os.exit(1) end

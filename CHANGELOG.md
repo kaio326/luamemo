@@ -377,8 +377,19 @@ shared helpers, are development tooling.
   reference, run with a cache of another precision, agrees with itself in 96.2 %, too. Fifteen batches of real notes, up
   to 3,380 tokens each, gave fifteen finished answers in valid JSON: the three full ones in 26 to 28 seconds on two
   threads of an i5-11400F, 35 to 37 with a build for CPUs without AVX-512. The peak was 907 MB, of which about 40 MB are
-  the engine's own memory and the rest pages of the model's file. `eval/nn/gemma4_convert.lua` makes that file (2.0 GB)
+  the engine's own memory and the rest pages of the model's file. `eval/nn/gemma4_convert.lua` makes that file (1.9 GB)
   from Google's. Nothing in luamemo uses it yet.
+- **Added: `memo model install` goes on with a download that was cut short, and lists a language model.** What has
+  arrived is kept when a download breaks off or is interrupted: the install tries again for as long as more arrives,
+  and running it again later goes on where it stopped. Every file's SHA-256 is still checked before anything is put in
+  place. It checks the free disk space first, shows a progress bar at a terminal, refuses a second install at the same
+  time, downloads only the damaged files of an installed model, and `memo model status` says how much of an unfinished
+  one has arrived. The list now holds gemma-4-E2B, the file above (1.9 GB, Apache License 2.0; its licence is installed
+  with it): `memo model install gemma-4-E2B`.
+- **Changed: the downloads of the GGUF runtime, the eval kit and its datasets no longer wait for ever on a server that
+  stops sending.** They use the same downloader: a transfer that stands still for a minute is broken off and gone on
+  with, given up after three tries without anything more, and the message says why (`HTTP 404`, `curl: exit 6`).
+- **Fixed: `memo backup` shows a large copy's size in GB** ("2.0 GB", not "2048.0 MB").
 - **Added (development): a small classifier on frozen vectors, `luamemo.nn.head`.** Multinomial logistic regression
   trained in pure Lua (soft targets, a temperature fitted on held-out data, nothing allocated per training step); its
   saved weights carry the embedding space they were trained in and are refused in any other. Nothing in luamemo uses it

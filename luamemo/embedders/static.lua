@@ -207,9 +207,9 @@ function M.locate(cfg)
     local spec = require("luamemo.settings").static_model(cfg)
     if not spec then
         return nil, "MEMO_STATIC_MODEL is not set — memo calibrate picks the model for this machine (or memo config "
-            .. "set MEMO_STATIC_MODEL NAME; listed: " .. require("luamemo.models").names() .. ")"
+            .. "set MEMO_STATIC_MODEL NAME; listed: " .. require("luamemo.models").names("static") .. ")"
     end
-    local dir, entry_or_why = require("luamemo.models").resolve(spec)
+    local dir, entry_or_why = require("luamemo.models").resolve(spec, "static")
     if not dir then return nil, tostring(entry_or_why), spec end
     return dir, entry_or_why, spec
 end

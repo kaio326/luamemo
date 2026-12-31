@@ -26,12 +26,7 @@ local die = require("luamemo.cli._common").die_for("backup")
 local exists = require("luamemo.util").exists
 local is_dir = require("luamemo.util").is_dir
 local realpath = require("luamemo.util").realpath   -- (symlinks and ".." resolved)
-
-local function size_text(n)
-    if n >= 1048576 then return ("%.1f MB"):format(n / 1048576) end
-    if n >= 1024 then return ("%.1f KB"):format(n / 1024) end
-    return n .. " bytes"
-end
+local size_text = require("luamemo.util").size_text
 
 function M.run(argv)
     local path, force, db_name = nil, false, nil

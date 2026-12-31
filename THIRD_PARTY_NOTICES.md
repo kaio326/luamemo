@@ -42,7 +42,12 @@ BAAI/bge-base-en-v1.5), MIT, from https://huggingface.co/minishlab/potion-base-8
 bf8b056651a2c21b8d2565580b8569da283cab23; and **potion-base-8M-f16** and **potion-base-8M-q8**, luamemo's modified
 copies of it (MIT allows that): the same model with its table rounded to half precision (f16), or stored as 8-bit
 integers with one scale per row (q8), and its tokenizer.json rewritten as tokenizer.wordpiece, made by
-`eval/release/static_copy.lua` (each `NOTICE` says so).
+`eval/release/static_copy.lua` (each `NOTICE` says so). And **gemma-4-E2B**, luamemo's modified copy of Gemma 4 E2B
+(instruct, the "mobile" version; Google DeepMind), Apache License 2.0, from
+https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers at revision
+dd693ff40353f057ca5f07e945ad867f4afbf2ec: its language part in the form luamemo's own engine reads, made by
+`eval/nn/gemma4_convert.lua`; the licence's text is installed with it (`LICENSE`), and its `NOTICE` says what was
+changed. Gemma is a trademark of Google LLC.
 
 **The benchmark datasets** (`memo eval fetch`) are downloaded from the sources `eval/datasets.json` names, each under
 its own licence (`memo eval fetch` says so as it downloads). Data used only in luamemo's development — GoEmotions (Google, Apache License 2.0) and DynaSent
