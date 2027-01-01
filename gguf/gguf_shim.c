@@ -73,6 +73,27 @@ static double now_epoch(void) {
     return (double) ts.tv_sec + (double) ts.tv_nsec / 1e9;
 }
 
+/* The tokens of `text` in a buffer of their own (*toks, for the caller to free) → how many; 0, with *toks NULL: none,
+ * or no memory. Two passes: the first only counts. The buffer must hold EVERY token — given less, llama_tokenize fills
+ * nothing. */
+static int32_t tokens_of(const struct llama_vocab * vocab, const char * text, bool parse_special, llama_token ** toks) {
+    const int32_t len = (int32_t) strlen(text);
+    const int32_t need = -llama_tokenize(vocab, text, len, NULL, 0, true, parse_special);
+    *toks = need > 0 ? (llama_token *) malloc(sizeof(llama_token) * need) : NULL;
+    int32_t n = *toks ? llama_tokenize(vocab, text, len, *toks, need, true, parse_special) : 0;
+    if (n > 0) return n;
+    free(*toks);
+    *toks = NULL;
+    return 0;
+}
+
+/* The most tokens one call may hand llama.cpp: with more it ends the PROCESS (a GGML_ASSERT), it returns no error. Not
+ * the context alone: llama.cpp rounds that up to a multiple of 256, and the batch stays what was asked for. */
+static int32_t most_tokens(const struct llama_context * ctx) {
+    const uint32_t n_ctx = llama_n_ctx(ctx), n_batch = llama_n_batch(ctx);
+    return (int32_t) (n_ctx < n_batch ? n_ctx : n_batch);
+}
+
 /* Load a GGUF embedding model. CPU only (n_gpu_layers = 0). Returns an opaque
  * handle, or NULL on failure. n_ctx <= 0: the context the model was trained with,
  * at most 8192 (EmbeddingGemma-300M 2048, EmbeddingGemma 2 8192). */
@@ -119,24 +140,18 @@ int lmembed_dim(void * handle) {
 
 /* Embed `text` into `out` (up to max_dim floats). Returns the number of floats
  * written (the embedding dim), or -1 on failure. Output is L2-normalised.
- * Input longer than the context is embedded from its first n_ctx tokens, and
- * lmembed_last_truncated() then returns 1. */
+ * Input longer than the context is embedded from the first tokens it holds
+ * (most_tokens), and lmembed_last_truncated() then returns 1. */
 int lmembed_embed(void * handle, const char * text, float * out, int max_dim) {
     if (!handle || !text || !out) return -1;
     lmembed_t * h = (lmembed_t *) handle;
-    const int32_t n_ctx = (int32_t) llama_n_ctx(h->ctx);
-    const int32_t tlen  = (int32_t) strlen(text);
+    const int32_t most = most_tokens(h->ctx);
     h->last_truncated = 0;
 
-    /* two-pass tokenise: first get the count (negated), then fill. The buffer
-     * must hold EVERY token — given less, llama_tokenize fills nothing. */
-    int32_t need = -llama_tokenize(h->vocab, text, tlen, NULL, 0, true, false);
-    if (need <= 0) return -1;
-    llama_token * toks = (llama_token *) malloc(sizeof(llama_token) * need);
-    if (!toks) return -1;
-    int32_t n = llama_tokenize(h->vocab, text, tlen, toks, need, true, false);
-    if (n <= 0) { free(toks); return -1; }
-    if (n > n_ctx) { n = n_ctx; h->last_truncated = 1; }   /* keep the first n_ctx tokens */
+    llama_token * toks;
+    int32_t n = tokens_of(h->vocab, text, false, &toks);
+    if (n == 0) return -1;
+    if (n > most) { n = most; h->last_truncated = 1; }   /* keep the first ones */
 
     struct llama_batch batch = llama_batch_init(n, 0, 1);
     for (int32_t i = 0; i < n; i++) {
@@ -236,12 +251,25 @@ static bool past_deadline(void * data) {
     return now_epoch() >= *(const double *) data;
 }
 
+/* How many tokens `prompt` is → the count, or -1 on failure; the most a prompt may be in *most (when not NULL).
+ * lmgen_complete2 fails on a longer one; the caller asks here first, to shorten it or to say both numbers. */
+int lmgen_tokens(void * handle, const char * prompt, int * most) {
+    if (!handle || !prompt) return -1;
+    lmgen_t * h = (lmgen_t *) handle;
+    if (most) *most = most_tokens(h->ctx);
+    llama_token * toks;
+    int32_t n = tokens_of(h->vocab, prompt, true, &toks);
+    free(toks);
+    return n > 0 ? n : -1;
+}
+
 /* Greedily complete `prompt` into `out` (NUL-terminated, up to max_out-1 bytes), stopping
  * at the wall-clock `deadline_epoch` (seconds since the epoch; <= 0: none) — between tokens,
  * and inside the prompt's computation, which takes seconds for a long prompt on a CPU.
- * Returns the number of bytes written, or -1 on failure; `*stopped` (when not NULL) is 1 when
- * the deadline cut the answer short — what was written is then a fragment, for the caller to
- * discard — else 0. KV cache is cleared each call so completions are independent. */
+ * Returns the number of bytes written, or -1 on failure (a prompt longer than lmgen_tokens'
+ * *most is one); `*stopped` (when not NULL) is 1 when the deadline cut the answer short — what
+ * was written is then a fragment, for the caller to discard — else 0. KV cache is cleared each
+ * call so completions are independent. */
 int lmgen_complete2(void * handle, const char * prompt, char * out, int max_out, int max_tokens,
                     double deadline_epoch, int * stopped) {
     if (stopped) *stopped = 0;
@@ -261,11 +289,9 @@ int lmgen_complete2(void * handle, const char * prompt, char * out, int max_out,
         g_abort_after = timed ? deadline : 0.0;
         llama_memory_clear(llama_get_memory(h->ctx), true);   /* fresh context per call */
 
-        const int32_t plen = (int32_t) strlen(prompt);
-        int32_t need = -llama_tokenize(h->vocab, prompt, plen, NULL, 0, true, true);
-        llama_token * toks = need > 0 ? (llama_token *) malloc(sizeof(llama_token) * need) : NULL;
-        int32_t np = toks ? llama_tokenize(h->vocab, prompt, plen, toks, need, true, true) : 0;
-        if (np > 0) {
+        llama_token * toks;
+        int32_t np = tokens_of(h->vocab, prompt, true, &toks);
+        if (np > 0 && np <= most_tokens(h->ctx)) {
             struct llama_batch batch = llama_batch_get_one(toks, np);
             int32_t d = llama_decode(h->ctx, batch);
             if (d == 2 && timed) prompt_state = PROMPT_CUT;   /* aborted at the deadline */

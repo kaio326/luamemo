@@ -744,6 +744,15 @@ end
 function H.setenv(name, value) env_api().setenv(name, value, 1) end
 function H.unsetenv(name) env_api().unsetenv(name) end
 
+-- the language model's settings (MEMO_GEN_*), which the runner keeps from the developer's shell
+local function model_settings()
+    local names = {}
+    for _, e in ipairs(require("luamemo.settings").LIST) do if e.env:find("^MEMO_GEN_") then names[#names + 1] = e.env end end
+    return names
+end
+--- For a test that sets them itself: none of them is set, here or in the processes it starts.
+function H.clear_model_settings() for _, name in ipairs(model_settings()) do H.unsetenv(name) end end
+
 -- The modules that hold a loaded GGUF shim or model — one of each per process, as in luamemo.
 local GGUF_MODULES = { "luamemo.embedders.native.ffi_shim", "luamemo.sensing.generate", "luamemo.llm",
                        "luamemo.summarizers.gguf", "luamemo.sensing.extract", "luamemo.embedders.gguf_ffi" }
@@ -810,7 +819,7 @@ function H.summarized_project(dir, vars)
     local q = require("luamemo.util").shell_quote
     local home, proj, dbfile = dir .. "/home", dir .. "/proj", dir .. "/memory.db"
     os.execute(("mkdir -p %s %s"):format(q(home), q(proj)))
-    local p = { env = "env -u MEMO_GEN_MARKUP -u MEMO_GGUF_THREADS -u MEMO_MAINTAIN_THREADS " .. H.memo_env(home, proj)
+    local p = { env = "env -u " .. table.concat(model_settings(), " -u ") .. " -u MEMO_GGUF_THREADS -u MEMO_MAINTAIN_THREADS " .. H.memo_env(home, proj)
         .. (" MEMO_DB=%s MEMO_EMBEDDER=hash MEMO_SUMMARIZER_RETENTION_DAYS=0 MEMO_SUMMARIZER_WEIGHT_THRESHOLD=1000"
         .. " MEMO_NO_MAINTENANCE=1 %s"):format(q(dbfile), vars or "") }
     function p.memo(args, more_vars) return H.memo_in(p.env .. " " .. (more_vars or ""), proj, args) end

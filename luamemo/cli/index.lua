@@ -10,6 +10,16 @@ local M = {}
 -- ---------------------------------------------------------------------------
 local common = require("luamemo.cli._common")
 local location = require("luamemo.index.format").location
+local util = require("luamemo.util")
+
+-- Everything this command prints goes through these two: a file's name, a line of code, an error that names them are
+-- what some repository holds, and none of it may reach the terminal as an escape sequence.
+local function printer(stream)
+    return function(...)
+        for i = 1, select("#", ...) do stream:write(util.printable_text((select(i, ...)))) end
+    end
+end
+local say, warn = printer(io.stdout), printer(io.stderr)
 
 -- no_embed: without the embedder's probe (its model loads when something needs it)
 local function setup(no_embed)
@@ -79,33 +89,33 @@ local function apply_scan_opts(opts, flags)
 end
 
 -- Said once when another process is changing a code map (the lock of luamemo.index).
-local function on_wait() io.stderr:write("memo index: another process is updating the code map — waiting for it\n") end
+local function on_wait() warn("memo index: another process is updating the code map — waiting for it\n") end
 
 -- Bring the map up to date before it is read, as the MCP tools do; what may be behind is said on stderr. → the state of
 -- the project's rules, for print_rules | nil
 local function refresh(index, opts)
     local note, done = index.refresh(opts)
-    if note then io.stderr:write(note .. "\n") end
+    if note then warn(note .. "\n") end
     return done and done.rules
 end
 
 -- The rule files about the code just listed (index.rules_line)
 local function print_rules(index, scope, rules, ...)
     local line = index.rules_line({ scope = scope, rules = rules }, ...)
-    if line then io.write(line, "\n") end
+    if line then say(line, "\n") end
 end
 
 -- What an ingest or an update did, and what went wrong.
 local function report(result)
-    io.write(("\n[done] files=%d symbols=%d dependencies=%d errors=%d scope=%s\n"):format(
+    say(("\n[done] files=%d symbols=%d dependencies=%d errors=%d scope=%s\n"):format(
         result.files, result.symbols, result.requires, #result.errors, result.scope))
     if #result.errors > 0 then
-        io.write("Errors:\n")
-        for _, e in ipairs(result.errors) do io.write("  " .. e .. "\n") end
+        say("Errors:\n")
+        for _, e in ipairs(result.errors) do say("  " .. e .. "\n") end
     end
     -- (a project that keeps no rules is told nothing about them)
     if result.rules and #result.rules.files + #result.rules.problems > 0 then
-        io.write(table.concat(require("luamemo.rules_sync").lines(result.rules), "\n"), "\n")
+        say(table.concat(require("luamemo.rules_sync").lines(result.rules), "\n"), "\n")
     end
 end
 
@@ -121,7 +131,7 @@ local function cmd_scan(name, argv)
     local root    = flags.root or "."
     local dry_run = flags.dry_run and true or false
 
-    io.write(("[memo index %s] root=%s scope=%s dry_run=%s\n"):format(
+    say(("[memo index %s] root=%s scope=%s dry_run=%s\n"):format(
         name, root, flags.scope or "(auto)", tostring(dry_run)))
     io.flush()
 
@@ -132,12 +142,12 @@ local function cmd_scan(name, argv)
         replace = flags.replace and true or nil,   -- (update's)
         on_wait = on_wait,
         progress_fn = function(rel, syms, done, total)
-            io.write(("[%d/%d] %s → %d symbols\n"):format(done, total, rel, syms))
+            say(("[%d/%d] %s → %d symbols\n"):format(done, total, rel, syms))
             io.flush()
         end,
     }, flags))
     if not result then
-        io.stderr:write(("memo index %s: %s\n"):format(name, tostring(err)))
+        warn(("memo index %s: %s\n"):format(name, tostring(err)))
         os.exit(1)
     end
 
@@ -164,9 +174,9 @@ local function cmd_refresh(argv)
         return
     end
     if result then report(result) end
-    if note then io.stderr:write(note .. "\n"); os.exit(1) end
+    if note then warn(note .. "\n"); os.exit(1) end
     if not result then
-        io.stderr:write("memo index refresh: no code map for " .. luamemo.index.scope_for(opts) .. " (memo index ingest)\n")
+        warn("memo index refresh: no code map for " .. luamemo.index.scope_for(opts) .. " (memo index ingest)\n")
         os.exit(1)
     end
 end
@@ -178,7 +188,7 @@ local function cmd_search(argv)
     local flags, positional = parse_args(argv)
     local query = positional[1]
     if not query or query == "" then
-        io.stderr:write("usage: memo index search <query> [--scope S] [--kind K] [--limit N]\n")
+        warn("usage: memo index search <query> [--scope S] [--kind K] [--limit N]\n")
         os.exit(2)
     end
     local luamemo = setup()
@@ -192,19 +202,19 @@ local function cmd_search(argv)
     local rules = refresh(luamemo.index, { scope = flags.scope })
     local rows, err = luamemo.index.search(query, opts)
     if not rows then
-        io.stderr:write("memo index search: " .. tostring(err) .. "\n")
+        warn("memo index search: " .. tostring(err) .. "\n")
         os.exit(1)
     end
 
     if #rows == 0 then
-        io.write("(no results)\n")
+        say("(no results)\n")
         return
     end
 
     for i, r in ipairs(rows) do
-        io.write(("[%d] %s  [%s]  %s\n  %s\n"):format(
+        say(("[%d] %s  [%s]  %s\n  %s\n"):format(
             i, r.title or "", r.kind or "", location(r) or "",
-            require("luamemo.util").cut_utf8(r.body or "", 120)))
+            util.cut_utf8(r.body or "", 120)))
     end
     print_rules(luamemo.index, flags.scope, rules, rows)
 end
@@ -220,18 +230,18 @@ local function cmd_status(argv)
     local fresh, done = luamemo.index.freshness(opts)
     local counts, err = luamemo.index.status(opts)
     if not counts then
-        io.stderr:write("memo index status: " .. tostring(err) .. "\n")
+        warn("memo index status: " .. tostring(err) .. "\n")
         os.exit(1)
     end
 
     local scope_str = luamemo.index.scope_for(opts)
-    io.write(("scope: %s\n"):format(scope_str))
+    say(("scope: %s\n"):format(scope_str))
     for kind, n in pairs(counts) do
-        io.write(("  %-12s %d\n"):format(kind, n))
+        say(("  %-12s %d\n"):format(kind, n))
     end
-    if fresh then io.write(fresh .. "\n") end
+    if fresh then say(fresh .. "\n") end
     local rules = require("luamemo.rules_sync").status_text(opts, done)
-    if rules then io.write(rules, "\n") end
+    if rules then say(rules, "\n") end
 end
 
 -- ---------------------------------------------------------------------------
@@ -244,14 +254,14 @@ local WHEN = { always = "every task", described = "when it fits", manual = "only
 
 local function cmd_rules(argv)
     local flags, positional = parse_args(argv)
-    local util, rules_sync = require("luamemo.util"), require("luamemo.rules_sync")
+    local rules_sync = require("luamemo.rules_sync")
     setup()
     local root = type(flags.root) == "string" and flags.root or util.env("MEMO__PROJECT_DIR") or "."
     local state, err = rules_sync.start(root, { scope = flags.scope, project = flags.project, on_wait = on_wait,
         dry_run = flags.dry_run and true or nil, memory_scope = flags.memory_scope })
     if not state then
-        if err == rules_sync.OFF then io.write("(MEMO_RULES is off: no rules are kept)\n"); return end
-        io.stderr:write("memo index rules: " .. tostring(err) .. "\n")
+        if err == rules_sync.OFF then say("(MEMO_RULES is off: no rules are kept)\n"); return end
+        warn("memo index rules: " .. tostring(err) .. "\n")
         os.exit(1)
     end
     local path = positional[1]
@@ -260,17 +270,17 @@ local function cmd_rules(argv)
         path = path:gsub("^%./", "")
         path = util.below(state.root, path) or path
         list = require("luamemo.rules").covering(state.files, path)
-        if #list == 0 then io.write("(no rule file is about " .. path .. " in particular)\n"); return end
+        if #list == 0 then say("(no rule file is about " .. path .. " in particular)\n"); return end
     end
     for _, f in ipairs(list) do
         local when, about = WHEN[f.when], require("luamemo.rules").about(f)
-        io.write(("%-44s %-11s %s\n"):format(f.path, util.count_text(#f.sections, "section"),
+        say(("%-44s %-11s %s\n"):format(f.path, util.count_text(#f.sections, "section"),
             when and about and when .. ": " .. about or when or about))
     end
     if path then return end
-    if #list == 0 then io.write("(no rule files in " .. state.root .. ")\n") end
+    if #list == 0 then say("(no rule files in " .. state.root .. ")\n") end
     -- (every problem: this is where the other commands, which show the first few, send for the rest)
-    io.write(flags.dry_run and "(--dry-run: nothing was written)\n" or "",
+    say(flags.dry_run and "(--dry-run: nothing was written)\n" or "",
         table.concat(rules_sync.lines(state, #state.problems), "\n"), "\n")
 end
 
@@ -281,17 +291,17 @@ local function cmd_outline(argv)
     local flags, positional = parse_args(argv)
     local path = positional[1]
     if not path or path == "" then
-        io.stderr:write("usage: memo index outline <path> [--scope S]\n")
+        warn("usage: memo index outline <path> [--scope S]\n")
         os.exit(2)
     end
     local index = setup().index
     local rules = refresh(index, { scope = flags.scope, first = path })
     local res, err = index.outline(path, { scope = flags.scope })
     if not res then
-        io.stderr:write("memo index outline: " .. tostring(err) .. "\n")
+        warn("memo index outline: " .. tostring(err) .. "\n")
         os.exit(1)
     end
-    io.write(index.format.outline(res.file, res.symbols), "\n")
+    say(index.format.outline(res.file, res.symbols), "\n")
     print_rules(index, flags.scope, rules, { res.file }, res.symbols)
 end
 
@@ -302,7 +312,7 @@ local function cmd_invalidate(argv)
     local flags, positional = parse_args(argv)
     local target = positional[1] or flags.scope
     if not target then
-        io.stderr:write("usage: memo index invalidate <file|scope> [--scope S]\n")
+        warn("usage: memo index invalidate <file|scope> [--scope S]\n")
         os.exit(2)
     end
     local luamemo = setup()
@@ -310,10 +320,10 @@ local function cmd_invalidate(argv)
 
     local n, err = luamemo.index.invalidate(target, opts)
     if not n and err then
-        io.stderr:write("memo index invalidate: " .. tostring(err) .. "\n")
+        warn("memo index invalidate: " .. tostring(err) .. "\n")
         os.exit(1)
     end
-    io.write(("deleted %d rows for: %s\n"):format(n or 0, target))
+    say(("deleted %d rows for: %s\n"):format(n or 0, target))
 end
 
 -- ---------------------------------------------------------------------------
@@ -333,12 +343,12 @@ local function cmd_diff(argv)
         -- be a plain git ref. Reject anything outside a conservative ref charset
         -- to prevent command injection (e.g. --commit 'x; rm -rf ~').
         if type(sha) ~= "string" or #sha > 100 or not sha:match("^[%w][%w._/%-]*$") then
-            io.stderr:write("memo index diff: invalid --commit ref (allowed: letters, digits, . _ / -)\n")
+            warn("memo index diff: invalid --commit ref (allowed: letters, digits, . _ / -)\n")
             os.exit(2)
         end
         local pipe = io.popen(('git diff %s~1 %s 2>/dev/null'):format(sha, sha))
         if not pipe then
-            io.stderr:write("memo index diff: cannot run git diff\n")
+            warn("memo index diff: cannot run git diff\n")
             os.exit(1)
         end
         diff_text = pipe:read("*a")
@@ -348,7 +358,7 @@ local function cmd_diff(argv)
     elseif flags.file then
         local f, ferr = io.open(flags.file, "r")
         if not f then
-            io.stderr:write("memo index diff: " .. tostring(ferr) .. "\n")
+            warn("memo index diff: " .. tostring(ferr) .. "\n")
             os.exit(1)
         end
         diff_text = f:read("*a")
@@ -360,12 +370,12 @@ local function cmd_diff(argv)
         source_label = "stdin"
 
     else
-        io.stderr:write("usage: memo index diff --commit SHA | --file FILE | --stdin\n")
+        warn("usage: memo index diff --commit SHA | --file FILE | --stdin\n")
         os.exit(2)
     end
 
     if not diff_text or diff_text == "" then
-        io.write("(empty diff — nothing to ingest)\n")
+        say("(empty diff — nothing to ingest)\n")
         return
     end
 
@@ -377,19 +387,19 @@ local function cmd_diff(argv)
         author         = flags.author or "",
     }
 
-    io.write(("[memo index diff] source=%s scope=%s\n"):format(source_label, opts.scope or "(auto)"))
+    say(("[memo index diff] source=%s scope=%s\n"):format(source_label, opts.scope or "(auto)"))
     io.flush()
 
     local result, err = luamemo.index.ingest_diff(diff_text, opts)
     if not result then
-        io.stderr:write("memo index diff: " .. tostring(err) .. "\n")
+        warn("memo index diff: " .. tostring(err) .. "\n")
         os.exit(1)
     end
 
-    io.write(("[done] hunks=%d rows=%d errors=%d\n"):format(
+    say(("[done] hunks=%d rows=%d errors=%d\n"):format(
         result.hunks, result.rows, #result.errors))
     if #result.errors > 0 then
-        for _, e in ipairs(result.errors) do io.write("  " .. e .. "\n") end
+        for _, e in ipairs(result.errors) do say("  " .. e .. "\n") end
     end
 end
 
@@ -400,7 +410,7 @@ local function cmd_explore(argv)
     local flags, positional = parse_args(argv)
     local query = positional[1]
     if not query or query == "" then
-        io.stderr:write("usage: memo index explore <query> [--scope S] [--limit N]\n")
+        warn("usage: memo index explore <query> [--scope S] [--limit N]\n")
         os.exit(2)
     end
     local luamemo = setup()
@@ -413,21 +423,21 @@ local function cmd_explore(argv)
     local rules = refresh(luamemo.index, { scope = flags.scope })
     local res, err = luamemo.index.explore(query, opts)
     if not res then
-        io.stderr:write("memo index explore: " .. tostring(err) .. "\n")
+        warn("memo index explore: " .. tostring(err) .. "\n")
         os.exit(1)
     end
 
     local function _print_group(label, rows)
-        io.write(("\n%s (%d):\n"):format(label, #rows))
+        say(("\n%s (%d):\n"):format(label, #rows))
         for _, r in ipairs(rows) do
-            io.write(("  %-40s %s\n"):format(r.title or "", location(r) or ""))
+            say(("  %-40s %s\n"):format(r.title or "", location(r) or ""))
         end
     end
 
     _print_group("matched", res.matched)
     _print_group("callers (required_by)", res.callers)
     _print_group("callees (requires)", res.callees)
-    io.write(("\ntotal unique symbols: %d\n"):format(#res.all))
+    say(("\ntotal unique symbols: %d\n"):format(#res.all))
     print_rules(luamemo.index, flags.scope, rules, res.all)
 end
 
@@ -440,7 +450,7 @@ function M.run(argv)
     argv = argv or {}
     local subcmd = table.remove(argv, 1)
     if not subcmd then
-        io.stderr:write(USAGE)
+        warn(USAGE)
         os.exit(2)
     end
 
@@ -454,8 +464,8 @@ function M.run(argv)
     elseif subcmd == "diff"       then cmd_diff(argv)
     elseif subcmd == "explore"    then cmd_explore(argv)
     else
-        io.stderr:write("memo index: unknown subcommand: " .. subcmd .. "\n")
-        io.stderr:write(USAGE)
+        warn("memo index: unknown subcommand: " .. subcmd .. "\n")
+        warn(USAGE)
         os.exit(2)
     end
 end

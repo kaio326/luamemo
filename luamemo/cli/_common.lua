@@ -85,7 +85,7 @@ local _warned = false
 --- or false for none); a process `memo` started after checking them
 --- (MEMO__SETTINGS_CHECKED) stays quiet. opts.getenv: where the settings are read (os.getenv's contract; default the
 --- environment) — `memo config unset` asks what a later run will see; the names luamemo doesn't read are always the
---- process environment's. → cfg, the problems (values ignored), the fatal ones (also cfg.settings_errors)
+--- process environment's. → cfg, the problems (invalid values, not used), the fatal ones (also cfg.settings_errors)
 function M.config_from_env(opts)
     opts = opts or {}
     local settings = require("luamemo.settings")

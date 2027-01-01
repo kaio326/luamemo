@@ -72,10 +72,12 @@ function M.deadline(max_seconds)
     return os.time() + (tonumber(max_seconds) or M.MAX_SECONDS)
 end
 
---- The summarizers whose model runs on this machine (a remote one is never used by scheduled work).
-local LOCAL_ADAPTERS = { gguf = true, noop = true }
+--- Does the summarizer's model run on this machine? (A remote one is never used by scheduled work.) Asked at writes, so
+--- by the setting alone: `auto` is gguf or noop, and finding out which may open the model.
+local LOCAL_ADAPTERS = { auto = true, gguf = true, noop = true }
 function M.local_model(c)
-    return LOCAL_ADAPTERS[require("luamemo.summarizers._common").adapter_name(c)] == true
+    local name = c and c.summarizer_adapter
+    return name == nil or name == "" or LOCAL_ADAPTERS[name] == true
 end
 
 -- ── slots ────────────────────────────────────────────────────────────────────
@@ -183,9 +185,8 @@ function M.spawn_command(scope, what)
     return util.detached_memo(words, M.NICE)
 end
 
---- Is the scope's scheduled summary on, due, and possible (a model on this machine)? c: a config. In that order: to
---- find the model takes files and a shell or two, more than the rest of a write. (A scope no maintenance touches never
---- claims its slot, which would stay due for ever; nor does a remote model's.)
+--- Is the scope's scheduled summary on, due, and not a remote model's (local_model)? c: a config. (A scope no
+--- maintenance touches never claims its slot, which would stay due for ever; nor does a remote model's.)
 local function summary_due(scope, c)
     return (settings.number(c, M.SLOTS.summarize.interval) or 0) > 0 and not policy.maintenance_skip(scope)
         and M.slot_due("summarize", scope) and M.local_model(c)

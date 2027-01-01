@@ -10,6 +10,7 @@
 package.path = "./?.lua;./?/init.lua;eval/?.lua;" .. package.path
 local H = require("eval.tests._harness")
 local T = H.new("summarizer_bench")
+H.clear_model_settings()
 local check, section = T.check, T.section
 local json = require("luamemo.json")
 local util = require("luamemo.util")

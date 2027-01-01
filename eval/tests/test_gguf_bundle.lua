@@ -13,6 +13,7 @@ local H = require("eval.tests._harness")
 local T = H.new("gguf bundle")
 local check, section, finish = T.check, T.section, T.finish
 local sh = H.sh
+H.clear_model_settings()
 
 local bundle = require("luamemo.embedders.native.bundle")
 local prebuilt = require("luamemo.native.prebuilt")
@@ -152,26 +153,71 @@ io.write("\n--- a stale shim ---\n")
 -- the context; an upgrade keeps one built in the data directory.
 local ffi_shim = require("luamemo.embedders.native.ffi_shim")
 local old = setmetatable({}, { __index = function(_, k) error("undefined symbol: " .. k) end })
-check("stale(): a library without lmembed_last_truncated", ffi_shim.stale(old)
-    and not ffi_shim.stale({ lmembed_last_truncated = function() return 0 end }))
-check("… its message names the fix", ffi_shim.STALE:find("build.sh", 1, true)
-    and ffi_shim.STALE:find("memo gguf install", 1, true))
+local too_old = ffi_shim.too_old(old)
+check("too_old(): a library with neither function: both things it can't do, and the fix", too_old
+    and too_old:find("built before luamemo 0.5.0", 1, true) and too_old:find("MEMO_GEN_NCTX", 1, true)
+    and too_old:find("build.sh", 1, true) and too_old:find("memo gguf install", 1, true), too_old)
+too_old = ffi_shim.too_old(old, "lmembed_last_truncated")
+check("… asked about one of them, for the embedder's error: that one alone", too_old and too_old:find("built before luamemo 0.5.0", 1, true)
+    and not too_old:find("MEMO_GEN_NCTX", 1, true) and ffi_shim.too_old({ lmembed_last_truncated = true }, "lmembed_last_truncated") == nil, too_old)
+too_old = ffi_shim.too_old({ lmembed_last_truncated = true })
+check("… one without lmgen_tokens: what ends the process, and the fix", too_old and too_old:find("MEMO_GEN_NCTX", 1, true)
+    and too_old:find("MEMO_GGUF_NCTX", 1, true) and too_old:find("memo gguf install", 1, true), too_old)
+check("… one that has both: nothing", ffi_shim.too_old({ lmembed_last_truncated = true, lmgen_tokens = true }) == nil)
 if (sh("command -v cc")) == "" then T.pass("SKIP: no C compiler for a stand-in shim"); return end
 local src, so = base .. "-old.c", base .. "-old.so"
 local f = assert(io.open(src, "w"))
 f:write("int lmembed_dim(void *h) { (void) h; return 768; }\n"); f:close()
 local _, cc = sh(("cc -shared -fPIC -o %q %q"):format(so, src))
-local loads, stale = bundle.loads(so)
-check("loads(): a pre-0.5.0 shim loads, and is reported stale", cc == 0 and loads and stale)
-local here = os.getenv("LUAMEMO_TEST_GGUF_SHIM") or require("luamemo.embedders.native.ffi_shim").shim_path()
+local loads, old_why = bundle.loads(so)
+check("loads(): a pre-0.5.0 shim loads, and is too old", cc == 0 and loads and old_why == ffi_shim.too_old({}), old_why)
+local here = os.getenv("LUAMEMO_TEST_GGUF_SHIM") or ffi_shim.shim_path()
 if require("luamemo.util").exists(here) then
     local l2, s2 = bundle.loads(here)
-    check("loads(): this checkout's shim is current", l2 and not s2)
+    check("loads(): this checkout's shim is current", l2 and not s2, s2)
 end
-local out = sh(("MEMO_GGUF_SHIM=%q ./cli/memo gguf status 2>&1"):format(so))
+local function status(shim) return sh(("MEMO_GGUF_SHIM=%q ./cli/memo gguf status 2>&1"):format(shim)) end
+local out = status(so)
 check("memo gguf status says it was built before 0.5.0 and how to fix it",
-    out:find("built before luamemo 0.5.0", 1, true) ~= nil, out)
-os.remove(src); os.remove(so)
+    out:find("loads, but this GGUF shim was built before luamemo 0.5.0", 1, true) ~= nil, out)
+-- the shim 0.5.4 shipped, which can't count a text's tokens, and today's: the command about the runtime, and memo doctor
+-- while something runs on it
+local ends = "this GGUF shim can't count a text's tokens first"
+local shims = { old = H.stub_shim(base .. "-054.so", "-DSTUB_054"), new = H.stub_shim(base .. "-new.so") }
+local model = base .. "-model.gguf"
+H.write_file(model, "{% <|im_start|> %}")
+for _, c in ipairs({ { "old", true }, { "new", false } }) do
+    local shim = shims[c[1]]
+    out = status(shim)
+    check(c[1] .. " shim, memo gguf status", out:find(c[2] and ("loads, but " .. ends) or "state:     loads\n", 1, true) ~= nil, out)
+    for what, env in pairs({
+        ["as the embedder"] = ("MEMO_EMBEDDER=gguf_ffi MEMO_GGUF_MODEL=%q MEMO_EMBED_DIM=384"):format(model),
+        ["as the language model"] = ("MEMO_EMBEDDER=hash MEMO_GEN_BACKEND=llama MEMO_GEN_MODEL=%q"):format(model),
+        ["for nothing"] = "MEMO_EMBEDDER=hash",
+    }) do
+        out = sh(("MEMO_GGUF_SHIM=%q %s ./cli/memo doctor 2>&1"):format(shim, env))
+        local warned = out:find("[WARN] " .. ends, 1, true) ~= nil
+        check(("%s shim %s, memo doctor: %s"):format(c[1], what, (c[2] and what ~= "for nothing") and "a warning" or "no word"),
+            out:find("rows:", 1, true) ~= nil and warned == (c[2] and what ~= "for nothing")
+            and not (warned and out:find("[OK]", 1, true)), out)
+    end
+end
+-- a runtime that is there but doesn't load: said once as such, whoever needs it (a chat format set by hand asks the
+-- runtime for nothing)
+local broken = base .. "-broken.so"
+H.write_file(broken, "not a library")
+local llama = ("MEMO_GEN_BACKEND=llama MEMO_GEN_MODEL=%q MEMO_GEN_MARKUP=chatml"):format(model)
+for _, c in ipairs({
+    { "for the embedder", ("MEMO_EMBEDDER=gguf_ffi MEMO_GGUF_MODEL=%q"):format(model), 1 },
+    { "for the language model", "MEMO_EMBEDDER=hash " .. llama, 1 },
+    { "for the language model, and another embedder that can't answer", "MEMO_EMBEDDER=static MEMO_STATIC_MODEL=/no/such/folder " .. llama, 2 },
+}) do
+    local code
+    out, code = sh(("MEMO_GGUF_SHIM=%q %s ./cli/memo doctor 2>&1"):format(broken, c[2]))
+    check(("a runtime that doesn't load, %s, memo doctor: %d [FAIL], exit 1"):format(c[1], c[3]), code == 1
+        and select(2, out:gsub("%[FAIL%]", "")) == c[3] and out:find("[FAIL] the GGUF runtime doesn't load: ", 1, true) ~= nil, out)
+end
+os.remove(broken); os.remove(src); os.remove(so); os.remove(model); os.remove(shims.old); os.remove(shims.new)
 end)
 
 os.execute(("rm -rf %q %q"):format(data, releases))

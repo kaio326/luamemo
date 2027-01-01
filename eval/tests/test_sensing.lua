@@ -204,7 +204,7 @@ check("parse: NONE yields no signals",        #extract.parse("NONE") == 0)
 check("parse: empty yields no signals",       #extract.parse("") == 0)
 local md = extract.parse('**CORRECTION:** "we use pgmoon"')
 check("parse: tolerates markdown/quotes",     md[1] and md[1].text == "we use pgmoon", md[1] and md[1].text)
--- The body carries no chat markup: run wraps it in the model's own format (generate.prompt; test_chat_format checks
+-- The body carries no chat markup: run wraps it in the model's own format (llm.prompt; test_chat_format checks
 -- what run sends for each format).
 local body = extract.prompt_body({ "hi" })
 check("prompt_body: the instruction and the turn, no chat marker",

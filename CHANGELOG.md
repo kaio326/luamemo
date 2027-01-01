@@ -158,6 +158,9 @@ when you choose that model and install it and, with `memo nn install`, the engin
 - **Fixed: `memo agent install` could not import a memory note that begins with a byte-order mark,** or has a blank behind
   the `---` of its front matter: it was "unreadable".
 
+- **Fixed (security): `memo index` printed file names and lines of code as they were.** A repository could hold escape
+  sequences in them, which a terminal obeys: clear the screen, hide a line, write over another. Control characters are
+  now printed as `?`, and a rule file with one in its name is not read.
 - **Fixed: the code map left out `.github/`, `.gitignore` and every other path with `.git` in it.** It was meant to skip
   git's own directory only. The next refresh adds the missing files; there is nothing to do. `.git` itself is never
   read.
@@ -417,6 +420,20 @@ when you choose that model and install it and, with `memo nn install`, the engin
   twelve batches of six real notes: twelve finished answers, 14.7 % of the concrete facts kept and 4.1 % invented, against 15.7 % and 3.7 % with gemma-4 E4B through llama.cpp,
   which takes 7.2 GB of memory; 73 more batches gave 73 finished answers. A batch of twenty notes takes 27 seconds on
   two threads of an i5-11400F and about 1 GB, which the MCP server gives back when its answer is done.
+- **Added: `MEMO_GEN_BACKEND` says which engine runs a `.gguf` language model (plan Phase 9.1).** `llama` is the GGUF
+  runtime (llama.cpp), and so is `auto`, the default: nothing changes until you set it. `nn` is luamemo's own engine, for
+  every feature that asks the language model; for now it can run one family, SmolLM2. A file it can't run is refused with
+  what in the file is in the way, and the other engine is never used in its place. Models that luamemo lists, and folders,
+  run on its own engine whatever the setting says. `memo doctor` has a new line, `engine:`. A mistyped
+  `MEMO_GEN_BACKEND` or `MEMO_GEN_MARKUP` stops a `.gguf` language model, and the warning says so.
+- **Fixed: a prompt longer than the language model's context ended the whole process.** llama.cpp aborts the program
+  that gives it one: the MCP server, or `memo maintain` in the middle of its work. It took a long turn, or twenty notes in
+  Chinese or full of symbols, which hold more tokens than luamemo estimated. The GGUF runtime now counts a prompt's tokens
+  first; summaries clip their notes until the answer has its room, and a prompt that still doesn't fit is refused with both
+  numbers and the setting that raises the limit (`MEMO_GEN_NCTX`). The same abort is gone for the GGUF embedder with a
+  context that is no multiple of 256. This needs the new runtime: `memo gguf install`, or `gguf/build.sh` again;
+  `memo gguf status` says when the one in use is older, and `memo doctor` warns while the embedder or the language model
+  runs on it.
 - **Added: `memo nn install` gets the C kernels of luamemo's own engine, with no compiler and no checkout (plan Phase
   9.3).** Each release holds them ready-built for Linux on x86-64 and arm64 and for Macs with Apple silicon: under 1 MB,
   checked against the SHA-256 the package ships. The archive has a build for each generation of CPUs, and the fastest

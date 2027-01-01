@@ -745,6 +745,11 @@ do
     check("fix_utf8: valid text unchanged; a broken byte, an overlong form, a surrogate → U+FFFD",
         fix(pt) == pt and fix("ab\195") == "ab\239\191\189" and fix("x\192\175y") == "x\239\191\189\239\191\189y"
         and fix("\237\160\128") == "\239\191\189\239\191\189\239\191\189" and fix("plain") == "plain")
+    local safe, hostile = util.printable, "a\27[2J\r\nb\127"
+    for c = 0x80, 0x9F do hostile = hostile .. util.utf8_char(c) end
+    check("printable: every control character, U+0080 to U+009F too, becomes ? or what is asked; a loose byte U+FFFD; the rest stays",
+        safe(hostile) == "a?[2J??b?" .. ("?"):rep(32) and safe("x\194\155y", " ") == "x y" and safe("x\155y") == "x\239\191\189y"
+        and safe("é ñ \194\160…") == "é ñ \194\160…" and select("#", safe("a")) == 1, safe(hostile))
     -- The settings a project's .luamemorc may never set (they name code to run): the same
     -- list in cli/memo (bash) and luamemo.settings (Lua).
     local mf = io.open("cli/memo"); local memo_src = mf and mf:read("*a") or ""; if mf then mf:close() end

@@ -239,8 +239,8 @@ bundle_check() {
     bshim=$(ls "$dir"/*/gguf_shim.so 2>/dev/null | head -1)
     out=$(cd "$PROJ" && "${RUN[@]}" MEMO_GGUF_SHIM="$bshim" memo gguf status 2>&1)
     # (the shim: line names the bundle's file: a default-place stand-in that loads would satisfy "loads" alone)
-    if [[ -n "$bshim" ]] && grep -qF "$bshim (MEMO_GGUF_SHIM)" <<<"$out" && grep -q "state:     loads" <<<"$out" \
-        && ! grep -q "built before" <<<"$out"; then pass "$name"
+    if [[ -n "$bshim" ]] && grep -qF "$bshim (MEMO_GGUF_SHIM)" <<<"$out" && grep -q "state:     loads\$" <<<"$out"
+    then pass "$name"   # (to the line's end: "loads, but …" is a runtime too old for this luamemo)
     else fail "$name" "${bshim:-no gguf_shim.so in $tarball}: $out"; fi
 }
 # The release's own bundle runs this only in the release; a stand-in tarball in the same layout runs the

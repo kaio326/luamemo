@@ -23,6 +23,10 @@
 --   F.rows_sha(rows)               → hex: SHA-256 of rows of hex bits (each row's values joined by spaces, the rows
 --                                  by newlines): the long run's every row in one pin
 --   F.BERT_TEXTS                   lists of ids the BERT embeds, one text each
+--   F.chat_llama_spec([more])      → the Llama with what its file leaves out, a vocabulary (a token a byte; 0, 1 and 2
+--                                  <|endoftext|>, <|im_start|> and <|im_end|>, its eos) and a ChatML template with a
+--                                  default turn, trained for F.CHAT_CTX positions: a language model luamemo can prompt,
+--                                  and llama.cpp loads too. more: { [key] = { type, value }, or false to leave it out }
 --   F.libm_fingerprint()           → hex: SHA-256 of what this machine's libm answers, called directly (never through
 --                                  the kernels under test), for the calls the fixture's graphs make: powf, cosf and
 --                                  sinf at RoPE's exact angles and on a dense grid, expf (an exp's tail over a
@@ -367,6 +371,30 @@ end
 function M.rows_sha(rows)
     local util = require("luamemo.util")
     return util.to_hex(require("luamemo.native.sodium").sha256(table.concat(rows, "\n"))):lower()
+end
+
+M.CHAT_CTX = 2048
+function M.chat_llama_spec(more)
+    local corpus = require("eval.nn.bpe_corpus")
+    local tokens, types = corpus.byte_vocab({ "<|endoftext|>", "<|im_start|>", "<|im_end|>" },
+        "abcdefghijklmnopqrstuvwxyzACEILNORSTU0123456789 \n.,:{}\"'-[]", VOCAB)
+    assert(#tokens == VOCAB)
+    local set = { ["llama.context_length"] = { "u32", M.CHAT_CTX }, ["tokenizer.chat_template"] = { "string",
+        "{% if messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nyou help<|im_end|>\n' }}{% endif %}"
+        .. "{% for m in messages %}{{'<|im_start|>' + m['role'] + '\n' + m['content'] + '<|im_end|>' + '\n'}}{% endfor %}" } }
+    for k, v in pairs(more or {}) do set[k] = v end
+    local spec = M.llama_spec()
+    local kv, at = {}, {}
+    local function put(key, entry)
+        at[key] = at[key] or #kv + 1
+        kv[at[key]] = entry
+    end
+    for _, e in ipairs(spec.kv) do put(e[1], e) end
+    for _, e in ipairs(corpus.vocab_gguf({ tokens = tokens, token_type = types, eos_token_id = 2 }).kv) do put(e[1], e) end
+    for k, v in pairs(set) do put(k, v and { k, v[1], v[2] } or false) end
+    spec.kv = {}
+    for _, e in ipairs(kv) do if e then spec.kv[#spec.kv + 1] = e end end
+    return spec
 end
 
 return M

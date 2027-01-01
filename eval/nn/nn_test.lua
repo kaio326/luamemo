@@ -10,6 +10,9 @@
 --                            and attention use what the library starts with, and fast says whether that is the fast
 --                            path (arm64, plan 7.14), whose results are only near the twin's (elsewhere S computes what
 --                            N does). Needs the test harness (a test file's own process).
+--   NT.installed(base, T)    the same as a user has it, for a test that goes through luamemo.llm: native(base), found by
+--                            this process and those it starts, and none of the language model's settings set → its
+--                            answer | nil (not built: T, the test file's, has failed and finished)
 --   NT.portable(base)        the same library built --portable, into <base>/portable → its kernels: the baseline (on x86-64
 --                            the generic vector code a CPU without AVX2 runs, on arm64 NEON without the dot product), so a
 --                            run on this CPU checks code it does not run itself. Only where NT.native could build
@@ -165,6 +168,19 @@ function NT.native(base)
         end
         r.S = setmetatable({ linear = as_shipped(N.linear), attention = as_shipped(N.attention) }, { __index = N })
     end
+    return r
+end
+
+function NT.installed(base, T)
+    local H = require("eval.tests._harness")
+    local r = NT.native(base)
+    if not r.built then
+        T.check("the C kernels built (needs cc)", false, r.out)
+        T.finish()
+        return nil
+    end
+    H.setenv("XDG_DATA_HOME", base .. "/data")
+    H.clear_model_settings()
     return r
 end
 NT.FAST_COSINE = 0.999

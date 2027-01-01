@@ -1500,7 +1500,8 @@ local function handle(msg)
     end
     local ok, result, err = pcall(handler, params, msg)
     -- (all of one call's answers share the open language model; between calls this process, which lives as long as its
-    -- client, does not hold on to the memory of the own engine's. A .gguf stays loaded on purpose: luamemo.llm, release)
+    -- client, does not hold on to the memory of the own engine's. One on llama.cpp stays loaded on purpose: luamemo.llm,
+    -- release)
     require("luamemo.llm").release()
     if not ok then
         return err_response(id, -32603, "Internal error: " .. tostring(result))

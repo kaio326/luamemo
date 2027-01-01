@@ -105,7 +105,7 @@ function M.percentile(values, p)
 end
 
 function M.screen(text)
-    return (tostring(text or ""):gsub("[%z\1-\8\11-\31\127]", "?"):gsub("\194[\128-\159]", "?"))
+    return require("luamemo.util").printable_text(tostring(text or ""))
 end
 
 local function env(name)

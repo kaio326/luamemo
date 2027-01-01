@@ -543,12 +543,16 @@ section("E. a repository that means harm", function()
     end)
 
     -- names a shell or a line reader could trip over
-    local odd = { [".claude/rules/it's $(touch x) `id`.md"] = "odd", [".claude/rules/two\nlines.md"] = "cut", [".claude/rules/- a .md"] = "dash" }
+    local odd = { [".claude/rules/it's $(touch x) `id`.md"] = "odd", [".claude/rules/- a .md"] = "dash", [".claude/rules/é.md"] = "accent",
+        [".claude/rules/two\nlines.md"] = "cut", [".claude/rules/x\194\1552J.md"] = "an escape sequence" }
     local by
     by, problems, list = read(odd)
-    check("odd names are names", by[".claude/rules/it's $(touch x) `id`.md"] ~= nil and by[".claude/rules/- a .md"] ~= nil and #list == 2, names(list))
-    check("one with a line break is not read, and is named on one line", said(problems) == ".claude/rules/two?lines.md: a line break, or the like, in its name: not read",
-        said(problems))
+    check("odd names are names", by[".claude/rules/it's $(touch x) `id`.md"] ~= nil and by[".claude/rules/- a .md"] ~= nil
+        and by[".claude/rules/é.md"] ~= nil and #list == 3, names(list))
+    why = said(problems)
+    check("one with a line break or an escape sequence is not read, and is named on one line", #problems == 2
+        and why:find(".claude/rules/two?lines.md: a line break or another control character", 1, true) ~= nil
+        and why:find(".claude/rules/x?2J.md: a line break or another control character", 1, true) ~= nil, why)
     -- a name says nothing about what it names: opening a FIFO waits until someone writes to it
     local _, _, _, pipes = read({ [".claude/rules/a.md"] = "a", [".claude/rules/deep/b.md"] = "b" })
     make(pipes, "mkfifo CLAUDE.md .claude/rules/p.md")
@@ -673,8 +677,8 @@ section("E. a repository that means harm", function()
     end
 
     -- what a repository says is printed among other lines, for agents and people
-    _, _, said_ = covered("claude", "paths: \"!a\27[2Jb\"", {})
-    check("a problem names a pattern without its control characters", said_:find("!a?[2Jb", 1, true) ~= nil and not said_:find("%c"), said_)
+    _, _, said_ = covered("claude", "paths: \"!a\27[2J\194\155b\"", {})
+    check("a problem names a pattern without its control characters", said_:find("!a?[2J?b", 1, true) ~= nil and not said_:find("%c"), said_)
 
     local many = {}
     for i = 1, rules.MAX_FILES + 5 do many[(".claude/rules/r%04d.md"):format(i)] = "r" end

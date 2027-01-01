@@ -141,7 +141,8 @@ section("B. past the budget the rest is done in the background", function()
     local seen, real = {}, index.refresh
     local cli = require("luamemo.cli.index")
     H.with(index, "refresh", function(o) seen[#seen + 1] = o.first; return real(o) end, function()
-        H.with(io, "write", function() end, cli.run, { "outline", "first17.lua", "--scope", SCOPE })
+        -- (all it prints goes through printable_text: here nothing)
+        H.with(require("luamemo.util"), "printable_text", function() return "" end, cli.run, { "outline", "first17.lua", "--scope", SCOPE })
     end)
     check("memo index outline: the file asked about first", seen[1] == "first17.lua", tostring(seen[1]))
     -- (the server's own process: each file takes it 50 ms to compare, so the budget is enough for a few of the 30)
@@ -512,6 +513,16 @@ section("G. the setting, and memo", function()
     check("… and memo index search", has(memo("search tellurium"), "a.tellurium"))
     put("a.lua", fn_file("yttrium"))
     check("… and memo index explore", has(memo("explore yttrium"), "a.yttrium"))
+    -- what a repository holds, names too, is never an escape sequence to the terminal
+    local hostile = "h\27[2J\194\1552J.lua"
+    put(hostile, "-- clears\27[2J it\n" .. fn_file("osmium"))
+    for _, c in ipairs({ "search osmium", "explore osmium", "outline " .. require("luamemo.util").shell_quote(hostile),
+                         ("update --root %q"):format(root), ("ingest --root %q --scope codeindex:hostile"):format(root) }) do
+        out = memo(c)
+        check(("memo index %s: no control character"):format(c:match("^%a+")), not out:gsub("[\n\t]", ""):find("%c")
+            and not out:find("\194[\128-\159]") and has(out, "h?[2J?2J"), out)
+    end
+    os.remove(root .. "/" .. hostile)
     put("b.lua", fn_file("beta"))
     out = memo("status")
     check("… and memo index status", out:find("file%s+2") ~= nil and has(out, "up to date with " .. root), out)

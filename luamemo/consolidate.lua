@@ -84,12 +84,23 @@ local function _text_of(t)
     if t.title ~= nil and t.title ~= "" then return t.title end
 end
 
+-- The summarizer's adapter name, for one run → a function that gives it, decided at its first call: with `auto` that
+-- looks at the disk, and may open the model's file to find that it can't be used — not once a cluster.
+local function _summarizer()
+    local name
+    return function()
+        name = name or require("luamemo.summarizers._common").adapter_name(cfg)
+        return name
+    end
+end
+
 -- Synthesise a belief body from a cluster of memories.
 -- Uses the configured summarizer when available and not "noop".
 -- Falls back to the text of the highest-importance memory in the cluster. → the text ("" when there is none: the caller
 -- reports it) and, when the fallback was taken because the summarizer failed, why. popts: process's options (no_llm;
--- deadline, the os.time() a model's answer stops at — cut short, it is not used, and the fallback is).
-local function _synthesize(cluster, popts)
+-- deadline, the os.time() a model's answer stops at — cut short, it is not used, and the fallback is); summarizer: the
+-- run's _summarizer().
+local function _synthesize(cluster, popts, summarizer)
     local no_llm = popts and popts.no_llm
     -- The fallback: the text of the highest-importance member.
     local function best_text(err)
@@ -106,7 +117,7 @@ local function _synthesize(cluster, popts)
     -- A cluster of one has nothing to summarize: its own words are the observation (a model's rewording of a single
     -- memory took 15 s and said the same thing — and most clusters are single).
     if no_llm or #cluster < 2 then return best_text() end
-    local adapter_name = require("luamemo.summarizers._common").adapter_name(cfg)   -- (`auto` resolved: it looks at the disk)
+    local adapter_name = summarizer()
     if adapter_name == "noop" then return best_text() end
 
     local adapter, aerr = _load_adapter(adapter_name)
@@ -344,9 +355,9 @@ end
 -- The synthesis path of a cluster: one summarizer call (or the best member's text), a new observation. `pivot`: the
 -- cluster's vector, the fallback when the observation's own text cannot be embedded. Ends in `_commit` like the other path;
 -- a summarizer that gave no text makes no observation and the cluster waits — said, not silent.
-local function _synthesize_cluster(scope, cluster, pivot, popts, result)
+local function _synthesize_cluster(scope, cluster, pivot, popts, summarizer, result)
     local ids, quotes, avg_imp = _describe(cluster)
-    local body, serr = _synthesize(cluster, popts)
+    local body, serr = _synthesize(cluster, popts, summarizer)
     if serr and cfg.consolidate_log_errors then
         result.errors[#result.errors + 1] = "synthesize: " .. tostring(serr)
     end
@@ -457,6 +468,7 @@ function M.process(scope, opts)
     for ci, cluster in ipairs(clusters) do pivots[ci] = cluster[1].embedding end
     local observations, closest = _observations_near(scope, pivots, #clusters)
     local need = _reinforce_need()
+    local summarizer = _summarizer()
 
     for ci, cluster in ipairs(clusters) do
         -- Is the closest existing observation (to the cluster's pivot, its first member's vector: pivots[ci]) close
@@ -467,7 +479,7 @@ function M.process(scope, opts)
         elseif _known_stale(scope, cluster) then
             -- (waits)
         else
-            _synthesize_cluster(scope, cluster, pivots[ci], opts, result)
+            _synthesize_cluster(scope, cluster, pivots[ci], opts, summarizer, result)
         end
     end
 

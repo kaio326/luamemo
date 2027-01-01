@@ -10,8 +10,9 @@
 -- library is (0.5.3's MCP server loaded a copy the rock kept beside mcp/, and looked for
 -- the .so next to it while build.sh had put it elsewhere).
 --
--- Pure at require-time: the library is only loaded by load() (requiring declares one C function, lmrt_quiet).
--- It also gives a loaded model its threads (set_threads), the same rule for both callers.
+-- Pure at require-time: the library is only loaded by load() (requiring declares the C functions
+-- this module looks for). It also gives a loaded model its threads (set_threads), the same rule for both callers, and
+-- says what an older shim can't do (too_old).
 
 local M = {}
 local util = require("luamemo.util")
@@ -83,6 +84,9 @@ end
 
 local ffi = require("luamemo.native.loader").ffi
 pcall(ffi.cdef, "void lmrt_quiet(int on);")
+-- (these two here, for too_old, whichever of the two callers is loaded)
+pcall(ffi.cdef, "int lmembed_last_truncated(void * handle);")
+pcall(ffi.cdef, "int lmgen_tokens(void * handle, const char * prompt, int * most);")
 
 --- Does the loaded shim have `symbol`? (one built by an older luamemo lacks the newer ones; it still loads)
 function M.has(lib, symbol)
@@ -120,15 +124,26 @@ function M.set_threads(lib, setter, h, cfg)
     return true
 end
 
---- Was this loaded shim built before luamemo 0.5.0? Such a shim has no
---- lmembed_last_truncated, and it fails on any text longer than the model's context:
---- its token buffer held n_ctx tokens, which llama_tokenize leaves empty when the text
---- needs more. A shim built from source stays in the data directory across upgrades
---- (it was never part of the rock), so it can outlive its luamemo. (gguf_ffi declares the symbol.)
-function M.stale(lib)
-    return not M.has(lib, "lmembed_last_truncated")
+-- What a shim built by an older luamemo can't do, the oldest first: the function it lacks, and what comes of that. A shim
+-- built from source stays in the data directory across upgrades (it was never part of the rock), so it can outlive its
+-- luamemo; it still loads, and is used as it is.
+M.SINCE = {
+    -- (its token buffer held n_ctx tokens, which llama_tokenize leaves empty when the text needs more)
+    { "lmembed_last_truncated", "was built before luamemo 0.5.0 and can't embed a text longer than the model's context" },
+    -- (it gives llama.cpp a text of any length, and llama.cpp ends the process at one longer than its batch)
+    { "lmgen_tokens", "can't count a text's tokens first: a prompt longer than MEMO_GEN_NCTX, or a text to embed longer "
+        .. "than a MEMO_GGUF_NCTX that is no multiple of 256, ends the process" },
+}
+
+--- All the shim `lib` is too old for, and what to do → text | nil. lib: the loaded one, or a table of what it has; only:
+--- a function of SINCE, to be told of that one alone.
+function M.too_old(lib, only)
+    local lacks = {}
+    for _, since in ipairs(M.SINCE) do
+        if (only or since[1]) == since[1] and not M.has(lib, since[1]) then lacks[#lacks + 1] = since[2] end
+    end
+    if #lacks == 0 then return nil end
+    return "this GGUF shim " .. table.concat(lacks, "; it ") .. " — rebuild it (gguf/build.sh) or run memo gguf install"
 end
-M.STALE = "this GGUF shim was built before luamemo 0.5.0 and can't embed a text longer than the model's "
-    .. "context — rebuild it (gguf/build.sh) or run memo gguf install"
 
 return M

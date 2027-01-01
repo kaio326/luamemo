@@ -322,7 +322,7 @@ local function read_scope(file, place, folder)
     if not fm then return end
     local front = front_matter.read(fm)
     local described, no_description = field(front, "description")
-    described = util.trim((table.concat(described or {}, ", "):gsub("%c", " ")))
+    described = util.trim(util.printable(table.concat(described or {}, ", "), " "))
     file.description = described ~= "" and described or nil
     if place.tool == "cursor" then
         local always, no_always = field(front, "alwaysApply")
@@ -399,8 +399,7 @@ function M.read(root, opts)
     local under = real == "/" and "/" or real .. "/"
     local files, problems, full = {}, {}, false
     -- (both are printed among other lines, for agents and people, and both can hold what the repository says)
-    local function clean(s) return (s:gsub("%c", "?")) end
-    local function say(path, why) problems[#problems + 1] = { path = clean(path), why = clean(why) } end
+    local function say(path, why) problems[#problems + 1] = { path = util.printable(path), why = util.printable(why) } end
     local seen = {}   -- [a file's real path] = { always = is it for every task, folders = { [a folder it is about] = true } }
     local known = {}
     for _, f in ipairs(opts and opts.known or {}) do known[f.path] = f end
@@ -408,7 +407,10 @@ function M.read(root, opts)
 
     -- place: a FOLDERS entry | nil: a file that is about everything below `folder`
     local function add(rel, tool, place, folder)
-        if rel:find("%c") then return say(rel, "a line break, or the like, in its name: not read") end
+        -- (the name is printed wherever the rules are)
+        if util.printable(rel) ~= rel then
+            return say(rel, "a line break or another control character, or a byte that is no character, in its name: not read")
+        end
         -- (realpath(3) in one call; false where there is none)
         local at = util.realpath(under .. rel)
         if at == false then at = util.canonical(under .. rel) end
@@ -496,7 +498,7 @@ function M.about(file)
             if #text > M.ABOUT_BYTES then break end
         end
     elseif file.when == "described" then text = file.description end
-    text = util.trim((text:gsub("%c", " ")))
+    text = util.trim(util.printable(text, " "))
     return text ~= "" and util.clip(text, M.ABOUT_BYTES) or nil
 end
 

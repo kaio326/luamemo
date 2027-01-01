@@ -9,9 +9,9 @@
 #   bash eval/release/source_build.sh --llama-only DIR only builds llama.cpp there (CI caches it before the checks)
 #   bash eval/release/source_build.sh --tag            prints the llama.cpp tag (M.LLAMA_TAG) and exits
 #
-# Nothing on this machine is read or changed: the shim goes to a temporary HOME. It does not
-# embed (CI has no model): the stand-in shim (smoke.sh, test_install_layouts) covers that path,
-# and the release's smoke loads the prebuilt runtime.
+# Nothing on this machine is read or changed: the shim goes to a temporary HOME. The one model it
+# runs is the engine fixture's tiny one (long_prompt.lua): the stand-in shim (smoke.sh,
+# test_install_layouts) covers searching, and the release's smoke loads the prebuilt runtime.
 # Prints one PASS / FAIL line per check; exit 1 when any fails.
 set -uo pipefail
 
@@ -70,7 +70,8 @@ local decl = {
     lmgen_chat_template    = "const char * lmgen_chat_template(void * handle);",
     lmgen_template_of      = "int lmgen_template_of(const char * path, char * out, int max_out);",
     lmgen_complete2        = "int lmgen_complete2(void * handle, const char * prompt, char * out, int max_out, int max_tokens, double deadline_epoch, int * stopped);",
-    lmgen_set_threads      = "void lmgen_set_threads(void * handle, int n, int n_batch);",
+    lmgen_tokens           = "int lmgen_tokens(void * handle, const char * prompt, int * most);",
+    lmgen_set_threads      ="void lmgen_set_threads(void * handle, int n, int n_batch);",
     lmembed_set_threads    = "void lmembed_set_threads(void * handle, int n, int n_batch);",
     lmrt_quiet             = "void lmrt_quiet(int on);",
     lmgen_free             = "void lmgen_free(void * handle);",
@@ -89,8 +90,15 @@ io.write(table.concat(missing, " "))' 2>&1)
 if [[ -z "$syms" ]]; then pass "the shim loads and has every symbol luamemo calls"
 else fail "the shim loads and has every symbol luamemo calls" "$syms"; fi
 
+long=$(cd "$REPO" && "$LUAJIT" eval/release/long_prompt.lua "$where" "$HOME_DIR" 2>"$HOME_DIR/long.err"); rc=$?
+if [[ $rc -eq 0 && "$long" == ok ]]; then pass "a text longer than the context: refused or cut, and the process lives"
+else   # (the first lines: an assertion comes before its backtrace)
+    fail "a text longer than the context: refused or cut, and the process lives" \
+        "exit $rc: $long $(head -n 5 "$HOME_DIR/long.err")"
+fi
+
 status=$("$REPO/cli/memo" gguf status 2>&1)
-if grep -q "state:     loads" <<<"$status" && ! grep -q "built before" <<<"$status" \
+if grep -q "state:     loads\$" <<<"$status" \
     && grep -F "shim:" <<<"$status" | grep -qF "$where"; then
     pass "memo gguf status: loads, at the default place"
 else fail "memo gguf status: loads, at the default place" "$status"; fi

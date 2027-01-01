@@ -16,8 +16,7 @@ local H = require("eval.tests._harness")
 local T = H.new("chat format")
 local check, section, finish = T.check, T.section, T.finish
 
--- The developer's shell may set MEMO_GEN_MARKUP (the runner keeps MEMO_GEN_* knobs): the checks set it themselves.
-H.unsetenv("MEMO_GEN_MARKUP")
+H.clear_model_settings()
 
 local generate = require("luamemo.sensing.generate")
 local chat = require("luamemo.chat")
@@ -63,8 +62,6 @@ local GRANITE = "You are a helpful assistant. Please ensure responses are profes
 section("wrap: each format's turn, and nothing else", function()
     check("the formats, in the order they are tried",
         table.concat(chat.markups(), ",") == "gemma4,gemma,chatml,granite", table.concat(chat.markups(), ","))
-    check("known: the four, and nothing else", chat.known("chatml") and chat.known("granite") and not chat.known("llama3")
-        and not chat.known(nil) and not chat.known("markups"))
     check("gemma4", chat.wrap("hi", "gemma4") == "<|turn>user\nhi<turn|>\n<|turn>model\n")
     check("gemma", chat.wrap("hi", "gemma") == "<start_of_turn>user\nhi<end_of_turn>\n<start_of_turn>model\n")
     check("chatml", chat.wrap("hi", "chatml") == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
@@ -148,6 +145,17 @@ section("the system turn a template writes when given none", function()
         check("Granite: a literal ending " .. what .. " counts", chat.system_of_template(set .. GRANITE_ROLE) == "Be brief.",
             chat.system_of_template(set .. GRANITE_ROLE))
     end
+    -- a hostile file's template (any length): every pattern goes over it once. A second of CPU is some 30 times what
+    -- these take; before, the blanks and Granite's quotes took minutes
+    for what, t in pairs({
+        ["a long run of blanks"] = "<|im_start|>system\n" .. (" "):rep(200000) .. "x y" .. (" "):rep(200000) .. "{{ x }}<|im_end|>",
+        ["openings nothing closes"] = ("<|im_start|>system\n"):rep(40000),
+        ["Granite: quotes nothing closes"] = GRANITE_ROLE .. ("default_system_message = 'x\n"):rep(40000),
+    }) do
+        local t0 = os.clock()
+        local got = chat.system_of_template(t)
+        check(what .. ": none, and read in one pass", got == nil and os.clock() - t0 < 1, os.clock() - t0)
+    end
     check("Gemma's formats have none", chat.system_of_template(TEMPLATES.gemma) == nil
         and chat.system_of_template(TEMPLATES.gemma4) == nil and chat.system_of_template(nil) == nil)
     check("a Gemma 4 template that quotes a ChatML system turn gets none: a default is its own format's only",
@@ -177,7 +185,7 @@ section("MEMO_GEN_MARKUP decides, before any model is read", function()
     check("the setting answers", name == "chatml" and how == "MEMO_GEN_MARKUP", tostring(name) .. " " .. tostring(how))
     local n2, why = generate.markup({ gen_markup = "llama3" })
     check("an unknown value is an error naming the setting and the formats",
-        n2 == nil and why:find("MEMO_GEN_MARKUP=llama3", 1, true) and why:find("chatml", 1, true), why)
+        n2 == nil and why == 'MEMO_GEN_MARKUP must be one of gemma4 | gemma | chatml | granite, not "llama3"', why)
     H.setenv("MEMO_GEN_MARKUP", "gemma4")
     local n3 = generate.markup({})
     local n4 = generate.format({})
@@ -449,7 +457,7 @@ else
         local proj = base .. "/proj"
         os.execute(("mkdir -p %q %q"):format(home, proj))
         local function doctor(shim, model)
-            return H.memo_in("env -u MEMO_GEN_MARKUP " .. H.memo_env(home, proj)
+            return H.memo_in(H.memo_env(home, proj)
                 .. (" MEMO_DB=%q MEMO_EMBEDDER=hash MEMO_GGUF_SHIM=%q MEMO_GEN_MODEL=%q"):format(base .. "/doctor.db", shim, model),
                 proj, "doctor")
         end

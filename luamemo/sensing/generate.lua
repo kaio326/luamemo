@@ -1,7 +1,7 @@
 -- luamemo.sensing.generate  (Phase 9 — in-process generation for "dreams" extraction)
 --
 -- The llama.cpp side of the language model: a .gguf on the GGUF shim. Its callers go through luamemo.llm, which picks
--- between this and luamemo's own engine (luamemo.llm_nn) by what MEMO_GEN_MODEL names.
+-- between this and luamemo's own engine (luamemo.llm_nn) by what MEMO_GEN_MODEL names and, for a .gguf, MEMO_GEN_BACKEND.
 --
 -- A general complete(prompt) primitive via LuaJIT FFI over the SAME gguf_shim.so
 -- (llama.cpp) used by the embedder — an instruct GGUF (e.g. gemma-4-E4B-it; Gemma 1–3 work too)
@@ -39,24 +39,7 @@ pcall(ffi.cdef, [[
 ]])
 
 local ffishim = require("luamemo.embedders.native.ffi_shim")
-local llm = require("luamemo.llm")   -- (the one place the model, its context and its time limit are read)
-
-local function env(name)
-    local v = os.getenv("MEMO_GEN_" .. name)
-    if v and v ~= "" then return v end
-    return nil
-end
-
--- MEMO_GEN_MARKUP (cfg.gen_markup, else the environment): the name, nil when unset, or nil and why.
-local function markup_setting(cfg)
-    local v = cfg and cfg.gen_markup
-    if v == nil or v == "" then v = env("MARKUP") end
-    if v == nil then return nil end
-    if not chat.known(v) then
-        return nil, ("MEMO_GEN_MARKUP=%s is not a chat format luamemo writes (%s)"):format(v, chat.NAMES)
-    end
-    return v
-end
+local llm = require("luamemo.llm")   -- (the one place the model, its context, its format and its time limit are read)
 
 local _handle, _outbuf
 local OUTCAP = 8192
@@ -68,8 +51,7 @@ local function ensure(cfg, lib)   -- (lib: the shim, when the caller has it alre
     if not model then error("gen model required (cfg.gen_model or MEMO_GEN_MODEL)") end
     -- GPU offload: 0 = CPU (default), N = N layers, -1 = all. A CUDA-built
     -- libllama + a 4B model here is the "good extraction" path; no-op on CPU builds.
-    local n_gpu = tonumber((cfg and cfg.gen_n_gpu) or env("NGL")) or 0
-    local h = lib.lmgen_load(model, llm.n_ctx(cfg), n_gpu)
+    local h = lib.lmgen_load(model, llm.n_ctx(cfg), (llm.setting(cfg, "gen_n_gpu")))
     if h == nil then error("failed to load gen model: " .. model) end
     ffishim.set_threads(lib, "lmgen_set_threads", h, cfg)
     _handle = h
@@ -96,6 +78,27 @@ end
 
 local has = ffishim.has
 
+-- How many tokens `prompt` is, and the most the loaded model takes → n, most | nil (a shim built before lmgen_tokens:
+-- it gives llama.cpp a prompt of any length, and llama.cpp ENDS THE PROCESS at one longer than the context)
+local function count(lib, h, prompt)
+    if not has(lib, "lmgen_tokens") then return nil end
+    local most = ffi.new("int[1]")
+    local n = lib.lmgen_tokens(h, prompt, most)
+    if n < 0 then error("the prompt can't be read as tokens", 0) end
+    return n, most[0]
+end
+
+--- The tokens left for an answer to `prompt` (below 0: it does not fit) → n | nil (that shim: it can't say) | nil, why
+--- (the shim or the model can't be loaded, or the prompt can't be read as tokens). Loads the model.
+function M.room(prompt, cfg)
+    local ok, n, most = pcall(function()
+        local lib = ffishim.load(cfg)
+        return count(lib, ensure(cfg, lib), prompt)
+    end)
+    if not ok then return nil, "generate: " .. tostring(n) end
+    return n and most - n
+end
+
 --- complete(prompt, cfg, opts) -> string | nil, err, stopped. Greedy/deterministic. opts.max_tokens (cfg.max_tokens,
 --- 256); opts.deadline: an os.time() the generation stops at — between tokens, and inside the prompt's own
 --- computation — giving nil, llm.STOPPED, true: a fragment is never an answer (memo maintain --max-seconds). A shim
@@ -108,6 +111,10 @@ function M.complete(prompt, cfg, opts)
         local lib = ffishim.load(cfg)
         local h   = ensure(cfg, lib)
         local max_tokens = tonumber(opts and opts.max_tokens) or tonumber(cfg and cfg.max_tokens) or 256
+        local tokens, most = count(lib, h, prompt or "")
+        if tokens and tokens > most then
+            error(("the prompt is %d tokens and the context holds %d (MEMO_GEN_NCTX)"):format(tokens, most), 0)
+        end
         local n, cut
         if deadline and has(lib, "lmgen_complete2") then
             local flag = ffi.new("int[1]")
@@ -133,19 +140,11 @@ local ASSUMED = "assumed: this GGUF runtime can't read a chat template — memo 
 -- A format: name; how — where it came from, as memo doctor prints it; defaults — what the template writes unasked
 -- (chat.wrap's: its default system turn, its answer's opening), nil when none; mark "assumed" for the old shim's
 -- answer. No format: refused — why (markup caches it too); mark "unchecked" for a shim that can't read a template
--- before a load (format only). from_setting and chat.of_template build the answers, template_of_file and
+-- before a load (format only). llm.markup_setting and chat.of_template build the answers, template_of_file and
 -- template_of_loaded read the template; the two fixed ones are here.
 local ASSUMED_ANSWER = { name = "gemma", how = ASSUMED, mark = "assumed" }
 local UNCHECKED_ANSWER = { refused = "not checked: this GGUF runtime reads the template only when the model loads — "
     .. "memo gguf install, or rebuild it (gguf/build.sh)", mark = "unchecked" }
-
--- MEMO_GEN_MARKUP, when set → the answer | nil, why (a value luamemo doesn't write) | nil (unset). The setting reads no
--- template, so no default comes with it.
-local function from_setting(cfg)
-    local set, serr = markup_setting(cfg)
-    if serr then return nil, serr end
-    if set then return { name = set, how = "MEMO_GEN_MARKUP" } end
-end
 
 local TEMPLATE_CAP = 65536   -- bytes; a longer template is read again into a buffer of its size
 
@@ -181,7 +180,7 @@ local _formats = {}
 --- turn (chat.system_of_template), and `opening`, how it opens the answer (chat.opening_of_template) — or nil (always
 --- with the setting, which reads no template).
 function M.markup(cfg)
-    local f, ferr = from_setting(cfg)
+    local f, ferr = llm.markup_setting(cfg)
     if ferr then return nil, ferr end
     if not f then
         local model = llm.model(cfg) or ""
@@ -207,19 +206,11 @@ function M.markup(cfg)
     return f.name, f.how, f.defaults
 end
 
---- `text` as a prompt for the model of `cfg`, in its own format (M.markup, then chat.wrap) → prompt, name, how |
---- nil, err. Called by luamemo.llm (prompt, chat) for a .gguf; everything else that prompts the model calls those.
-function M.prompt(text, cfg)
-    local name, how, defaults = M.markup(cfg)
-    if not name then return nil, how end
-    return chat.wrap(text, name, defaults), name, how
-end
-
 --- Like M.markup, but never loading the model's weights (memo doctor): → name, how | nil, why, and a third value for
 --- the two answers that are not a plain yes or no: "assumed" (an old shim: gemma, as M.markup gives it) and
 --- "unchecked" (nil: a shim without lmgen_template_of can't check before a load).
 function M.format(cfg)
-    local f, ferr = from_setting(cfg)
+    local f, ferr = llm.markup_setting(cfg)
     if ferr then return nil, ferr end
     if f then return f.name, f.how end
     local model = llm.model(cfg)

@@ -39,11 +39,11 @@ function M.read()
 end
 
 -- What a client says about itself, as text that is safe to print (memo doctor / calibrate
--- write it to a terminal, the brief to the model): control characters — an escape
--- sequence, a line break — become "?"; at most n characters.
+-- write it to a terminal, the brief to the model; util.printable); at most n bytes.
 local function clip(v, n)
     v = type(v) == "string" and v or (type(v) == "number" and tostring(v) or nil)
-    return v and require("luamemo.util").cut_utf8((v:gsub("%c", "?")), n or 80) or nil
+    local util = require("luamemo.util")
+    return v and util.cut_utf8(util.printable(v), n or 80) or nil
 end
 M._clip = clip   -- (tests)
 

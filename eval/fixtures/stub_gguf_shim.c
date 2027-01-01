@@ -15,7 +15,7 @@
  * generation), which lmgen_complete2's deadline cuts short. The runtime controls (lmrt_quiet,
  * the thread setters) and the model loads are recorded for lmstub_state to report.
  * Older shims are imitated at build time: -DSTUB_054 is the shim luamemo 0.5.4 shipped (no
- * lmgen_template_of, lmgen_complete2, thread setters or lmrt_quiet), -DSTUB_051 one built before
+ * lmgen_template_of, lmgen_tokens, lmgen_complete2, thread setters or lmrt_quiet), -DSTUB_051 one built before
  * luamemo 0.5.2 (also no lmgen_chat_template).
  *   cc -O2 -fPIC -shared stub_gguf_shim.c -o gguf_shim.so -lm
  */
@@ -164,6 +164,16 @@ int lmgen_template_of(const char * path, char * out, int max_out) {
     if (n < 0) return -1;
     if (n < max_out) memcpy(out, buf, (size_t) n + 1);
     return n;
+}
+
+/* (a token of this model is $STUB_TOKEN_BYTES bytes, else 4, and its context what lmgen_load was asked for) */
+int lmgen_tokens(void * handle, const char * prompt, int * most) {
+    if (!handle || !prompt) return -1;
+    const char * s = getenv("STUB_TOKEN_BYTES");
+    int per = s ? atoi(s) : 0;
+    if (per < 1) per = 4;
+    if (most) *most = g_gen_ctx;
+    return ((int) strlen(prompt) + per - 1) / per;
 }
 
 int lmgen_complete2(void * handle, const char * prompt, char * out, int max_out, int max_tokens,

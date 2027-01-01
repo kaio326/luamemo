@@ -33,6 +33,8 @@
 -- server needs it: set only in the shell, memo calibrate offers to save it in the
 -- project's .luamemorc — a client starts the server without the shell's environment),
 -- aliases (older names, still read),
+-- wrong (what follows from an invalid value, where the module that reads the setting refuses
+-- to work with one: the warning says it in the place of "ignored"),
 -- strict (an invalid value stops luamemo instead of falling back to the default —
 -- failing closed: a mistyped embedder must not write vectors into another embedding
 -- space, MEMO_ORG_SHARE=signal must not fall back to sending query text).
@@ -283,13 +285,19 @@ S{ env = "MEMO_MISS_THRESHOLD", key = "miss_threshold", type = "number", min = 0
    implied = function(cfg) return (M.same_memory(cfg)) end, group = "learning",
    doc = "Similarity at which a new write reveals a memory a search missed (unset: the dedup threshold — one definition of \"the same memory\")." }
 S{ env = "MEMO_GEN_MODEL", key = "gen_model", type = "string", group = "learning",
-   doc = "The language model, in-process, for every generative feature: memo sense --generative, the scheduled summaries (MEMO_SUMMARIZER_ADAPTER=auto), consolidate's merge and the wording of the digest's observations. gemma-4-E2B (memo model install gemma-4-E2B), or the path of a folder that holds that model's file: run by luamemo's own engine, which needs its C kernels (memo nn install). Or the path of an instruct .gguf: run by the GGUF runtime (memo gguf). memo doctor says what is missing." }
+   doc = "The language model, in-process, for every generative feature: memo sense --generative, the scheduled summaries (MEMO_SUMMARIZER_ADAPTER=auto), consolidate's merge and the wording of the digest's observations. gemma-4-E2B (memo model install gemma-4-E2B), or the path of a folder that holds that model's file: run by luamemo's own engine, which needs its C kernels (memo nn install). Or the path of an instruct .gguf: run by the GGUF runtime (memo gguf), or as MEMO_GEN_BACKEND says. memo doctor says which engine runs it and what is missing." }
+-- (a mistyped one of these two stops the .gguf: another engine, or a guessed format, would answer otherwise than asked)
+local NO_GGUF_MODEL = "no .gguf language model runs until it is corrected"
+S{ env = "MEMO_GEN_BACKEND", key = "gen_backend", type = "string", implied = "auto", values = { "auto", "llama", "nn" }, group = "learning",
+   wrong = NO_GGUF_MODEL,
+   doc = "What runs a .gguf language model: llama (the GGUF runtime, llama.cpp), nn (luamemo's own engine, with its C kernels: memo nn install; for now it can run one family, SmolLM2, and says why not for any other file) or auto (llama). One that can't run the file says why; the other is never used in its place. gemma-4-E2B, or a folder with it, always runs on luamemo's own engine." }
 S{ env = "MEMO_GEN_MARKUP", key = "gen_markup", type = "string", values = require("luamemo.chat").markups(), group = "learning",
-   doc = "Chat format of a .gguf language model's turns (luamemo's own engine knows its model's): gemma4 (<|turn>), gemma (Gemma 1–3's <start_of_turn>), chatml (<|im_start|>) or granite (<|start_of_role|>). Unset: read from the chat template the model ships; a model with none, or one in another format, gets no prompt until this is set (memo doctor shows what was found). Set, no template is read: the template's default system turn and its empty thinking block are then not sent — leave it unset for a model whose template names its format." }
+   wrong = NO_GGUF_MODEL,
+   doc = "Chat format of a .gguf language model's turns (gemma-4-E2B's is known): gemma4 (<|turn>), gemma (Gemma 1–3's <start_of_turn>), chatml (<|im_start|>) or granite (<|start_of_role|>). Unset: read from the chat template the model ships; a model with none, or one in another format, gets no prompt until this is set (memo doctor shows what was found). Set, no template is read: the template's default system turn and its empty thinking block are then not sent — leave it unset for a model whose template names its format." }
 S{ env = "MEMO_GEN_NCTX", key = "gen_n_ctx", type = "integer", implied = 4096, min = 1, group = "learning",
    doc = "Context size of the language model, in tokens: the prompt and the answer (at most what the model was trained with, on luamemo's own engine)." }
 S{ env = "MEMO_GEN_NGL", key = "gen_n_gpu", type = "integer", implied = 0, min = -1, group = "learning",
-   doc = "GPU layers for a .gguf language model: 0 CPU, N layers, -1 all. luamemo's own engine computes on the CPU." }
+   doc = "GPU layers for a language model on the GGUF runtime: 0 CPU, N layers, -1 all. luamemo's own engine computes on the CPU." }
 
 -- ── federation ──────────────────────────────────────────────────────────────
 S{ env = "MEMO_ROLE", key = "role", type = "string", values = { "solo", "dev", "org" }, group = "federation",
@@ -681,7 +689,7 @@ function M.from_env(get)
                     local v, err = M.parse(e, raw)
                     if v ~= nil then cfg[e.key] = v
                     elseif e.strict then fatal[#fatal + 1] = err
-                    else problems[#problems + 1] = err .. " — ignored" end
+                    else problems[#problems + 1] = err .. " — " .. (e.wrong or "ignored") end
                     break
                 end
             end

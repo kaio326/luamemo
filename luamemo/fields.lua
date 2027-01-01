@@ -339,8 +339,8 @@ function M.run(m, tok, prompt, names, opts)
         done = reader:take(piece)
         return not done and go
     end
-    local r, why = require("luamemo.nn.generate").run(m, tok, prompt .. reader:open(), o)
-    if not r then return nil, why end
+    local r, why, what = require("luamemo.nn.generate").run(m, tok, prompt .. reader:open(), o)
+    if not r then return nil, why, what end
     local whole
     r.values, r.text, whole = reader:finish(r.ended ~= "stop")
     if whole then r.ended = "stop" elseif done or r.ended == "stop" then r.ended = "partial" end

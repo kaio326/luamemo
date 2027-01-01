@@ -1,9 +1,8 @@
 -- luamemo.chat — the chat formats luamemo writes a language model's turns in, and where its answers end: the one place
--- that knows them (plan Phase 6.5). The GGUF runtime's path (luamemo.sensing.generate) reads the format from the
--- model's chat template (tokenizer.chat_template) through here; the own engine will too (chat.stops is ready for it).
+-- that knows them (plan Phase 6.5). Both engines read a .gguf's format from its chat template
+-- (tokenizer.chat_template) through here: luamemo.sensing.generate (llama.cpp) and luamemo.llm_nn (luamemo's own).
 --
 --   chat.markups()                    → the format names, in the order they are tried
---   chat.known(name)                  → is it one?
 --   chat.wrap(text, name[, defaults]) → `text` as a user turn, the model's turn opened (control markers in it defanged)
 --   chat.markup_of_template(tmpl)     → name | nil, why
 --   chat.system_of_template(tmpl)     → the template's default system turn | nil
@@ -11,14 +10,18 @@
 --   chat.of_template(tmpl)            → { name, how, defaults } | nil, why   (all three, for a caller that reads one)
 --   chat.stops(g, tok, name)          → { [id] = true, … }, the ids an answer ends at (see M.stops)
 
+local util = require("luamemo.util")
+
 local M = {}
 
 -- A template's literal default system turn: the plain words of the first place `pattern` matches with a literal text
 -- (its last capture), or nil. Only a literal text counts — words with no markup, quote, Jinja brace, `+` or line
 -- break; one built from the messages is not a default (Qwen 2.5's template has that one first, then its default).
+-- The template is a downloaded file's, of any length: a pattern's text stops at the first character no literal has, so
+-- that no opening is searched to the template's end for a close that never comes (4,000 of them took 3 seconds).
 local function literal_system(tmpl, pattern)
     for a, b in tmpl:gmatch(pattern) do
-        local s = (b or a):match("^%s*(.-)%s*$")
+        local s = util.trim(b or a)
         if s ~= "" and not s:find("[{}'\"<>+\\\n]") then return s end
     end
 end
@@ -58,7 +61,7 @@ local MARKUPS = {
           if not tmpl:find("<|start_of_role|>system<|end_of_role|>", 1, true) then return nil end
           -- (the quoted text must end the value — a `%}` or `-%}`, a `,` or `)` after it; `'…' + strftime_now(…)`
           -- or `'…' ~ today` is built, and its first piece alone would be a system turn cut off mid-sentence)
-          return literal_system(tmpl, "default_system_message%s*=%s*(['\"])(.-)%1%s*[,)%%%-]")
+          return literal_system(tmpl, "default_system_message%s*=%s*(['\"])([^'\"\n]-)%1%s*[,)%%%-]")
       end },
 }
 local BY_NAME = {}
@@ -76,10 +79,7 @@ function M.markups()
     return out
 end
 
-function M.known(name) return BY_NAME[name] ~= nil end
-
 local NAMES = table.concat(M.markups(), ", ")
-M.NAMES = NAMES
 local UNKNOWN = "set MEMO_GEN_MARKUP (" .. NAMES .. ") to the format the model was trained on"
 
 --- `text` as a user turn in the model's own format (`markup`: a name M.markup_of_template answers — "gemma4", Gemma

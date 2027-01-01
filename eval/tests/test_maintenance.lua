@@ -389,7 +389,7 @@ section("scheduled work never uses a remote summarizer", function()
     check("a write claims the digest but not the summary (and starts one process)",
         #started == 1 and started[1].digest and not started[1].summarize
         and n("SELECT count(*) FROM lm_summarize_state WHERE scope = ?", scope) == 0, #started)
-    -- what model there is takes files and shells to find out: asked only when a summary is due, never by every write
+    -- whether the model is a remote one is asked only when a summary is due
     local real_local, asked = maintenance.local_model, 0
     local scope3 = "repo:bg-asked"
     H.with(maintenance, "local_model", function(c) asked = asked + 1; return real_local(c) end, function()

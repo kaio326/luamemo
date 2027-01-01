@@ -6,8 +6,8 @@
 --   luajit eval/summarizer_bench.lua --blind OUT NAME NAME...     (no model runs: see "--blind" below)
 --   luajit eval/summarizer_bench.lua --score NAME...              (no model runs: saved --read runs measured again)
 --
--- --gguf-model takes what MEMO_GEN_MODEL does: a .gguf, or a model luamemo's own engine runs (gemma-4-E2B, a folder). The
--- own engine is always sent the summarizer's own request (summarizers/gguf.request, with its length rule), and its answer
+-- --gguf-model takes what MEMO_GEN_MODEL does: a .gguf (MEMO_GEN_BACKEND in the environment says which engine runs it), or
+-- a model that always runs on luamemo's own engine (gemma-4-E2B, a folder). The own engine is always sent the summarizer's own request (summarizers/gguf.request, with its length rule), and its answer
 -- is read as the summarizer reads it, by luamemo.fields: `raw` (below) is then the JSON object that makes of the answer,
 -- not the model's own text, so whatever parses is strict too (with --prompt plain, `raw` is the model's own text).
 -- The in-process model only (each needs --backend gguf: Ollama's adapter sends its own request):

@@ -22,13 +22,8 @@ local q = util.shell_quote
 
 local base = H.project("llm_nn")
 local REPO = (H.sh("pwd"))
-local NT = require("eval.nn.nn_test")
-local NAT = NT.native(base)
-if not NAT.built then
-    check("the C kernels built (needs cc)", false, NAT.out)
-    T.finish()
-    return
-end
+local NAT = require("eval.nn.nn_test").installed(base, T)
+if not NAT then return end
 
 -- ── the stand-in: in this process, and by LUA_INIT in a child's ───────────────────────────────────────────────────────
 
@@ -90,8 +85,6 @@ end
 
 local LOG = base .. "/stand.log"
 H.setenv("STAND_LOG", LOG)
-H.setenv("XDG_DATA_HOME", base .. "/data")   -- (where NT.native built the kernels, as a user's)
-H.unsetenv("MEMO_GEN_MODEL")
 local function log() return H.slurp(LOG) or "" end
 local function sent() return ((H.slurp(LOG .. ".prompt") or ""):gsub(require("luamemo.nn.spbpe").SPACE, " ")) end
 -- what the model says next; fresh: the log emptied
@@ -130,7 +123,7 @@ section("what the setting names picks the engine", function()
     why = llm.problem({ gen_model = base .. "/here.gguf", gguf_shim_path = "/no/such/shim.so" })
     check("a .gguf without the runtime: where it is looked for, and how to get it", tostring(why):find("/no/such/shim.so", 1, true)
         and why:find("memo gguf install", 1, true), why)
-    check("llama.cpp's side does not say how much room there is", llm.room("x", { gen_model = "/no/such/model.gguf" }) == nil)
+    check("a model that can't be used: no room to speak of", llm.room("x", { gen_model = "/no/such/model.gguf" }) == nil)
     check("nothing set: neither", llm.own({}) == false and llm.available({}) == false and llm.problem({}):find("MEMO_GEN_MODEL", 1, true))
     check("a folder's name for the metadata, with a / at its end or not", llm.basename(CFG) == "my-model"
         and llm.basename({ gen_model = FOLDER .. "/" }) == "my-model" and llm.basename({ gen_model = "gemma-4-E2B" }) == "gemma-4-E2B")
@@ -292,7 +285,7 @@ section("the time box", function()
     local c, cerr, cut = llm.chat("hi", CFG, { deadline = os.time() - 1 })
     check("over before it starts: nothing is opened", s == nil and err:find("time limit", 1, true) and c == nil and cerr == llm.STOPPED
         and cut == true and log() == "", tostring(err) .. log())
-    c, cerr, cut = llm_nn.complete((llm_nn.prompt("hi")), CFG, { deadline = os.time() - 1 })
+    c, cerr, cut = llm_nn.complete((llm.prompt("hi", CFG)), CFG, { deadline = os.time() - 1 })
     check("… nor when the engine is asked directly", c == nil and cerr == llm.STOPPED and cut == true and log() == "", tostring(cerr) .. log())
     H.setenv("STAND_SLOW", "20")
     local t0 = os.time()

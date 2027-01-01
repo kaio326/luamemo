@@ -162,7 +162,7 @@ check("memo doctor warns about it, and says what is lost",
     and doctor1:find("update it", 1, true) ~= nil, doctor1)
 local clip = require("luamemo.clients")._clip
 check("a client's name is stored without control characters (an escape sequence can't reach a terminal)",
-    clip("Evil\27[2J\nName") == "Evil?[2J?Name")
+    clip("Evil\27[2J\nName\194\1552J") == "Evil?[2J?Name?2J")
 exchange({ { jsonrpc = "2.0", id = 1, method = "server/discover",
     params = { _meta = meta(MODERN, {}, { name = "OldEditor", version = "2.0" }) } } }, ENV)
 local doctor2 = H.sh(("%s ./cli/memo doctor 2>&1"):format(ENV))

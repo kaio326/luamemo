@@ -15,7 +15,8 @@ local check, section, finish = T.check, T.section, T.finish
 
 pcall(ffi.cdef, "int lmstub_state(int what);")
 -- (the runner keeps MEMO_GGUF_* / MEMO_GEN_* knobs from the shell: the checks set these themselves)
-for _, v in ipairs({ "MEMO_GGUF_THREADS", "MEMO_MAINTAIN_THREADS", "MEMO_GEN_MARKUP" }) do H.unsetenv(v) end
+for _, v in ipairs({ "MEMO_GGUF_THREADS", "MEMO_MAINTAIN_THREADS" }) do H.unsetenv(v) end
+H.clear_model_settings()
 
 local base = H.project("gguf_controls")
 local CHATML = "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}"
@@ -170,6 +171,34 @@ section("a deadline stops a generation in progress, and a fragment is never an a
     check(("a shim without lmgen_complete2 runs to the end, as before (%.1f s)"):format(dt),
         out and out:find('"title": "Slow"', 1, true) and dt >= 2.9, out)
 end)
+
+section("a prompt is counted before it is computed: llama.cpp ends the process at one longer than the context", function()
+    local gguf = require("luamemo.summarizers.gguf")
+    H.setenv("STUB_TOKEN_BYTES", "1")   -- (as notes in Chinese or full of symbols: far more tokens than luamemo estimates)
+    local _, llm = fresh()
+    local cfg = { gguf_shim_path = own_shim(shims.full), gen_model = model, gen_n_ctx = 300 }
+    local n = #llm.prompt("hi", cfg)
+    check("the room left is the context less the prompt's tokens", llm.room("hi", cfg) == 300 - n, llm.room("hi", cfg))
+    local fits = ("x"):rep(300 - n + 2)
+    check("one that just fits is answered", llm.room(fits, cfg) == 0 and llm.chat(fits, cfg) == (llm.prompt(fits, cfg)))
+    local out, err = llm.chat(fits .. "x", cfg)
+    check("a token more: refused, with both numbers and the setting to raise", out == nil
+        and err == "generate: the prompt is 301 tokens and the context holds 300 (MEMO_GEN_NCTX)", err)
+    local notes = {}
+    for i = 1, 8 do notes[i] = { title = "note " .. i, body = ("0x7f;{[9]}="):rep(200) } end
+    _, llm = fresh()
+    gguf = require("luamemo.summarizers.gguf")
+    cfg = { gguf_shim_path = own_shim(shims.full), gen_model = model, gen_n_ctx = 6000 }
+    local prompt = gguf.request(notes, cfg)
+    local room = llm.room(prompt, cfg)
+    check("a summary's notes are clipped until the answer has its 600 tokens, and no further", room >= 600 and room < 2000
+        and prompt:find("note 8", 1, true) ~= nil, room)
+    _, llm = fresh()
+    gguf = require("luamemo.summarizers.gguf")
+    local old = { gguf_shim_path = own_shim(shims.old), gen_model = model, gen_n_ctx = 6000 }
+    check("a runtime that can't count: no answer about the room, the estimate stays, and it runs as before",
+        llm.room("hi", old) == nil and #gguf.request(notes, old) > #prompt and llm.chat("hi", old) == (llm.prompt("hi", old)))
+end, function() H.unsetenv("STUB_TOKEN_BYTES") end)
 
 section("the time box reaches every model call of memo maintain", function()
     H.setup({ summarizer_adapter = "testcap" })

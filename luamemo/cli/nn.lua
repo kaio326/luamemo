@@ -1,8 +1,8 @@
 -- luamemo.cli.nn
 --
 -- `memo nn [status]` — the C kernels of luamemo's own engine, which its language model (MEMO_GEN_MODEL gemma-4-E2B)
--- needs: where they are, whether they can be used here and for which instruction sets they are built, where
--- nnkern/build.sh is, whether this release has them ready-built for this machine.
+-- needs, and a .gguf with MEMO_GEN_BACKEND=nn: where they are, whether they can be used here and for which instruction
+-- sets they are built, where nnkern/build.sh is, whether this release has them ready-built for this machine.
 -- `memo nn install [--build]` — get them (luamemo.nn.install).
 -- Exit: 0 ok, 1 not possible / failed, 2 usage.
 

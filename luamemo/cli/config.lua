@@ -151,6 +151,7 @@ function M.markdown()
         local notes = { cell(e.doc) }
         if e.reembed then notes[#notes + 1] = "Changing it: `memo reembed --all`." end
         if e.strict then notes[#notes + 1] = "An invalid value stops luamemo (it is never ignored)." end
+        if e.wrong then notes[#notes + 1] = "With an invalid value, " .. e.wrong .. "." end
         if e.mcp_env then
             notes[#notes + 1] = "Set only in your shell, `memo calibrate` offers to save it in `.luamemorc` "
                 .. "(an MCP client starts the server without your shell's settings)."

@@ -70,14 +70,22 @@ function M.install(version, opts)
 end
 
 --- Does the shim load here (in a separate luajit, so a crash can't take memo down)?
---- → loads, stale (it loads but was built before luamemo 0.5.0: ffi_shim.stale).
+--- → loads, and when it does, what it is too old for (ffi_shim.too_old) | nil.
 function M.loads(path)
+    local ffi_shim = require("luamemo.embedders.native.ffi_shim")
+    local names = {}
+    for i, since in ipairs(ffi_shim.SINCE) do names[i] = since[1] end
+    -- (each declared as any function: it is looked for, not called)
     local code = ("local ffi = require('ffi'); local ok, lib = pcall(ffi.load, %q); "
-        .. "if not ok then io.write('NO') return end; "
-        .. "ffi.cdef('int lmembed_last_truncated(void * handle);'); "
-        .. "io.write(pcall(function() return lib.lmembed_last_truncated end) and 'OK' or 'OLD')"):format(path)
+        .. "if not ok then io.write('NO') return end; io.write('OK'); "
+        .. "for name in (%q):gmatch('%%S+') do ffi.cdef('void ' .. name .. '(void);'); "
+        .. "if pcall(function() return lib[name] end) then io.write(' ', name) end end"):format(path, table.concat(names, " "))
     local out = util.sh(("%s -e %s"):format(util.shell_quote(os.getenv("MEMO_LUA") or "luajit"), util.shell_quote(code)))
-    return out == "OK" or out == "OLD", out == "OLD"
+    local has = out:match("^OK(.*)")
+    if not has then return false end
+    local lib = {}
+    for name in has:gmatch("%S+") do lib[name] = true end
+    return true, ffi_shim.too_old(lib)
 end
 
 return M

@@ -38,7 +38,7 @@
 --       you keep and on those you don't (by who gave the label), why, on how many prompts and at what cost in tokens,
 --       its time a turn, and the G-NUDGE lines that labels can answer. --generative also runs the in-process language
 --       model (MEMO_GEN_MODEL, from the environment or the settings files) and stops when none loads; its answers are
---       cached in gen.jsonl per model, so a run can stop and resume and a new model is asked again.
+--       cached in gen.jsonl per model and engine (MEMO_GEN_BACKEND), so a run can stop and resume and a new one is asked.
 --
 --   --dir DIR  the data directory (tests use it).      Exit: 0 done · 1 a step failed · 2 usage.
 
@@ -586,7 +586,7 @@ end
 --- The in-process model as a predictor → predict, or nil, why when it can't be used (`problem(cfg)` says why). The
 --- returned `predict(turn)` returns `{ signals, write }`, or nil, why when loading or generation fails on
 --- an uncached turn. The model comes from MEMO_GEN_MODEL or the settings files (as memo reads them); answers are cached
---- in gen.jsonl by turn AND model, so a run can stop and resume, and a different model is asked again. `deps`
+--- in gen.jsonl by turn AND model (with its engine), so a run can stop and resume, and a different one is asked again. `deps`
 --- (tests): { cfg, problem, model, extract } replace the real config, llm.problem, llm.model and
 --- luamemo.sensing.extract.
 function M.generative_predictor(dir, deps)
@@ -603,6 +603,8 @@ function M.generative_predictor(dir, deps)
             .. "gemma-4-E2B or the path of an instruct .gguf"
     end
     local model = tostring((deps.model or llm.model)(cfg))
+    -- (the two engines' answers for one .gguf differ now and then, where two tokens are almost as likely)
+    if llm.is_gguf(model) and llm.setting(cfg, "gen_backend") == "nn" then model = model .. " (MEMO_GEN_BACKEND=nn)" end
     local extract = deps.extract or require("luamemo.sensing.extract")
     local cache, path = {}, paths(dir).gen
     for _, row in ipairs(G.read_jsonl(path)) do

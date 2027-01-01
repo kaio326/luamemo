@@ -306,7 +306,7 @@ lines labels can answer: it fires on at least 70 % of the turns you keep; on at 
 nudge, is judged in real use (`memo usage --json` lists those writes).
 `--generative` also runs the in-process model (`MEMO_GEN_MODEL`, from the environment or the settings files, as
 `memo` reads them); it stops with an error when no model loads, and caches the model's answers in `gen.jsonl` per
-turn and model, so a long run can stop and resume and a different model is asked again. The test:
+turn, model and engine (`MEMO_GEN_BACKEND`), so a long run can stop and resume and a different model is asked again. The test:
 `test_golden_turns`.
 
 Beside R@k and MRR, every dataset runner reports what retrieval costs the agent
@@ -768,13 +768,14 @@ has no default language model: without `MEMO_GEN_MODEL` folded memories are join
 exactly at a fixed thread count, but can differ between 2 and 4 threads.
 
 **gemma-4-E2B on luamemo's own engine (plan Phase 8.7, 2026-12-30).** `--gguf-model` takes what `MEMO_GEN_MODEL` takes,
-so also a listed model's name or the path of a folder that holds one. "Invented" used to count another spelling of a
-source's token ("2026" of 2026-11-02, "v0.3.0" for 0.3.0); that is now reported apart, as "respelled", and
-`--score NAME…` measures saved runs again, which is how both rows here were counted (the table above keeps the old
-count, its 5.7 % is the 3.7 % and 2.0 % here). The same 12 batches of six notes, each model asked the way luamemo's
-summarizer asks it, so the rows compare the two as luamemo uses them, not the models alone: E2B's prompt also asks for a
-note under 1,500 characters, which decides much of "keeps" and "s/batch" (in the trial before this engine was built E2B
-kept 28.6 % without that line and 16.1 % with it), and its answer is read by `luamemo.fields`, not by the parser above:
+so also a listed model's name or the path of a folder that holds one (and `MEMO_GEN_BACKEND` says what runs a
+`.gguf`). "Invented" used to count another spelling of a source's token ("2026" of 2026-11-02, "v0.3.0" for
+0.3.0); that is now reported apart, as "respelled", and `--score NAME…` measures saved runs again, which is how both
+rows here were counted (the table above keeps the old count, its 5.7 % is the 3.7 % and 2.0 % here). The same 12
+batches of six notes, each model asked the way luamemo's summarizer asks it, so the rows compare the two as luamemo uses
+them, not the models alone: E2B's prompt also asks for a note under 1,500 characters, which decides much of "keeps" and
+"s/batch" (in the trial before this engine was built E2B kept 28.6 % without that line and 16.1 % with it), and its
+answer is read by `luamemo.fields`, not by the parser above:
 
 | model | parsed | keeps | invented | respelled | s/batch | peak memory | reversed · false · slip · fine |
 |---|---|---|---|---|---|---|---|

@@ -15,6 +15,8 @@ local Tn = require("eval.golden_turns")
 local json = require("luamemo.json")
 local q = require("luamemo.util").shell_quote
 
+H.clear_model_settings()
+
 local LUA_BIN = H.lua_bin()
 local STAMP = os.time() % 100000
 local function path(name) return H.tmp_path(("golden_turns_%d_%s"):format(STAMP, name)) end
@@ -403,6 +405,12 @@ section("the in-process model: refused when none loads, cached per model", funct
     local p3 = Tn.generative_predictor(dir, deps("/m/b.gguf"))
     p3(turns[1])
     check("another model is asked again (a cache per model)", calls == 3)
+    local on_nn = deps("/m/a.gguf")
+    on_nn.cfg.gen_backend = "nn"
+    Tn.generative_predictor(dir, on_nn)(turns[1])
+    check("… and the same file on the other engine", calls == 4)
+    Tn.generative_predictor(dir, on_nn)(turns[1])
+    check("… once: it has a cache of its own", calls == 4)
     local rep = Tn.report(turns, { { id = "g1", keep = false }, { id = "g2", keep = true } }, { generative = p2 })
     check("in the report the model's signals count, and it makes no writes", rep.numbers.generative.writes == 0 and rep.numbers.generative.flag_drop == 1)
     os.remove(dir .. "/gen.jsonl")

@@ -6,16 +6,16 @@
 -- a CPU (78 s a batch against 17 s on a GPU), but it invents fewer facts (3.9 % of its tokens against 9.4 %) and needs
 -- no server or GPU memory — and scheduled maintenance runs in a background process, where speed matters less.
 --
--- The model is a GGUF run by llama.cpp (what the adapter is named after), or one luamemo's own engine runs
--- (gemma-4-E2B). The two are asked a little differently:
+-- The model runs on llama.cpp, a GGUF (what the adapter is named after), or on luamemo's own engine (luamemo.llm says
+-- which). The two are asked a little differently:
 --   llama.cpp        the answer comes back as one text, often with its JSON wrapped (a code fence, a sentence before
 --                    it): the object is taken from the first {…} of it.
 --   the own engine   the answer is read as it is written (luamemo.fields), so its JSON always parses. The prompt also
 --                    asks for a body under BODY_LIMIT characters. Gemma 4 E2B needs that: without it 1 answer in 12 ran
 --                    into the token limit, and a batch took up to twice as long (plan Phase 8.6).
 -- The prompt has to fit the context the model was loaded with (MEMO_GEN_NCTX, 4096 unless set), so each memory's body
--- is clipped to its share of what is left — by an estimate; the own engine counts the tokens, and clips on until the
--- answer has its room.
+-- is clipped to its share of what is left: by an estimate first, then, as the model counts its tokens (llm.room), on
+-- until the answer has its room. Notes in Chinese, or full of symbols, hold far fewer characters a token.
 --
 -- Contract: summarize(memories, cfg [, opts]) -> { title, body, metadata }, err. opts.deadline: an os.time() the model's
 -- answer stops at (memo maintain's time box); one cut short is an error, never a summary.
@@ -49,14 +49,14 @@ function M._parse(text)
 end
 
 --- What summarize asks the model: the prompt for these memories, each body clipped to fit cfg's context, and the
---- answer's token limit (eval/summarizer_bench.lua --full times exactly this request). With the own engine this opens
---- the model, to count; a prompt that is too long even at MIN_CLIP is returned as it is, for the engine to refuse.
+--- answer's token limit (eval/summarizer_bench.lua --full times exactly this request). This opens the model, to count;
+--- a prompt that is too long even at MIN_CLIP is returned as it is, for the engine to refuse.
 function M.request(memories, cfg)
     local clip = M._fit_clip(#memories, llm.n_ctx(cfg))
-    if not llm.own(cfg) then return _common.summary_prompt(memories, clip), MAX_TOKENS end
+    local body_limit = llm.own(cfg) and BODY_LIMIT or nil
     while true do
-        local prompt = _common.summary_prompt(memories, clip, BODY_LIMIT)
-        local room = llm.room(prompt, cfg)
+        local prompt = _common.summary_prompt(memories, clip, body_limit)
+        local room = llm.room(prompt, cfg)   -- (nil: a GGUF runtime too old to count, and the estimate stays)
         if not room or room >= MAX_TOKENS or clip <= MIN_CLIP then return prompt, MAX_TOKENS end
         clip = math.max(MIN_CLIP, math.floor(clip * 0.8))
     end
@@ -85,7 +85,7 @@ function M.summarize(memories, cfg, opts)
     if problem then
         return nil, "gguf.summarize: no language model (set MEMO_GEN_MODEL; memo doctor says what is missing): " .. problem
     end
-    -- (a time box already over: the request is not built either — it would open the own engine's model)
+    -- (a time box already over: the request is not built either — it would open the model)
     if llm.over(opts) then return nil, "gguf.summarize: " .. llm.STOPPED end
     local prompt, max_tokens = M.request(memories, cfg)
     local sum, err = M.ask(prompt, cfg, { max_tokens = max_tokens, deadline = opts and opts.deadline })

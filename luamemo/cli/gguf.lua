@@ -19,14 +19,14 @@ local function status()
     local set = ffi_shim.override()
     io.write("GGUF runtime\n")
     io.write(("  shim:      %s (%s)\n"):format(shim, set and "MEMO_GGUF_SHIM" or "the default place"))
-    local loads, stale = false, false
+    local loads, too_old = false, nil
     -- Nothing is loaded (dlopen'd, even to test it) from a place missing() refuses.
     local unusable = ffi_shim.missing()
-    if not unusable then loads, stale = bundle.loads(shim) end
+    if not unusable then loads, too_old = bundle.loads(shim) end
     if unusable then
         io.write("  state:     not installed\n")
         io.write("             " .. unusable .. "\n")
-    elseif stale then io.write("  state:     loads, but " .. ffi_shim.STALE .. "\n")
+    elseif too_old then io.write("  state:     loads, but " .. too_old .. "\n")
     elseif loads then io.write("  state:     loads\n")
     else io.write("  state:     present, but it doesn't load on this machine\n") end
     if set and exists(ffi_shim.default_path()) then

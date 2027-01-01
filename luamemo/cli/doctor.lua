@@ -8,8 +8,9 @@
 --
 -- Exit codes: 0 = OK / WARN, 1 = FAIL (truncation > 10%, DB error, settings, the embedder not
 -- answering one embedding of MEMO_EMBED_DIM's size — a service down, a model missing (memo model
--- install), a wrong dimension —, the GGUF runtime missing while the embedder is gguf_ffi, a language
--- model whose chat format luamemo can't write), 2 = unknown flag.
+-- install), a wrong dimension —, the GGUF runtime missing while the embedder is gguf_ffi, or not loading
+-- while the embedder or the language model runs on it, a language model whose chat format luamemo can't
+-- write), 2 = unknown flag.
 
 local M = {}
 
@@ -76,6 +77,11 @@ function M.run(argv)
     io.write(string.format("  language model: %s\n", model
         and (llm.basename(lm.config) .. (problem and "  (" .. problem .. ")" or ""))
         or "none (MEMO_GEN_MODEL unset)"))
+    local engine = model and llm.engine(lm.config)   -- (nil for a MEMO_GEN_BACKEND that is none: `problem` says so)
+    if engine then
+        io.write(string.format("    engine:       %s%s\n", engine == "nn" and "luamemo's own" or "the GGUF runtime (llama.cpp)",
+            llm.is_gguf(model) and ("  (MEMO_GEN_BACKEND=" .. llm.setting(lm.config, "gen_backend") .. ")") or ""))
+    end
     -- The chat format its prompts are written in (read from the model's template without loading its weights): with
     -- none it can write, every generative feature fails (FAIL below); an old runtime's guess is a WARN.
     local format_fail, format_warn, same_warn
@@ -153,15 +159,24 @@ function M.run(argv)
     local exit_code = 0
     -- The in-process GGUF embedder can't run without its runtime (the same message memo gguf status
     -- and the embedder's own error give).
-    local shim_why = lm.config.embedder_local == "gguf_ffi"
-        and require("luamemo.embedders.native.ffi_shim").missing(lm.config) or nil
+    local ffi_shim = require("luamemo.embedders.native.ffi_shim")
+    local gguf_embedder = lm.config.embedder_local == "gguf_ffi"
+    local shim_why = gguf_embedder and ffi_shim.missing(lm.config) or nil
+    -- Nor can the language model on llama.cpp (`problem` says so above when it is missing); both need one that loads. An
+    -- older one still works, but not for everything.
+    local runtime_warn
+    if not shim_why and (gguf_embedder or (engine == "llama" and not problem)) then
+        local loaded, lib = pcall(ffi_shim.load, lm.config)
+        if loaded then runtime_warn = ffi_shim.too_old(lib)
+        else shim_why = "the GGUF runtime doesn't load: " .. tostring(lib) end
+    end
     if shim_why then
         io.write("[FAIL] " .. shim_why .. "\n")
         exit_code = 1
     end
     -- One real embedding, as every search and write makes: the embedder answers, with MEMO_EMBED_DIM's size. (Not
-    -- when the GGUF runtime is missing: the embedder can't answer, and the line above says why.)
-    local embed_err = not shim_why and select(2, require("luamemo.embed").probe()) or nil
+    -- one on the GGUF runtime when that is missing or doesn't load: the line above says why.)
+    local embed_err = not (gguf_embedder and shim_why) and select(2, require("luamemo.embed").probe()) or nil
     if embed_err then
         io.write("[FAIL] the embedder doesn't answer: " .. tostring(embed_err) .. "\n")
         exit_code = 1
@@ -170,6 +185,7 @@ function M.run(argv)
         io.write("[FAIL] " .. format_fail .. "\n")
         exit_code = 1
     end
+    if runtime_warn then io.write("[WARN] " .. runtime_warn .. "\n") end
     if format_warn then io.write("[WARN] " .. format_warn .. "\n") end
     if same_warn then io.write("[WARN] " .. same_warn .. "\n") end
     for _, w in ipairs(rules_warn) do io.write("[WARN] " .. w .. "\n") end
@@ -178,7 +194,7 @@ function M.run(argv)
     local kept = backup.kept()
     for _, k in ipairs(kept) do io.write("[WARN] " .. backup.kept_text(k) .. "\n") end
     if #stats.warnings == 0 then
-        if exit_code == 0 and not format_warn and not same_warn and #rules_warn == 0 and #kept == 0 then
+        if exit_code == 0 and not runtime_warn and not format_warn and not same_warn and #rules_warn == 0 and #kept == 0 then
             io.write("[OK] No issues detected.\n")
         end
     else

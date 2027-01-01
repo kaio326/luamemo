@@ -67,6 +67,19 @@ function M.fix_utf8(s)
     return table.concat(out)
 end
 
+--- `s`, text somebody else wrote, as text safe to print (a terminal, an agent's tool result): a control character — an
+--- escape sequence's, a line break; U+0080 to U+009F are some too, U+009B begins a sequence by itself — becomes
+--- `instead` ("?"), a byte that is no character's U+FFFD (fix_utf8).
+function M.printable(s, instead)
+    instead = instead or "?"
+    return (M.fix_utf8(s):gsub("%c", instead):gsub("\194[\128-\159]", instead))
+end
+
+--- printable for a text of several lines: its line breaks ("\r\n" is one) and its tabs stay.
+function M.printable_text(s)
+    return (s:gsub("\r\n", "\n"):gsub("[^\n\t]+", function(line) return M.printable(line) end))
+end
+
 --- The same value: tables by their contents, key order aside. `skip`: a key of the outermost tables to leave out.
 function M.same_value(a, b, skip)
     if type(a) ~= "table" or type(b) ~= "table" then return a == b end

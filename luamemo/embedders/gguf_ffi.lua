@@ -23,7 +23,6 @@ ffi.cdef [[
     void * lmembed_load(const char * path, int n_ctx, int n_gpu_layers);
     int    lmembed_dim(void * handle);
     int    lmembed_embed(void * handle, const char * text, float * out, int max_dim);
-    int    lmembed_last_truncated(void * handle);
     void   lmembed_free(void * handle);
 ]]
 pcall(ffi.cdef, "void lmembed_set_threads(void * handle, int n, int n_batch);")   -- (a newer shim's; ffi_shim.set_threads checks)
@@ -72,7 +71,10 @@ function M.embed(text, cfg)
         local lib = ffishim.load(cfg)
         local h   = ensure_handle(cfg)
         local n   = lib.lmembed_embed(h, text or "", _outbuf, _dim)
-        if n < 0 then error(ffishim.stale(lib) and ("embed failed — " .. ffishim.STALE) or "embed failed") end
+        if n < 0 then   -- (what else an older shim can't do is no reason for a failure)
+            local too_old = ffishim.too_old(lib, "lmembed_last_truncated")
+            error("embed failed" .. (too_old and " — " .. too_old or ""))
+        end
         -- (looked at as bits before a value becomes a Lua number: a model whose weights are crafted NaNs gives NaNs
         -- that LuaJIT would read as values of other types — luamemo.native.floats)
         if floats.first_nonfinite(_bits, 0, _dim) then

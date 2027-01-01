@@ -24,7 +24,8 @@
 --     A text cut short never ends inside a character: the bytes of an unfinished one are left out of `text` (their
 --     tokens stay in `ids`, and on_token has seen them). Whether a cut answer is worth anything is the caller's to say.
 --   → nil, why: the prompt is empty, or does not fit the context — never cut to fit; or the tokenizer and the model's
---     weights do not hold the same number of tokens (a broken file, which llama.cpp refuses too).
+--     weights do not hold the same number of tokens (a broken file, which llama.cpp refuses too). Third, "context" when
+--     it is the one that does not fit.
 --   Bad arguments, and logits that are no numbers (a broken file), are errors.
 --
 --   generate.greedy(p, n) → the id of the first largest of n logits at p (a float *)
@@ -81,7 +82,7 @@ function M.run(m, tok, prompt, opts)
     local np = #ids
     if np == 0 then return nil, "generate: the prompt has no tokens" end
     if np > m.ctx then
-        return nil, ("generate: the prompt is %d tokens and the context holds %d"):format(np, m.ctx)
+        return nil, ("generate: the prompt is %d tokens and the context holds %d"):format(np, m.ctx), "context"
     end
 
     local out, pieces, n = {}, {}, 0

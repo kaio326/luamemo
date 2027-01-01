@@ -23,6 +23,7 @@ local gguf     = require("luamemo.summarizers.gguf")
 local DIM = 384
 
 local setup = H.setup
+H.clear_model_settings()
 
 -- a unit vector in the plane of coordinates (a, b), `deg` degrees from the first axis
 local function vec(a, b, deg)
