@@ -1104,7 +1104,8 @@ cmd_brief() {
     # SIGKILL it 2s later so no orphan lua process lingers after the hook.
     local runner=""
     command -v timeout >/dev/null 2>&1 && runner="timeout -k 2 ${MEMO_BRIEF_TIMEOUT:-5}"
-    local result; result=$(printf '%s' "$json" | $runner "$lua" -e \
+    # (MEMO__HOOKS_DIR: the brief says when Claude Code's copies of the hooks are behind the shipped ones)
+    local result; result=$(printf '%s' "$json" | MEMO__HOOKS_DIR="$(_memo_hooks_dir)" $runner "$lua" -e \
         "$_LUA_PATH_GUARD
 require('luamemo.cli.api').dispatch('brief')" \
         2>/dev/null) || true
@@ -2281,8 +2282,7 @@ _calibrate_mcp_phase() {
     echo "MCP client configuration"
     echo "========================"
     if ! _memo_server_path >/dev/null; then
-        echo "  WARNING: mcp/server.lua not found next to $self or in a LuaRocks tree —"
-        echo "  memo mcp can't start the server until luamemo is reinstalled (luarocks install luamemo)."
+        echo "  WARNING: memo mcp can't start the server: $(_memo_no_server)"
     fi
     if [[ "${dry_run:-false}" == true ]]; then
         echo "  [dry-run] No client config or setting written. The entry, for any client:"
@@ -2343,7 +2343,8 @@ cmd_agent() {
 }
 
 # The shipped hooks/ directory (beside mcp/ in a checkout and in a rock) | "" when not found.
-# memo agent and memo doctor both need it: doctor compares the installed copies with these.
+# memo agent copies the hooks from there; memo doctor and memo brief compare the copies with them (the brief runs in the
+# session-start hook, and this runs before its time limit starts: keep it quick).
 _memo_hooks_dir() {
     local srv
     if srv=$(_memo_server_path); then
@@ -2370,43 +2371,29 @@ _calibrate_agent_phase() {
 }
 
 # _memo_server_path → the absolute path of the mcp/server.lua that belongs with this
-# memo (exit 1 when none is found). In order:
-#   1. next to this script — a dev clone or the plugin (<root>/cli/memo → <root>/mcp);
+# memo (exit 1 when none is found). In order, from where memo's file really is (a link to it is followed):
+#   1. next to it — a dev clone or the plugin (<root>/cli/memo → <root>/mcp);
 #   2. the rock tree of the prefix memo is installed in (<prefix>/bin/memo →
-#      <prefix>/lib/luarocks/rocks-5.1/luamemo/<version>/mcp) — fast, no luarocks call;
-#   3. `luarocks show luamemo` — the prefix luarocks installed it in;
-#   4. the usual LuaRocks trees (~/.luarocks, /usr/local, /usr).
-# Among installed versions, the newest.
+#      <prefix>/lib/luarocks/rocks-5.1/luamemo/<version>/mcp);
+#   3. the usual LuaRocks trees (~/.luarocks, /usr/local, /usr).
+# Among installed versions, the newest. LuaRocks is never asked: it runs the config file (Lua code) of the project it is
+# started in, and this runs when a project is opened (memo mcp, the session-start hook).
 _memo_server_path() {
-    local script_dir; script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    local rel="$script_dir/../mcp/server.lua" srv="" lr prefix
-    if [[ -f "$rel" ]]; then
-        srv=$(cd "$script_dir/../mcp" && pwd)/server.lua
-        printf '%s' "$srv"; return 0
+    local prefix srv
+    if [[ -n "$_MEMO_ROOT" && -f "$_MEMO_ROOT/mcp/server.lua" ]]; then
+        printf '%s' "$_MEMO_ROOT/mcp/server.lua"; return 0
     fi
-    _memo_rock_server() {
-        [[ -d "$1/lib/luarocks" ]] || return 1
-        { find "$1/lib/luarocks" -maxdepth 8 -path "*/luamemo/*/mcp/server.lua" 2>/dev/null || true; } \
-            | sort -V | tail -1
-    }
-    srv=$(_memo_rock_server "$script_dir/..") || srv=""
-    if [[ -z "$srv" ]]; then
-        for lr in luarocks-5.1 luarocks; do
-            command -v "$lr" >/dev/null 2>&1 || continue
-            prefix=$("$lr" show luamemo 2>/dev/null | grep -i "installed in:" | head -1 \
-                | sed 's/.*[Ii]nstalled in:[[:space:]]*//')
-            [[ -n "$prefix" ]] && { srv=$(_memo_rock_server "$prefix") || srv=""; break; }
-        done
-    fi
-    if [[ -z "$srv" ]]; then
-        for prefix in "$HOME/.luarocks" /usr/local /usr; do
-            srv=$(_memo_rock_server "$prefix") || srv=""
-            [[ -n "$srv" ]] && break
-        done
-    fi
-    [[ -n "$srv" && -f "$srv" ]] || return 1
-    srv=$(cd "$(dirname -- "$srv")" && pwd)/server.lua
-    printf '%s' "$srv"
+    for prefix in ${_MEMO_ROOT:+"$_MEMO_ROOT"} "${HOME:-}/.luarocks" /usr/local /usr; do
+        srv=$(printf '%s\n' "$prefix"/lib/luarocks/rocks*/luamemo/*/mcp/server.lua | sort -V | tail -1)
+        [[ -f "$srv" ]] && { printf '%s' "$srv"; return 0; }   # (a pattern that matches nothing stays itself: no file)
+    done
+    return 1
+}
+# What to say when there is none (memo mcp, memo calibrate).
+_memo_no_server() {
+    echo "mcp/server.lua not found beside $_MEMO_SELF, in ~/.luarocks, /usr/local or /usr." \
+        "Run the memo in the bin/ of the LuaRocks tree luamemo is installed in (or a link to it, not a copy)," \
+        "or reinstall luamemo: luarocks install luamemo"
 }
 
 # memo's own absolute path, as invoked (a symlink stays a symlink: an upgrade that
@@ -2447,8 +2434,7 @@ EOF
     fi
     local lua; lua=$(find_lua) || _no_lua
     local server; server=$(_memo_server_path) || {
-        echo "memo mcp: mcp/server.lua not found next to $(_memo_self_path) or in a LuaRocks tree" \
-            "— reinstall luamemo (luarocks install luamemo)" >&2
+        echo "memo mcp: $(_memo_no_server)" >&2
         exit 1
     }
     # The settings are in the environment already (memo read the .luamemorc files):

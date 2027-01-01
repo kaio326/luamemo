@@ -918,7 +918,8 @@ Tools.memory_brief = {
     handler = function(args)
         ensure_setup()
         local scope = (args.scope ~= nil and args.scope ~= "") and args.scope or MEMO_SCOPE
-        return require("luamemo.brief").text(scope, { extra = client_notes() })
+        return require("luamemo.brief").text(scope, { extra = client_notes(),
+            hooks_dir = SERVER_DIR and (SERVER_DIR .. "/../hooks") })
     end,
 }
 

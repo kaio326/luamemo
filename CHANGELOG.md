@@ -124,6 +124,21 @@ when you choose that model and install it and, with `memo nn install`, the engin
 - **Changed: `memo search` leaves out tier 0, the raw session notes, as its help, the guide and `memory_search` have
   it.** `--tier-min 0` shows them.
 
+- **Added: the session brief says when an upgrade left Claude Code's hooks behind.** `memo agent install` copies the hook
+  scripts, and an upgrade of luamemo does not renew the copies, so a new hook (the one that asks before a command names a
+  luamemo database, for example) stayed off until somebody read `memo doctor`. The brief now names a hook that is new, or
+  whose copy is gone or older than the installed luamemo, and the command that installs it. It says nothing where the
+  hooks were never installed, or about a hook you took out of the settings yourself. `memo doctor` and `memo agent status`
+  name the script of a hook that is not wired, and no longer say of one that was never installed that "its copy is gone".
+
+- **Fixed (security): a project could run code of its own when `memo` was started through a link, or was a copied file.**
+  With `memo` a symbolic link to a checkout's or a rock's file, or a copy of that file elsewhere, `memo mcp`, `memo doctor`,
+  `memo agent` and `memo calibrate` asked LuaRocks where luamemo is installed, in the current folder, and LuaRocks runs the
+  config file (`.luarocks/config-5.x.lua`) of the project it is started in (reproduced: a command from a cloned project's
+  file ran). memo now follows the link to its own files and never starts LuaRocks. The `memo` LuaRocks installs and a
+  checkout's own `cli/memo`, started by their real path, were not affected. A `memo` copied out of a LuaRocks tree other
+  than `~/.luarocks`, `/usr/local` or `/usr` no longer finds that tree: link to `<tree>/bin/memo` instead (the message says so).
+
 - **Fixed: `memo backup NAME` with a plain file name always failed** ("the copy failed its check"); a path with a `/`
   worked. `-h` after another flag is refused, by `memo import` too: it is no file's name.
 

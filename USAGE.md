@@ -142,7 +142,7 @@ the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
 | `memo write` / `search` / `recent` / `get` / `update` | The memories, as the MCP tools do |
 | `memo delete ID` · `memo delete --scope S [--kind K] [--meta JSON] [--yes]` | Delete one (a `warning` in the answer when the observations made from it could not be removed), or preview a filter and delete it with `--yes` |
 | `memo context QUERY` | Search, current facts and the repository's rules that fit, in one block formatted for an agent |
-| `memo brief` | The session-start digest a hook injects (memories, code map, pending org decisions) |
+| `memo brief` | The session-start digest a hook injects (memories, code map, what waits for you: pending org decisions, a kept backup, hooks an upgrade left behind) |
 | `memo kg assert / query / invalidate / timeline` | The knowledge graph — recording facts is for people and their scripts; `memo search` and `memory_search` return the current ones ([KG.md](KG.md)) |
 | `memo promote` / `summarize` / `digest` / `consolidate` | Session promotion and maintenance |
 | `memo sense` / `memo learn SCOPE [--status / --rollback]` | Feedback signals; the learned reranker ([LEARNING.md](LEARNING.md)) |

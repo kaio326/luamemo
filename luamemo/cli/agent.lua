@@ -74,6 +74,8 @@ local function settings_path() return M.claude_home() .. "/settings.json" end
 local function claude_md_path() return M.claude_home() .. "/CLAUDE.md" end
 -- Where the hook copies live: a path that outlives the LuaRocks version that shipped them.
 function M.hooks_copy_dir() return require("luamemo.db").data_dir() .. "/hooks" end
+-- The copy of one script | the directory of all of them.
+local function copy_of(script) return M.hooks_copy_dir() .. "/claude" .. (script and "/" .. script or "") end
 
 -- Run a shell command → whether it exited 0, its output (stderr included). (popen's close() does not
 -- say, in Lua 5.1 / LuaJIT without 5.2 compatibility: the status is asked of the shell.)
@@ -117,12 +119,12 @@ local function memo_bin()
     return util.env("MEMO__BIN") or die("MEMO__BIN is not set — run it as `memo agent …`", 2)
 end
 
--- The directory holding the shipped scripts: <hooks>/claude.
-local function shipped_dir()
-    local h = util.env("MEMO__HOOKS_DIR")
+-- The directory holding the shipped scripts: <hooks>/claude. hooks_dir: where the caller knows hooks/ to be | nil.
+local function shipped_dir(hooks_dir)
+    local h = hooks_dir or util.env("MEMO__HOOKS_DIR")
     if h and util.exists(h .. "/claude/user_prompt.sh") then return h .. "/claude" end
-    -- (memo agent and memo doctor both pass it; this is only for a caller that does not: a checkout's memo has hooks/
-    -- two levels up from cli/memo)
+    -- (memo agent, memo doctor and memo brief pass it; this is only for a caller that does not: a checkout's memo has
+    -- hooks/ two levels up from cli/memo)
     local bin = util.env("MEMO__BIN")
     local beside = bin and bin:match("^(.*)/cli/[^/]+$")
     if beside and util.exists(beside .. "/hooks/claude/user_prompt.sh") then return beside .. "/hooks/claude" end
@@ -144,7 +146,7 @@ end
 
 -- Copy the scripts the install needs → how many were written (changed or new), the directory.
 local function copy_scripts(src, files, dry)
-    local dst = M.hooks_copy_dir() .. "/claude"
+    local dst = copy_of()
     local changed = 0
     if not dry then mkdir_p(dst) end
     for _, f in ipairs(files) do
@@ -163,7 +165,7 @@ local function copy_scripts(src, files, dry)
 end
 
 local function command_for(script, memo)
-    return ("MEMO_BIN=%s %s # %s"):format(sh(memo), sh(M.hooks_copy_dir() .. "/claude/" .. script), MARK)
+    return ("MEMO_BIN=%s %s # %s"):format(sh(memo), sh(copy_of(script)), MARK)
 end
 
 -- ── ~/.claude/settings.json (merged with jq: the file's key order stays) ────
@@ -203,12 +205,23 @@ local function read_settings()
     return text
 end
 
--- Is the luamemo plugin enabled (it ships the hooks itself)?
-local function plugin_enabled()
+-- What the settings hold of luamemo → is its plugin enabled (it ships the hooks itself)?, the commands of the hooks that
+-- are luamemo's (`ours`, the one definition above), one per line: "" when there are none, or no settings file that is JSON.
+-- Whether a hook is wired, and whether the transcript hooks were, are answered from these — not from the raw text:
+-- another tool's pre_compact.sh is not luamemo's.
+local JQ_STATE = JQ_DEFS .. [[
+([(if (.enabledPlugins | type) == "object" then .enabledPlugins else {} end) | to_entries[]
+    | select((.key | test("luamemo")) and .value == true)] | length),
+([(if (.hooks | type) == "object" then .hooks else {} end) | to_entries[] | .value | arrays | .[] | objects
+    | .hooks | arrays | .[] | select(ours) | .command] | join("\n"))
+]]
+local function settings_state()
     local path = settings_path()
-    if not util.exists(path) then return false end
-    local ok, out = jq_on(path, '[(.enabledPlugins // {}) | to_entries[] | select((.key | test("luamemo")) and .value == true)] | length', "-r")
-    return ok and (tonumber(out:match("%d+")) or 0) > 0
+    if not util.exists(path) then return false, "" end
+    local ok, out = jq_on(path, JQ_STATE, "-r")
+    if not ok then return false, "" end
+    local plugins, cmds = out:match("^(%d+)\n(.*)$")
+    return (tonumber(plugins) or 0) > 0, ((cmds or ""):gsub("%s+$", ""))
 end
 
 -- A SessionStart hook that injects the brief already exists in the project's own settings?
@@ -221,20 +234,6 @@ local function project_wires_brief(project)
         end
     end
     return false
-end
-
--- The commands of the hooks that are luamemo's (`ours`, the one definition above), one per line; "" when there are none
--- or no settings file. Whether a hook is wired, and whether the transcript hooks were, are answered from these — not
--- from the raw text: another tool's pre_compact.sh is not luamemo's.
-local JQ_OURS_COMMANDS = JQ_DEFS .. [[
-[(if (.hooks | type) == "object" then .hooks else {} end) | to_entries[] | .value | arrays | .[] | objects
-    | .hooks | arrays | .[] | select(ours) | .command] | join("\n")
-]]
-local function ours_commands()
-    local path = settings_path()
-    if not util.exists(path) then return "" end
-    local ok, out = jq_on(path, JQ_OURS_COMMANDS, "-r")
-    return ok and (out:gsub("%s+$", "")) or ""
 end
 
 -- Are the transcript hooks (PreCompact, PostToolUse) luamemo's in the settings (installed by an earlier run, or wired by
@@ -272,7 +271,7 @@ local function strip_settings(dry)
     local before = read_settings()
     if not before then return false end
     -- No luamemo hook in it: nothing to take out — and jq's re-serialising would only reformat the user's file.
-    if ours_commands() == "" then return false end
+    if select(2, settings_state()) == "" then return false end
     local ok, out = jq_on(settings_path(), JQ_UNINSTALL)
     if not ok then die("could not edit " .. settings_path() .. ": " .. out) end
     return write_settings(out, before, dry)
@@ -459,35 +458,83 @@ end
 
 -- ── checks (status, doctor) ─────────────────────────────────────────────────
 
+-- How the hooks in Claude Code's settings stand → { plugin = true } (the plugin ships them) | {
+--   hooks     the ones this install should have,
+--   unwired   those of them that are not in the settings: never installed, or taken out by a person,
+--   installed does any command run a copy `memo agent install` made?,
+--   stale     the copies in use that are gone or differ from the shipped scripts, as text: "user_prompt.sh (older than …)" }
+-- src: the shipped scripts' directory | nil (then a copy is only missed, not compared).
+local function hook_state(src)
+    local plugin, cmds = settings_state()
+    if plugin then return { plugin = true } end
+    local hooks, files = wanted(transcripts_wired(cmds))
+    -- Paths are compared without quotes and with the home directory written out: a command holds them as command_for
+    -- quotes them, or as a person typed them ("$HOME"/…, ~/…).
+    local function plain(s) return (s:gsub("['\"\\]", "")) end
+    local at_home = plain(home()):gsub("%%", "%%%%") .. "/"
+    local typed = (" " .. plain(cmds)):gsub("%$HOME/", at_home):gsub("%${HOME}/", at_home):gsub("([%s=])~/", "%1" .. at_home)
+    local st = { hooks = hooks, unwired = {}, installed = false, stale = {} }
+    local project = util.env("MEMO__PROJECT_DIR") or "."
+    local used = {}   -- script → does a command run its copy?
+    for _, h in ipairs(hooks) do
+        used[h.script] = typed:find(plain(copy_of(h.script)), 1, true) ~= nil
+        st.installed = st.installed or used[h.script]
+        if not cmds:find(h.script, 1, true) and not (h.event == "SessionStart" and project_wires_brief(project)) then
+            st.unwired[#st.unwired + 1] = h
+        end
+    end
+    -- A hook script whose copy no command runs is not stale: it is in `unwired`, or runs from a checkout. The files the
+    -- scripts source (_project.sh, _save.sh) are in no command: they are in use as soon as one copy is.
+    for _, f in ipairs(files) do
+        local in_use = used[f]
+        if in_use == nil then in_use = st.installed end
+        if in_use then
+            local copy = read(copy_of(f))
+            if not copy then st.stale[#st.stale + 1] = f .. " (its copy is gone)"
+            elseif src and copy ~= read(src .. "/" .. f) then st.stale[#st.stale + 1] = f .. " (older than the installed luamemo)" end
+        end
+    end
+    return st
+end
+
 local function check_hooks(add)
-    if plugin_enabled() then
+    local st = hook_state(shipped_dir())
+    if st.plugin then
         add("ok", "Claude Code: the luamemo plugin is enabled — it ships the hooks")
         return
     end
-    local cmds = ours_commands()
-    local hooks, files = wanted(transcripts_wired(cmds))
-    local project = util.env("MEMO__PROJECT_DIR") or "."
-    local missing, stale = {}, {}
-    for _, h in ipairs(hooks) do
-        local wired = cmds:find(h.script, 1, true) ~= nil
-        if not wired and not (h.event == "SessionStart" and project_wires_brief(project)) then
-            missing[#missing + 1] = h.event
-        end
-    end
-    local src = shipped_dir()
-    for _, f in ipairs(files) do
-        local copy = M.hooks_copy_dir() .. "/claude/" .. f
-        if not util.exists(copy) then stale[#stale + 1] = f .. " (its copy is gone)"
-        elseif src and read(copy) ~= read(src .. "/" .. f) then stale[#stale + 1] = f .. " (older than the installed luamemo)" end
-    end
-    if #missing == 0 and #stale == 0 then
+    if #st.unwired == 0 and #st.stale == 0 then
         local events = {}
-        for _, h in ipairs(hooks) do events[#events + 1] = h.event end
+        for _, h in ipairs(st.hooks) do events[#events + 1] = h.event end
         add("ok", "Claude Code hooks: " .. table.concat(events, ", ") .. " — wired in " .. settings_path())
         return
     end
-    if #missing > 0 then add("warn", "Claude Code hooks not wired: " .. table.concat(missing, ", ") .. " — run: memo agent install") end
-    if #stale > 0 then add("warn", "Claude Code hooks out of date: " .. table.concat(stale, ", ") .. " — run: memo agent install") end
+    if #st.unwired > 0 then
+        local names = {}
+        for _, h in ipairs(st.unwired) do names[#names + 1] = ("%s (%s)"):format(h.event, h.script) end
+        add("warn", "Claude Code hooks not wired: " .. table.concat(names, ", ") .. " — run: memo agent install")
+    end
+    if #st.stale > 0 then add("warn", "Claude Code hooks out of date: " .. table.concat(st.stale, ", ") .. " — run: memo agent install") end
+end
+
+--- What is behind in Claude Code's hooks, as one line for the session brief | nil: a hook luamemo ships now that
+--- `memo agent install` never copied here, or a copy in use that is gone or older than the shipped script. Silent where
+--- the hooks are not installed, or all were taken out, and about one a person took out (its copy is still there): doctor
+--- lists those. hooks_dir: the shipped hooks/ | nil (found as memo agent finds it).
+function M.upgrade_note(hooks_dir)
+    -- (a command that runs a copy holds this part of copy_of's path: no process is started for who has none, the plugin's
+    -- users among them)
+    if not (read(settings_path()) or ""):find("/hooks/claude", 1, true) then return nil end
+    local st = hook_state(shipped_dir(hooks_dir))
+    if not st.installed then return nil end   -- (the plugin ships its own)
+    local parts = {}
+    for _, h in ipairs(st.unwired) do
+        if not util.exists(copy_of(h.script)) then parts[#parts + 1] = h.script .. " (new, not installed)" end
+    end
+    for _, s in ipairs(st.stale) do parts[#parts + 1] = s end
+    if #parts == 0 then return nil end
+    return "hooks:  " .. table.concat(parts, ", ") .. ". Tell the user: memo agent install brings luamemo's Claude Code "
+        .. "hooks up to date; then restart Claude Code, or open /hooks once."
 end
 
 local function check_claude_md(add)
@@ -572,7 +619,7 @@ end
 
 -- Wire the hooks (or say why not) → prints
 local function wire_hooks(f, dry, memo, src, prefix)
-    local transcripts = (f["with-transcripts"] or (transcripts_wired(ours_commands()) and not f["no-transcripts"])) and true or false
+    local transcripts = (f["with-transcripts"] or (transcripts_wired(select(2, settings_state())) and not f["no-transcripts"])) and true or false
     local hooks, files = wanted(transcripts)
     local n, dst = copy_scripts(src, files, dry)
     say("%shook scripts: %s (%d new or updated of %d)", prefix, dst, n, #files)
@@ -602,8 +649,9 @@ local function install(argv)
     local dry = f["dry-run"] == true
     local prefix = dry and "[dry-run] " or ""
     local memo = memo_bin()
-    local src = shipped_dir() or die("the hook scripts were not found (MEMO__HOOKS_DIR) — reinstall luamemo", 1)
-    if plugin_enabled() then
+    local src = shipped_dir() or die("the hook scripts luamemo ships were not found. Run the memo in the bin/ of the LuaRocks tree "
+        .. "luamemo is installed in (or a link to it, not a copy), or reinstall luamemo: luarocks install luamemo", 1)
+    if (settings_state()) then
         say("%sThe luamemo plugin is enabled in Claude Code: it already ships the hooks, so only the notes below are done.", prefix)
     else
         wire_hooks(f, dry, memo, src, prefix)

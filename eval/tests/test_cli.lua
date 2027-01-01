@@ -780,6 +780,56 @@ check("from a project directory, through a symlink, with no LUA_PATH", code == 0
 os.execute(("rm -rf %q"):format(dir))
 end)
 
+-- LuaRocks runs the config file (Lua code) of the project it is started in, and memo starts when a project is opened:
+-- memo finds its own files (mcp/server.lua, hooks/) without it, also when it is a link, or a copy with none beside it.
+section("memo never starts LuaRocks", function()
+io.write("\n--- memo and LuaRocks ---\n")
+local dir = os.tmpname(); os.remove(dir)
+local home, proj, fake, calls = dir .. "/home", dir .. "/proj", dir .. "/fake", dir .. "/calls"
+os.execute(("mkdir -p %q %q %q %q/link %q/copy && ln -s %q %q/link/memo && cp %q %q/copy/memo"):format(home .. "/.claude", proj, fake, dir, dir,
+    REPO .. "/cli/memo", dir, REPO .. "/cli/memo", dir))
+for _, name in ipairs({ "luarocks", "luarocks-5.1" }) do
+    local f = assert(io.open(fake .. "/" .. name, "w")); f:write(("#!/bin/sh\necho \"$0 $*\" >> %s\n"):format(q(calls))); f:close()
+    os.execute(("chmod +x %q"):format(fake .. "/" .. name))
+end
+local function run(memo, words)
+    return (sh(("cd %q && env -i HOME=%q PATH=%q MEMO_LUA=%q MEMO_DB=%q MEMO_SCOPE=%s MEMO_EMBEDDER=hash MEMO_PROJECT=%q LUA_PATH=%q bash %q %s </dev/null 2>&1")
+        :format(proj, home, fake .. ":" .. H.sys_path(), LUA_ABS, dir .. "/x.db", SCOPE, proj, REPO .. "/?.lua;" .. REPO .. "/?/init.lua;;", memo, words)))
+end
+check("(the stand-in for LuaRocks records its calls)", sh(("PATH=%q:$PATH; luarocks x; cat %q; rm %q"):format(fake, calls, calls)):find("luarocks x", 1, true) ~= nil)
+for _, how in ipairs({ "link", "copy" }) do
+    for _, words in ipairs({ "brief", "mcp", "doctor", "agent status" }) do
+        run(dir .. "/" .. how .. "/memo", words)
+        check(("memo %s, memo being a %s"):format(words, how), not H.slurp(calls), H.slurp(calls))
+        os.remove(calls)
+    end
+end
+-- (files that can be told from those of a luamemo installed on this machine, which memo looks for last)
+local real = dir .. "/real"
+os.execute(("mkdir -p %q/cli %q/mcp && cp %q %q/cli/memo && cp -R %q %q/hooks && ln -sf %q/cli/memo %q/link/memo"):format(real, real,
+    REPO .. "/cli/memo", real, REPO .. "/hooks", real, real, dir))
+local hook = real .. "/hooks/claude/user_prompt.sh"
+H.write_file(hook, H.slurp(hook) .. "# this one\n")
+H.write_file(real .. "/mcp/server.lua", 'io.write("this server\\n")\n')
+local installed = run(dir .. "/link/memo", "agent install --no-notes")
+local copy = H.slurp(home .. "/.local/share/luamemo/hooks/claude/user_prompt.sh") or ""
+check("… and a link leads memo to the hooks beside its real file", copy:find("# this one", 1, true) ~= nil, installed)
+local served = run(dir .. "/link/memo", "mcp")
+check("… and to the MCP server there", served:find("this server", 1, true) ~= nil, served)
+-- a link to a copy with nothing beside it, and no luamemo in the usual places (this machine may have one: taken out of the copy)
+local alone = H.slurp(REPO .. "/cli/memo")
+local first, last = alone:find('"${HOME:-}/.luarocks" /usr/local /usr; do', 1, true)
+H.write_file(dir .. "/copy/memo", alone:sub(1, (first or 1) - 1) .. '"${HOME:-}/.luarocks"; do' .. alone:sub((last or 0) + 1))
+os.execute(("ln -sf %q/copy/memo %q/link/memo"):format(dir, dir))
+local target = sh(("readlink -f %q/copy/memo"):format(dir))
+local lost = run(dir .. "/link/memo", "mcp")
+check("memo mcp without its server names the file it looked beside, not the link, and says what helps", first ~= nil
+    and lost:find("not found beside " .. target .. ",", 1, true) ~= nil and lost:find("or a link to it, not a copy", 1, true) ~= nil, lost)
+lost = run(dir .. "/link/memo", "agent install --no-notes")
+check("… memo agent install says the same", lost:find("or a link to it, not a copy", 1, true) ~= nil, lost)
+os.execute(("rm -rf %q"):format(dir))
+end)
+
 section("capture hooks save through memo", function()
 io.write("\n--- capture hooks ---\n")
 local base = os.tmpname(); os.remove(base)

@@ -34,11 +34,14 @@ local function world(opts)
     if opts.claude ~= false then os.execute(("mkdir -p %q"):format(w.claude)) end
     w.settings, w.md = w.claude .. "/settings.json", w.claude .. "/CLAUDE.md"
     w.scope = "repo:agent" .. counter
-    function w.run(args)
-        return H.sh(("cd %q && env -i HOME=%q PATH=%q XDG_DATA_HOME=%q MEMO_DB=%q MEMO_SCOPE=%s MEMO_EMBEDDER=hash MEMO_PROJECT=%q "
-            .. "bash %q agent %s </dev/null"):format(w.proj, w.home, lua_dir .. ":" .. H.sys_path(), w.data, os.getenv("MEMO_DB"), w.scope,
-            w.proj, MEMO, args))
+    -- (the brief's own limit, 5 s, is too short here when the disk is busy: it then prints nothing)
+    w.env = ("env -i MEMO_BRIEF_TIMEOUT=60 HOME=%q PATH=%q XDG_DATA_HOME=%q MEMO_DB=%q MEMO_SCOPE=%s MEMO_EMBEDDER=hash MEMO_PROJECT=%q")
+        :format(w.home, lua_dir .. ":" .. H.sys_path(), w.data, os.getenv("MEMO_DB"), w.scope, w.proj)
+    -- bin: another memo than the checkout's; vars: more of the environment ("NAME=value …")
+    function w.memo(args, bin, vars)
+        return H.sh(("cd %q && %s %s bash %q %s </dev/null"):format(w.proj, w.env, vars or "", bin or MEMO, args))
     end
+    function w.run(args) return w.memo("agent " .. args) end
     function w.hooks() local d = json.decode(slurp(w.settings)); return d and d.hooks or {} end
     function w.commands(event)
         local out = {}
@@ -192,6 +195,126 @@ section("status, and the hooks as installed", function()
     check("the installed SessionStart command injects the project's brief", ctx:find("=== LUAMEMO ===", 1, true) ~= nil, out)
     local none = session(lw.dir)
     check("… and nothing in a directory without a .luamemorc", none == "", none)
+end)
+
+-- ---------------------------------------------------------------------------
+-- What an upgrade leaves behind: said in the session brief, by memo and by the MCP server in the same words.
+section("the session brief and the hooks' copies", function()
+    local w = world()
+    local copies = w.data .. "/luamemo/hooks/claude/"
+    -- The brief's line about hooks | nil: it has none | "no brief": there is no brief at all
+    local function hooks_line(text)
+        if not text:find("=== END ===", 1, true) then return "no brief" end
+        return (text:match("\n(hooks: [^\n]*)"))
+    end
+    local function briefs()
+        local server = H.mcp_session(w.env, { cwd = w.proj })
+        local text = server.text("memory_brief") or ""
+        server.close()
+        return hooks_line(w.memo("brief")), hooks_line(text)
+    end
+    local function silent(name)
+        local a, b = briefs()
+        check("brief: nothing about hooks " .. name, a == nil and b == nil, tostring(a) .. " | " .. tostring(b))
+    end
+    local function says(name, what)
+        local a, b = briefs()
+        check("brief: " .. name, (a or ""):find(what, 1, true) ~= nil and (a or ""):find("memo agent install", 1, true) ~= nil, tostring(a))
+        check("… by memory_brief in the same words", a == b, tostring(b))
+    end
+    -- the settings with every command changed by fn (nil: the hook is taken out)
+    local function rewire(fn)
+        local d = json.decode(slurp(w.settings))
+        for event, entries in pairs(d.hooks) do
+            local kept = {}
+            for _, e in ipairs(entries) do
+                e.hooks[1].command = fn(e.hooks[1].command)
+                if e.hooks[1].command then kept[#kept + 1] = e end
+            end
+            d.hooks[event] = kept
+        end
+        put(w.settings, json.encode(d))
+    end
+    local function no_guard(cmd) return not cmd:find("guard_live_db.sh", 1, true) and cmd or nil end
+    local function not_blamed(name)   -- status: nothing "is gone" or "out of date"
+        local st = w.run("status")
+        check("status " .. name, st:find("is gone", 1, true) == nil and st:find("out of date", 1, true) == nil, st)
+        return st
+    end
+
+    silent("where they were never installed")
+    local st = not_blamed("where they were never installed: no copy is called gone")
+    check("… every hook is not wired, each by its script", st:find("not wired: SessionStart (session_start.sh), UserPromptSubmit (user_prompt.sh), "
+        .. "PreToolUse (block_file_memory.sh), PreToolUse (guard_live_db.sh)", 1, true) ~= nil, st)
+    w.run("install --no-notes")
+    silent("that are current")
+
+    rewire(no_guard)
+    silent("when a person took one out of the settings (its copy is there)")
+    st = w.run("status")
+    check("… status lists it", st:find("not wired: PreToolUse (guard_live_db.sh)", 1, true) ~= nil, st)
+    os.remove(copies .. "guard_live_db.sh")   -- (an install from before the guard existed: not in the settings, no copy)
+    says("a hook newer than the last memo agent install is named, with the command", "guard_live_db.sh (new, not installed)")
+    not_blamed("of a hook that was never installed: not that its copy is gone")
+
+    -- (the project's own settings inject the brief: then the hook at session start is not missed)
+    os.execute(("mkdir -p %q"):format(w.proj .. "/.claude"))
+    local own = w.proj .. "/.claude/settings.local.json"
+    for _, project in ipairs({ "", '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"memo brief"}]}]}}' }) do
+        if project ~= "" then put(own, project) end
+        put(w.settings, '{"permissions":{"allow":["mcp__luamemo__memory_search"]}}')
+        silent("when a person took all of them out" .. (project ~= "" and ", in a project that injects the brief itself" or ""))
+        not_blamed("then: no copy is called gone")
+    end
+    os.remove(own)
+
+    w.run("install --no-notes")
+    put(copies .. "user_prompt.sh", "#!/bin/sh\n# older\n")
+    says("a copy older than the shipped script is named", "user_prompt.sh (older than the installed luamemo)")
+    -- a command may name the copy as a person types it
+    local wired = slurp(w.settings)
+    os.execute(("mkdir -p %q && ln -s %q %q"):format(w.home .. "/.local", w.data, w.home .. "/.local/share"))
+    w.env = w.env:gsub("XDG_DATA_HOME=%S+ ", "")   -- (the data directory is then under the home directory)
+    for _, form in ipairs({ "~/", "$HOME/", '"$HOME"/', "${HOME}/" }) do
+        put(w.settings, wired)
+        rewire(function(cmd) return "bash " .. form .. ".local/share/luamemo/hooks/claude/" .. cmd:match("([%w_]+%.sh)'? #") end)
+        local typed = w.run("status")
+        check("status: … also when the settings name it as " .. form .. "…", typed:find("user_prompt.sh (older than the installed luamemo)", 1, true) ~= nil
+            and typed:find("not wired", 1, true) == nil, typed)
+    end
+    says("… and the brief", "user_prompt.sh (older than the installed luamemo)")
+    -- (the command memo agent install wrote, its marker kept, with the directory alone in quotes)
+    rewire(function(cmd) return 'bash "$HOME/.local/share/luamemo/hooks/claude"/' .. cmd:match("([%w_]+%.sh)") .. " # luamemo-agent" end)
+    says("… also with the directory alone in quotes", "user_prompt.sh (older than the installed luamemo)")
+
+    os.execute(("rm -rf %q"):format(w.data .. "/luamemo/hooks"))
+    says("copies that are gone while the settings still run them are named", "guard_live_db.sh (its copy is gone)")
+    -- wired to a checkout's scripts by hand, without copies: nothing to compare
+    rewire(function(cmd) return "bash /src/luamemo/hooks/claude/" .. cmd:match("([%w_]+%.sh)") end)
+    silent("that run from a checkout")
+    st = not_blamed("of hooks that run from a checkout: no copy is called gone")
+    check("… and they are wired", st:find("[OK] Claude Code hooks", 1, true) ~= nil, st)
+    rewire(no_guard)
+    silent("that run from a checkout, one of them not wired: no copy is in use, so none is missing")
+
+    w.run("install --no-notes")
+    put(copies .. "user_prompt.sh", "#!/bin/sh\n# older\n")
+    local d = json.decode(slurp(w.settings)); d.enabledPlugins = { ["luamemo@luamemo"] = true }
+    put(w.settings, json.encode(d))
+    silent("when the plugin ships them")
+    put(w.settings, '{ "x": "/luamemo/hooks/claude/", not json')
+    silent("when the settings are not JSON (and there is a brief)")
+
+    -- the plugin alone, and a permission that names luamemo: nothing to look at, so no process at a session's start
+    put(w.settings, '{"enabledPlugins":{"luamemo@luamemo":true},"permissions":{"allow":["mcp__luamemo__memory_search"]}}')
+    H.setenv("CLAUDE_CONFIG_DIR", w.claude)
+    local agent = require("luamemo.cli.agent")
+    local plugin_only = H.processes(agent.upgrade_note, REPO .. "/hooks")
+    put(w.settings, wired)
+    local with_hooks = H.processes(agent.upgrade_note, REPO .. "/hooks")
+    H.unsetenv("CLAUDE_CONFIG_DIR")
+    check("the brief starts no process for a user of the plugin alone (and one, jq, for who has the hooks)",
+        plugin_only == 0 and with_hooks == 1, plugin_only .. " and " .. with_hooks)
 end)
 
 -- ---------------------------------------------------------------------------
@@ -408,10 +531,15 @@ section("transcript hooks: whose they are decides whether they stay; uninstall a
     os.execute(("mkdir -p %q && cp %q %q/memo && ln -s %q %q/mcp && ln -s %q %q/hooks"):format(prefix .. "/bin", MEMO, prefix .. "/bin",
         REPO .. "/mcp", prefix, REPO .. "/hooks", prefix))
     -- (LUA_PATH: luamemo's modules come from this checkout — a machine with no rock installed, like CI, has them nowhere else)
-    local doctor = H.sh(("cd %q && env -i HOME=%q PATH=%q LUA_PATH=%q XDG_DATA_HOME=%q MEMO_DB=%q MEMO_SCOPE=%s MEMO_EMBEDDER=hash MEMO_PROJECT=%q bash %q doctor </dev/null")
-        :format(w6.proj, w6.home, lua_dir .. ":" .. H.sys_path(), REPO .. "/?.lua;" .. REPO .. "/?/init.lua;;", w6.data, os.getenv("MEMO_DB"), w6.scope, w6.proj, prefix .. "/bin/memo"))
+    local function installed_memo(command)
+        return w6.memo(command, prefix .. "/bin/memo", ("LUA_PATH=%q"):format(REPO .. "/?.lua;" .. REPO .. "/?/init.lua;;"))
+    end
+    local doctor = installed_memo("doctor")
     check("memo doctor (an installed layout) warns about a hook copy older than the installed luamemo",
         doctor:find("Claude Code hooks out of date", 1, true) ~= nil and doctor:find("user_prompt.sh", 1, true) ~= nil, doctor)
+    local brief = installed_memo("brief")
+    check("… and memo brief, which the session hook runs, says it there too",
+        brief:find("user_prompt.sh (older than the installed luamemo)", 1, true) ~= nil, brief)
 end)
 
 -- ---------------------------------------------------------------------------
@@ -442,8 +570,7 @@ section("calibrate and doctor know about it", function()
     local agent_help = w.run("--help")
     check("memo agent --help lists install, uninstall, status and import-notes", agent_help:find("install", 1, true) ~= nil
         and agent_help:find("uninstall", 1, true) ~= nil and agent_help:find("import-notes", 1, true) ~= nil, agent_help)
-    local doctor = H.sh(("cd %q && env -i HOME=%q PATH=%q XDG_DATA_HOME=%q MEMO_DB=%q MEMO_SCOPE=%s MEMO_EMBEDDER=hash MEMO_PROJECT=%q bash %q doctor </dev/null")
-        :format(w.proj, w.home, lua_dir .. ":" .. H.sys_path(), w.data, os.getenv("MEMO_DB"), w.scope, w.proj, MEMO))
+    local doctor = w.memo("doctor")
     check("memo doctor reports the Claude Code integration (hooks not wired yet)", doctor:find("Claude Code hooks not wired", 1, true) ~= nil, doctor)
 end)
 

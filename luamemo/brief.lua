@@ -2,7 +2,7 @@
 -- The session brief: a tiny, no-query digest (~5 lines) for the start of a session —
 -- what memory and what codebase map exist for the project, which tools to reach for,
 -- and what waits for the user (org pairing, proposals, a backup kept after the database
--- lost more than half its memories). `memo brief` prints it for the
+-- lost more than half its memories, Claude Code hooks an upgrade left behind). `memo brief` prints it for the
 -- SessionStart hooks; the MCP tool memory_brief returns it to clients without hooks.
 -- Fail-soft: on any error it still returns a minimal block rather than throwing.
 
@@ -25,6 +25,7 @@ end
 
 --- The brief's text for `scope` (nil: no memory summary, the line says how to get one).
 --- opts.extra: more lines, before the end marker (the MCP server's client warnings).
+--- opts.hooks_dir: the hooks/ luamemo ships (the MCP server knows it; `memo brief` passes it as MEMO__HOOKS_DIR).
 function M.text(scope, opts)
     opts = opts or {}
     scope = (type(scope) == "string" and scope ~= "") and scope or nil
@@ -132,6 +133,11 @@ function M.text(scope, opts)
             lines[#lines + 1] = "debug: " .. tostring(dberr)
         end
     end
+
+    -- Claude Code's hooks are copies, and an upgrade of luamemo does not renew them: a new one (a guard, say) would stay
+    -- off without a word until somebody ran memo doctor.
+    local okh, hooks = pcall(function() return require("luamemo.cli.agent").upgrade_note(opts.hooks_dir) end)
+    if okh and hooks then lines[#lines + 1] = hooks end
 
     for _, l in ipairs(opts.extra or {}) do lines[#lines + 1] = l end
     lines[#lines + 1] = "=== END ==="

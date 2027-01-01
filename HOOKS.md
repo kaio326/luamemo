@@ -29,21 +29,28 @@ already on. Without it, **`memo calibrate` sets everything up** (its last phase;
 - `--with-transcripts` also wires the two capture hooks below; they stay wired on later
   runs until `memo agent install --no-transcripts` (capture hooks you wired by hand to a
   checkout's `hooks/claude/` scripts are recognised and moved to the installed copies).
-  `memo agent status` shows what is installed or stale (`memo doctor` too); `memo agent
-  uninstall` removes the hooks, the block and the script copies — not the imported
-  memories, the backup, the archive or the `MEMORY.md` pointer (to get Claude Code's
-  file memory back, move the archived notes back and delete that `MEMORY.md`). Without
-  `~/.claude` (no Claude Code) it does nothing. The guard also honours
-  `$CLAUDE_CONFIG_DIR`.
+
+**After an upgrade of luamemo, run `memo agent install` again**: the copied scripts are
+not renewed by themselves. The session brief says so when a hook is new, or its copy is
+gone or older than the installed luamemo. It says nothing about a hook you took out of the
+settings yourself, but `memo agent install` puts every hook back: take that one out again
+afterwards.
+
+`memo agent status` shows everything that is installed, missing or stale (`memo doctor`
+too). `memo agent uninstall` removes the hooks, the block and the script copies — not the
+imported memories, the backup, the archive or the `MEMORY.md` pointer (to get Claude
+Code's file memory back, move the archived notes back and delete that `MEMORY.md`).
+Without `~/.claude` (no Claude Code) `memo agent install` does nothing. The guard also
+honours `$CLAUDE_CONFIG_DIR`.
 
 ### The hooks
 
 - **SessionStart** (`hooks/claude/session_start.sh`; the plugin's `hooks/hooks.json` and
   `memo agent install` both run it): injects `memo brief` — how many memories, whether a
-  code map exists, what waits for the org admin — so the agent knows what it can draw on
-  without being asked. (Clients without hooks get the same text from the `memory_brief`
-  tool; the server's instructions tell the agent to call it when the brief isn't in its
-  context already.)
+  code map exists, what waits for the org admin, whether these hooks are behind the
+  installed luamemo — so the agent knows what it can draw on without being asked.
+  (Clients without hooks get the same text from the `memory_brief` tool; the server's
+  instructions tell the agent to call it when the brief isn't in its context already.)
 - **UserPromptSubmit** (`hooks/claude/user_prompt.sh`): sends what you type — with the
   assistant's last message, for context — to `memo sense` in the background, so a
   correction, a praise or a standing rule ("always …", "from now on …") reaches memory

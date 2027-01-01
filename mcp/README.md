@@ -112,7 +112,7 @@ memory's id, scope, kind, title and tier, not the text the agent just sent, and 
 
 | Tool | Parameters | Notes |
 |---|---|---|
-| `memory_brief` | `scope` | The session brief, as text: the scope and its latest memories, the codebase map, what waits for the user (org pairing, proposals, a backup kept after the database lost more than half its memories) — what the session-start hook injects. Call it at the start when the brief isn't in context |
+| `memory_brief` | `scope` | The session brief, as text: the scope and its latest memories, the codebase map, what waits for the user (org pairing, proposals, a backup kept after the database lost more than half its memories, Claude Code hooks an upgrade left behind) — what the session-start hook injects. Call it at the start when the brief isn't in context |
 | `memory_search` | `query`; `scope` or `scopes` (a list, searched together); `kind`, `limit`, `since`, `until` (ISO 8601 or Unix seconds), `tier_min` (default 1 — hides ephemeral tier 0), `tier_max`, `metadata_filter` (`{"key": value}`), `min_score`, `rerank` (true / false), `hybrid_weights` (`{"vector": …, "fts": …}`; a weight left out comes from `MEMO_HYBRID_WEIGHTS`, else the embedder's default), `project` (narrows an `org:` scope to one project), `ignore_decay`, `verbose` | Hybrid vector + full-text search, ranked by relevance and age; importance breaks near-ties and a relevant core memory (e.g. an org directive) comes first, unless a reranker reorders. Compact rows (id, title, body, kind, scope, tier, created_at, score; tags / metadata when set). The result also carries `facts`: the knowledge-graph facts the query is about — current value, since when, the previous value ([KG.md](../KG.md)). And `rules`, when any fits: at most two of the repository's rules (`file`, `section`, `text`, and `about`: the files or tasks one is for, when it is not for everything), without those the client's own program has loaded, told by the name it gives itself ([USAGE](../USAGE.md#the-repositorys-rules)) |
 | `memory_write` | `title`, `body`, `scope`, `kind`, `tags`, `metadata`, `importance` (0–10, default 1), `decay_rate` (per day), `tier` (0–3), `dedup_strategy` (`update` merges a near-duplicate, `skip`, `append`), `created_at`, `verbose` — or `items`: up to 100 memories, each answered on its own | Answers with the memory's id, scope, kind, title and tier (`verbose`: the whole row). `metadata` may have at most 16 objects and lists in one another |
 | `memory_recent` | `scope`, `kind`, `limit`, `offset`, `tier_min` (default 1 — hides ephemeral tier 0), `verbose` | The newest first, compact rows as search's |
@@ -186,8 +186,10 @@ MCP log shows it — VS Code: **MCP: List Servers → Show Output**; Claude Desk
 - **The tools don't appear** — the client can't start `memo`: GUI apps often don't
   see your shell's `PATH` (macOS especially); use the full path
   (`memo mcp --print-config` prints it).
-- **"memo mcp: mcp/server.lua not found"** — the rock is incomplete or moved:
-  reinstall it (`luarocks install luamemo`).
+- **"memo mcp: mcp/server.lua not found"** — the `memo` the message names is a copy,
+  taken out of a LuaRocks tree other than `~/.luarocks`, `/usr/local` or `/usr`: use
+  `<tree>/bin/memo`, or a link to it. Or the rock is incomplete: reinstall it
+  (`luarocks install luamemo`).
 - **A library message** (`libsqlite3` / `libsodium` not found or too old, or
   "luamemo runs on LuaJIT") — install the package it names, or point
   `MEMO_LIB_SQLITE3` / `MEMO_LIB_SODIUM` at a copy. `memo ping` shows what it loads.
