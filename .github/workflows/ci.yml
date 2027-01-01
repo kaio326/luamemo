@@ -219,19 +219,23 @@ jobs:
           echo "LUA_PATH=$LUA_PATH" >> "$GITHUB_ENV"
           echo "LUA_CPATH=$LUA_CPATH" >> "$GITHUB_ENV"
 
-      - name: llama.cpp release
+      - name: llama.cpp release, and this CPU
         id: llama
-        run: echo "tag=$(bash eval/release/source_build.sh --tag)" >> "$GITHUB_OUTPUT"
+        run: |
+          tag=$(bash eval/release/source_build.sh --tag)
+          cpu=$(bash eval/release/source_build.sh --cpu)
+          echo "build=$tag-cpu$cpu" >> "$GITHUB_OUTPUT"
 
       # The first run builds llama.cpp (several minutes); it is saved as soon as it is built, so a
-      # failing check below doesn't throw the build away. Later runs reuse it.
+      # failing check below doesn't throw the build away. Later runs on such a CPU reuse it: the build is
+      # for the CPU it was made on, and the runners are not all alike.
       # (the key holds the script too: it has the cmake recipe, and a change to it must rebuild)
       - name: Restore llama.cpp
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0 (pinned by commit; Node 24)
         with:
           path: ${{ runner.temp }}/llama.cpp
-          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.tag }}-${{ hashFiles('eval/release/source_build.sh') }}
+          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.build }}-${{ hashFiles('eval/release/source_build.sh') }}
 
       - name: Build llama.cpp
         run: bash eval/release/source_build.sh --llama-only "$RUNNER_TEMP/llama.cpp"
@@ -241,7 +245,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0 (pinned by commit; Node 24)
         with:
           path: ${{ runner.temp }}/llama.cpp
-          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.tag }}-${{ hashFiles('eval/release/source_build.sh') }}
+          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.build }}-${{ hashFiles('eval/release/source_build.sh') }}
 
       - name: Build the shim from source
         run: bash eval/release/source_build.sh "$RUNNER_TEMP/llama.cpp"
@@ -294,17 +298,20 @@ jobs:
           if [ "$(uname -s)" = Linux ]; then lscpu | grep -E '^(Model name|CPU\(s\)|Flags):' || true
           else sysctl -n machdep.cpu.brand_string hw.ncpu; fi
 
-      - name: llama.cpp release
+      - name: llama.cpp release, and this CPU
         id: llama
-        run: echo "tag=$(bash eval/release/source_build.sh --tag)" >> "$GITHUB_OUTPUT"
+        run: |
+          tag=$(bash eval/release/source_build.sh --tag)
+          cpu=$(bash eval/release/source_build.sh --cpu)
+          echo "build=$tag-cpu$cpu" >> "$GITHUB_OUTPUT"
 
-      # (the same cache as the source-build job's, where the runner is the same)
+      # (the same cache as the source-build job's, where the runner and its CPU are the same)
       - name: Restore llama.cpp
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0 (pinned by commit; Node 24)
         with:
           path: ${{ runner.temp }}/llama.cpp
-          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.tag }}-${{ hashFiles('eval/release/source_build.sh') }}
+          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.build }}-${{ hashFiles('eval/release/source_build.sh') }}
 
       - name: Build llama.cpp
         run: bash eval/release/source_build.sh --llama-only "$RUNNER_TEMP/llama.cpp"
@@ -314,7 +321,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0 (pinned by commit; Node 24)
         with:
           path: ${{ runner.temp }}/llama.cpp
-          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.tag }}-${{ hashFiles('eval/release/source_build.sh') }}
+          key: llama-${{ matrix.os }}-${{ steps.llama.outputs.build }}-${{ hashFiles('eval/release/source_build.sh') }}
 
       - name: Build llama_ref and the engine's kernels
         run: |

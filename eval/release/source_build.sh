@@ -8,6 +8,9 @@
 #   bash eval/release/source_build.sh ~/llama.cpp      reuses a llama.cpp that is built already
 #   bash eval/release/source_build.sh --llama-only DIR only builds llama.cpp there (CI caches it before the checks)
 #   bash eval/release/source_build.sh --tag            prints the llama.cpp tag (M.LLAMA_TAG) and exits
+#   bash eval/release/source_build.sh --cpu            prints a number for what this CPU can run, and exits: llama.cpp is
+#                                                      built for the CPU it is built on, so a copy kept from another
+#                                                      one may end in SIGILL (CI run 53194777988)
 #
 # Nothing on this machine is read or changed: the shim goes to a temporary HOME. The one model it
 # runs is the engine fixture's tiny one (long_prompt.lua): the stand-in shim (smoke.sh,
@@ -20,6 +23,12 @@ LUAJIT="${LUAJIT:-luajit}"
 TAG=$(sed -n 's/^M\.LLAMA_TAG = "\(.*\)"$/\1/p' "$REPO/luamemo/embedders/native/bundle.lua")
 [[ -n "$TAG" ]] || { echo "source_build: no M.LLAMA_TAG in luamemo/embedders/native/bundle.lua" >&2; exit 1; }
 if [[ "${1:-}" == "--tag" ]]; then echo "$TAG"; exit 0; fi
+if [[ "${1:-}" == "--cpu" ]]; then   # (Linux: x86's flags, arm64's Features; macOS has no /proc)
+    cpu=$(grep -m1 -E '^(flags|Features)[[:space:]]*:' /proc/cpuinfo 2>/dev/null || sysctl -n machdep.cpu.brand_string 2>/dev/null)
+    [[ -n "$cpu" ]] || { echo "source_build: this CPU does not say what it can run" >&2; exit 1; }
+    cksum <<<"$cpu" | cut -d' ' -f1
+    exit 0
+fi
 LLAMA_ONLY=0
 if [[ "${1:-}" == "--llama-only" ]]; then LLAMA_ONLY=1; shift; fi
 LLAMA_DIR="${1:-${TMPDIR:-/tmp}/luamemo-llama-$TAG}"
