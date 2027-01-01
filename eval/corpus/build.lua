@@ -9,7 +9,7 @@
 --   * the code of each source project goes through `memo index ingest`'s code
 --     (luamemo.index.ingest → symbol / file / dependency rows, requires / required_by facts)
 --     into codeindex:<project>; huge trees are sampled with a seeded order;
---   * its documents, instruction files, decision comments and git history go through
+--   * its documents, decision comments and git history go through
 --     `memo calibrate`'s scan (luamemo.cli.calibrate.scan) into repo:<project>;
 --   * the agent-written memories are the owner's real notes (eval/corpus/notes.lua);
 --   * every row is embedded with the configuration given (the owner's: EmbeddingGemma 2,

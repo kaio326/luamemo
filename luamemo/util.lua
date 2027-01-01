@@ -79,7 +79,21 @@ end
 --- Returns "" for non-string input.
 function M.trim(s)
     if type(s) ~= "string" then return "" end
-    return (s:gsub("^%s*(.-)%s*$", "%1"))
+    local from, to = s:find("%S"), #s
+    if not from then return "" end
+    -- (from the end, one by one: "(.-)%s*$" goes over every run of blanks in the text again and again, its length squared)
+    while s:find("^%s", to) do to = to - 1 end
+    return s:sub(from, to)
+end
+
+--- "1 file", "2 files".
+function M.count_text(n, what) return ("%d %s%s"):format(n, what, n == 1 and "" or "s") end
+
+--- What `path` is called below the directory `dir`, without a "/" in front | nil: it is not below it (nor `dir` itself).
+--- By their text: both absolute, and resolved first where a link matters.
+function M.below(dir, path)
+    local under = dir == "/" and "/" or dir .. "/"
+    if #path > #under and path:sub(1, #under) == under then return path:sub(#under + 1) end
 end
 
 -- ---------------------------------------------------------------------------
@@ -106,6 +120,8 @@ end
 
 --- Current time in integer microseconds since the epoch (UTC).
 function M.now_us() return _now_us() end
+--- The same in seconds: for waits and deadlines.
+function M.now_s() return M.now_us() / 1e6 end
 
 --- A day, in seconds and in those microseconds.
 M.DAY_S  = 86400
@@ -192,12 +208,16 @@ function M.iso_to_us(v)
     return us
 end
 
---- Read a file → its contents | nil, why (io.open's reason) when it cannot be opened.
-function M.read_file(path)
+--- Read a file → its contents | nil, why: it cannot be opened (io.open's reason) or read (a directory), or it is larger
+--- than `max` bytes (nil: no limit), of which no more than that is read.
+function M.read_file(path, max)
     local f, err = io.open(path, "r")
     if not f then return nil, err end
-    local c = f:read("*a")
+    local c, rerr = f:read(max and max + 1 or "*a")
     f:close()
+    if not max then return c, rerr end
+    if not c then return not rerr and "" or nil, rerr end   -- (a number of bytes: nil at the end of an empty file)
+    if #c > max then return nil, "larger than " .. max .. " bytes" end
     return c
 end
 

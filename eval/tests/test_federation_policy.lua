@@ -52,7 +52,8 @@ check("solo: org: scope is not a replica", not policy.replica("org:acme"))
 check("solo: org: scope is not protected", not policy.protected("org:acme"))
 check("solo: insert into org: allowed", policy.check_insert("org:acme") == true)
 check("solo: tier 3 not capped", policy.cap_tier("org:acme", 3) == 3)
-check("solo: no maintenance exclusion", policy.maintenance_exclusion_sql() == nil)
+local NO_RULES = "scope NOT GLOB 'rules:*'"   -- what every role leaves alone: the rules of a repository are its files'
+check("solo: maintenance excludes a repository's rules, nothing else", policy.maintenance_exclusion_sql() == NO_RULES)
 
 policy.configure({ role = "org", org_name = "acme" })
 check("org: org: scope is protected", policy.protected("org:acme"))
@@ -67,8 +68,9 @@ check("org: feedback can't touch a directive", not policy.feedback_may_mutate("o
 check("org: feedback can touch a tier-1 org row", policy.feedback_may_mutate("org:acme", 1))
 check("org: maintenance excludes directives + approved org knowledge (decay never deletes it)",
     policy.maintenance_exclusion_sql()
-        == "NOT (scope GLOB 'org:*' AND (tier = 3 OR json_type(metadata, '$.lm_org_knowledge') IS NOT NULL))")
-check("org: directive capability lifts the exclusion", policy.maintenance_exclusion_sql(DIRECTIVE) == nil)
+        == NO_RULES .. " AND NOT (scope GLOB 'org:*' AND (tier = 3 OR json_type(metadata, '$.lm_org_knowledge') IS NOT NULL))")
+check("org: directive capability lifts the org's exclusion, not the rules'",
+    policy.maintenance_exclusion_sql(DIRECTIVE) == NO_RULES)
 
 policy.configure({ org_url = "https://org.example" })   -- dev
 check("dev: org: scope is a replica", policy.replica("org:acme"))
@@ -77,8 +79,21 @@ check("dev: insert into replica with capability", policy.check_insert("org:acme"
 check("dev: replica row immutable", policy.check_mutation("org:acme", 1) == nil)
 check("dev: personal scope untouched", policy.check_insert("repo:x") == true)
 check("dev: feedback can't touch a replica row", not policy.feedback_may_mutate("org:acme", 1))
-check("dev: maintenance excludes the replica", policy.maintenance_exclusion_sql() == "scope NOT GLOB 'org:*'")
+check("dev: maintenance excludes the replica", policy.maintenance_exclusion_sql() == NO_RULES .. " AND scope NOT GLOB 'org:*'")
 check("dev: the directive capability does NOT open a replica", policy.check_insert("org:acme", DIRECTIVE) == nil)
+
+-- A repository's rules (luamemo.rules_sync): closed in every role, to everything but their own capability.
+local RULES = policy.capability("rules")
+for _, cfg in ipairs({ {}, { role = "org", org_name = "acme" }, { org_url = "https://org.example" } }) do
+    local role = policy.configure(cfg)
+    check(role .. ": a rules: scope is written with the rules capability only", policy.check_insert("rules:x", RULES) == true
+        and policy.check_insert("rules:x") == nil and policy.check_insert("rules:x", REPLICA) == nil
+        and policy.check_insert("rules:x", DIRECTIVE) == nil)
+    check(role .. ": … and its rows are changed with it only", policy.check_mutation("rules:x", 3, RULES) == true
+        and policy.check_mutation("rules:x", 3) == nil)
+    check(role .. ": feedback can't touch them", not policy.feedback_may_mutate("rules:x", 3))
+end
+check("dev: the rules capability opens no replica", policy.check_insert("org:acme", RULES) == nil)
 
 -- Capabilities are compared by identity: nothing reconstructable counts.
 local json = require("luamemo.json")

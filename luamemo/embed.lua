@@ -94,7 +94,7 @@ end
 local function http_embed(text, wait_fn, deadline)
     local timeout_ms = cfg.embed_timeout_ms or DEFAULT_EMBED_TIMEOUT_MS
     if deadline then
-        timeout_ms = math.min(timeout_ms, math.ceil((deadline - util.now_us() / 1e6) * 1000))
+        timeout_ms = math.min(timeout_ms, math.ceil((deadline - util.now_s()) * 1000))
         if timeout_ms <= 0 then return nil, "embed: out of time" end
     end
     local req_body, body_err = impl.build_request(text, cfg)

@@ -35,16 +35,7 @@ local function project(name, files)
 end
 local function put(rel, text) H.put(root, rel, text) end
 
--- fn's results, and the texts it embedded.
-local function embedding(fn, ...)
-    local texts, real = {}, embed.embed
-    local args = { ... }
-    local res, err = H.with(embed, "embed", function(text, ...)
-        texts[#texts + 1] = text
-        return real(text, ...)
-    end, function() return fn(unpack(args)) end)
-    return texts, res, err
-end
+local embedding = H.embedding
 local function update() return index.update(root, { scope = SCOPE }) end
 
 -- A scope's rows and facts as sorted lines, without what differs between two maps of one tree: ids, times, stamps, and the

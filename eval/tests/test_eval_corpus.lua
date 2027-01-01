@@ -194,6 +194,16 @@ section("calibrate.scan and index.ingest keep their command-line behaviour", fun
     local rows = require("luamemo.cli.calibrate").scan(SRC .. "/alpha", "repo:alpha", { no_git = true })
     check("calibrate.scan returns the rows memo calibrate writes (and touches nothing: no .luamemorc created)",
         #rows >= 3 and not util.exists(SRC .. "/alpha/.luamemorc") and not util.exists(SRC .. "/alpha/.gitignore"))
+    -- A README's sections: every heading level begins one, under its own words; a "#" line in fenced code begins none
+    -- (each comment of a shell example made a memory of its own, called after the comment).
+    local text = "these words are here to make this section long enough to be worth a memory of its own"
+    local docs = tmp .. "/docs"
+    H.put(docs, "README.md", ("%s\n# Tool\n%s\n## Install ##\n%s\n```bash\n# Debian\napt install %s\n```\n#### By hand\n%s\n"):format(
+        text, text, text, text, text))
+    local titles = {}
+    for i, r in ipairs(require("luamemo.cli.calibrate").scan(docs, "repo:docs", { no_git = true, no_comments = true })) do titles[i] = r.title end
+    check("a README's sections by their headings, code left whole",
+        table.concat(titles, "; ") == "README: README; README: Tool; README: Install; README: By hand", table.concat(titles, "; "))
     -- A young repository (2 commits): calibrate used to ask git for HEAD~200..HEAD — an error
     -- below 200 commits, dropped — and never scanned its history at all.
     local repo = tmp .. "/young"

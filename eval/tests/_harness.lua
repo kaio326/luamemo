@@ -60,6 +60,25 @@ function H.with(tbl, key, stub, fn, ...)
     return unpacked(res)
 end
 
+--- Run fn(...) and note every text luamemo has embedded for it → the texts, fn's results.
+function H.embedding(fn, ...)
+    local embed, texts = require("luamemo.embed"), {}
+    local real = embed.embed
+    local res = packed(true, H.with(embed, "embed", function(text, ...)
+        texts[#texts + 1] = text
+        return real(text, ...)
+    end, fn, ...))
+    return texts, unpack(res, 1, res.n)
+end
+
+--- Run fn(...) and count the processes it starts (io.popen, os.execute) → how many, fn's results.
+function H.processes(fn, ...)
+    local n = 0
+    local function counted(real) return function(...) n = n + 1; return real(...) end end
+    local res = packed(true, H.with(io, "popen", counted(io.popen), H.with, os, "execute", counted(os.execute), fn, ...))
+    return n, unpack(res, 1, res.n)
+end
+
 --- Run fn(...) with tbl[key] (a function of luamemo.db taking the SQL first: run, first, value, query …) replaced so that
 --- a statement containing `fragment` (plain text; "" is every statement) goes to `handler(real, sql, ...)` — what it
 --- returns is the statement's result: `nil, "why"` to make it fail, `real(sql, ...)` after a side effect to count it or
@@ -845,7 +864,7 @@ end
 --- call → the tool's decoded result, or { error = text }; text → its text as sent (the index_* tools answer in prose),
 --- or nil, error; close → the server's stderr.
 --- opts.cwd: where it starts; opts.cmd: the command that starts it (shell words; default
---- luajit mcp/server.lua) — e.g. `memo mcp`.
+--- luajit mcp/server.lua) — e.g. `memo mcp`; opts.client: the name it calls itself.
 function H.mcp_session(env, opts)
     opts = opts or {}
     local json = require("luamemo.json")
@@ -870,7 +889,7 @@ function H.mcp_session(env, opts)
         end
         error("mcp_session: no answer to request " .. id .. " — stderr: " .. (H.slurp(errf) or ""))
     end
-    send("initialize", {})
+    send("initialize", { clientInfo = opts.client and { name = opts.client, version = "1" } or nil })
     local S = {}
     function S.text(name, args)
         local msg = send("tools/call", { name = name, arguments = args or {} })

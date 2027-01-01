@@ -43,8 +43,10 @@
 #                         [--tier-min N] [--tier-max N] [--ignore-decay 1]
 #                         [--metadata-filter JSON] [--min-score F] [--rerank on|off]
 #                         [--hybrid-weights '{"vector":F,"fts":F}'] [--project P]
-#                   (the memories that answer QUERY, best first, and the facts it is about.
-#                    --scope: one scope, --scopes: several, ranked together (neither: all);
+#                   (the memories that answer QUERY, best first, and beside them the facts it is
+#                    about and at most two of this repository's rules that fit it (memo index rules).
+#                    --scope: one scope, --scopes: several, ranked together (neither:
+#                    every scope but rules:);
 #                    --kind: only this kind; --limit: at most N (default 10, up to 100);
 #                    --since / --until: last changed at or after / before then;
 #                    --tier-min: only this tier and higher (default 1, which hides the ephemeral
@@ -59,9 +61,10 @@
 #                    this project's memories and those for the whole org)
 #
 #   memo recent     [--scope SCOPE] [--kind KIND] [--limit N] [--offset N] [--tier-min N]
-#                   (the newest memories. --scope, --kind: only those of this scope or kind; --limit:
-#                    at most N (default 20, up to 200); --offset: leave out the newest N, for the
-#                    next page; --tier-min: only this tier and higher (default: every tier))
+#                   (the newest memories. --scope: only those of this scope (default: every scope but
+#                    rules:); --kind: only this kind; --limit: at most N (default 20, up to 200);
+#                    --offset: leave out the newest N, for the next page; --tier-min: only this tier
+#                    and higher (default: every tier))
 #
 #   memo get        ID
 #                   (one memory, whole, by the "id" that search and recent show)
@@ -79,9 +82,10 @@
 #                    values (--metadata-filter is the same))
 #
 #   memo context    QUERY [--scope SCOPE] [--limit N] [--no-kg] [--format text|json]
-#                   (search + KG facts in one call, formatted for agent consumption. --limit: at most
-#                    N memories (default 10); --no-kg: without the facts; --format: a block of
-#                    text (default) or JSON)
+#                   (search + KG facts + the repository's rules that fit, in one call, formatted for
+#                    agent consumption. --scope: only this one (default: every scope but rules:);
+#                    --limit: at most N memories (default 10); --no-kg: without the facts;
+#                    --format: a block of text (default) or JSON)
 #
 #   memo embed      TEXT [--compare-to TEXT] [--json]
 #                   (the configured embedder's model and vector size for a text;
@@ -186,7 +190,8 @@
 #                    vectors are reused when the embedder is the same, else re-embedded;
 #                    importing the same export twice adds nothing.
 #                    export --scope: only this one, may be repeated (default: all but an org
-#                    replica); --no-vectors: a smaller file, embedded anew on import; --out: into
+#                    replica and a repository's rules, which memo index rules loads from their
+#                    files); --no-vectors: a smaller file, embedded anew on import; --out: into
 #                    a file (default: the terminal). import --dedup: what to do with one that
 #                    nearly repeats a memory: add it (append, the default), leave it out (skip)
 #                    or merge it (update); --scope: the scope of a line that names none;
@@ -239,7 +244,7 @@
 #                          [--no-gitignore] [--project NAME] [--dry-run]
 #                          (--root: the directory to index; --extensions: only these files, such
 #                          as lua,py (default: every text file); --exclude adds to
-#                          .git,vendor/,node_modules/; gitignored + credential files are skipped,
+#                          .git/,vendor/,node_modules/; gitignored + credential files are skipped,
 #                          --no-gitignore: gitignored ones are not; --no-symbols: files only, not
 #                          the functions and classes in them; --no-ctags: no universal-ctags for
 #                          the languages luamemo does not read itself; --embed-file-rows: find
@@ -254,9 +259,21 @@
 #                   outline <path>   [--scope codeindex:proj]  (what a file defines)
 #                   explore <query>  [--scope codeindex:proj] [--limit N]  (matches, who calls them,
 #                          what they call; --limit: at most N matches, default 20)
+#                          (search, outline and explore end with the rule files about the code they
+#                          show, if this repository has any: see rules)
 #                   status           [--scope codeindex:proj]  (how many files, symbols, …, and whether
-#                          it is up to date with its directory)
-#                   invalidate <file|scope>  (forget a file, or the whole map)
+#                          it is up to date with its directory; and how many rule files are kept)
+#                   rules    [<path>] [--root DIR] [--project NAME | --scope rules:proj] [--dry-run]
+#                          (load the rules this repository keeps for coding agents — CLAUDE.md,
+#                          AGENTS.md, .claude/rules, Copilot's and Cursor's — and list them; with a
+#                          path, those about that file. ingest, update and memo calibrate load them
+#                          too, and from then on they follow their files: MEMO_RULES. The copies of
+#                          these files that an earlier memo calibrate wrote among the memories go.
+#                          --root: the project's directory (default: this one); --project: keep them
+#                          under this name; --memory-scope SCOPE: where those copies are (default:
+#                          repo:<project>); --dry-run: only list what would be loaded)
+#                   invalidate <file|scope>  (forget a file, the whole map, or, with rules:proj, the
+#                          rules kept for a project)
 #                   diff   --commit SHA | --file FILE | --stdin [--scope codeindex:proj]
 #                          [--message TEXT] [--author NAME]
 #                          (remember a change: --commit: this commit's; --file, --stdin: a diff
@@ -272,7 +289,8 @@
 #                   [--role solo|dev|org] [--org-url URL] [--org-fingerprint FP]
 #                   [--org-name NAME] [-h|--help]
 #                   (probe host + recommend embedder + the project's database +
-#                    ingest codebase)
+#                    ingest codebase + load the rules it keeps for coding agents, as
+#                    memo index rules does; MEMO_RULES=false: not those)
 #                   --db: use this database (default: the project's own)
 #                   --keep-embedder: keep the embedder settings already in
 #                   .luamemorc (the probe still runs)
@@ -378,7 +396,8 @@
 #   memo doctor
 #                   (health report: corpus truncation and row sizes, language model and its
 #                    chat format, background maintenance, where the same-memory threshold
-#                    comes from, usage log, MCP clients, Claude Code hooks, the GGUF runtime
+#                    comes from, usage log, the repository's rules and the files of them that
+#                    can't be used, MCP clients, Claude Code hooks, the GGUF runtime
 #                    when the embedder is gguf_ffi — exit 1 when it is missing, or when the
 #                    model's chat format is one luamemo can't write)
 #
@@ -1990,6 +2009,13 @@ require('luamemo.cli.api').dispatch('write-many')"
         echo ""
         echo "  Done: $count memories written ($errors errors) to scope=$scope"
     fi
+
+    # The rules the repository keeps for coding agents: memories that follow their files from here on.
+    echo ""
+    echo "The repository's rules for coding agents:"
+    local rules_args=(rules --root "$root" --project "${scope#*:}")
+    if [[ "$dry_run" == true ]]; then rules_args+=(--dry-run); else rules_args+=(--memory-scope "$scope"); fi
+    _lua_run "$lua" index "${rules_args[@]}" 2>&1 | sed 's/^/  /' || true
 
     # Update KG cursor so next calibrate only processes new commits
     if [[ "$dry_run" != true ]] && [[ "$no_git" != true ]]; then

@@ -91,8 +91,9 @@ and `instructions`.
 
 27 tools. When a call names no scope, the project's `MEMO_SCOPE` applies. Without
 one, a write goes to `MEMO_DEFAULT_SCOPE` (default `global`), search and recent look
-at every scope, and the tools that work on one scope (`memory_summarize`,
-`memory_digest`, `memory_sense`, `memory_learn`) ask for it.
+at every scope but the repositories' rules (`rules:`), and the tools that work on
+one scope (`memory_summarize`, `memory_digest`, `memory_sense`, `memory_learn`) ask
+for it.
 
 **Token cost.** A client puts every tool's description in each session's context (an
 API-billed agent pays for it on every request unless it is cached), so they are short —
@@ -112,7 +113,7 @@ memory's id, scope, kind, title and tier, not the text the agent just sent, and 
 | Tool | Parameters | Notes |
 |---|---|---|
 | `memory_brief` | `scope` | The session brief, as text: the scope and its latest memories, the codebase map, what waits for the user (org pairing, proposals, a backup kept after the database lost more than half its memories) — what the session-start hook injects. Call it at the start when the brief isn't in context |
-| `memory_search` | `query`; `scope` or `scopes` (a list, searched together); `kind`, `limit`, `since`, `until` (ISO 8601 or Unix seconds), `tier_min` (default 1 — hides ephemeral tier 0), `tier_max`, `metadata_filter` (`{"key": value}`), `min_score`, `rerank` (true / false), `hybrid_weights` (`{"vector": …, "fts": …}`; a weight left out comes from `MEMO_HYBRID_WEIGHTS`, else the embedder's default), `project` (narrows an `org:` scope to one project), `ignore_decay`, `verbose` | Hybrid vector + full-text search, ranked by relevance and age; importance breaks near-ties and a relevant core memory (e.g. an org directive) comes first, unless a reranker reorders. Compact rows (id, title, body, kind, scope, tier, created_at, score; tags / metadata when set). The result also carries `facts`: the knowledge-graph facts the query is about — current value, since when, the previous value ([KG.md](../KG.md)) |
+| `memory_search` | `query`; `scope` or `scopes` (a list, searched together); `kind`, `limit`, `since`, `until` (ISO 8601 or Unix seconds), `tier_min` (default 1 — hides ephemeral tier 0), `tier_max`, `metadata_filter` (`{"key": value}`), `min_score`, `rerank` (true / false), `hybrid_weights` (`{"vector": …, "fts": …}`; a weight left out comes from `MEMO_HYBRID_WEIGHTS`, else the embedder's default), `project` (narrows an `org:` scope to one project), `ignore_decay`, `verbose` | Hybrid vector + full-text search, ranked by relevance and age; importance breaks near-ties and a relevant core memory (e.g. an org directive) comes first, unless a reranker reorders. Compact rows (id, title, body, kind, scope, tier, created_at, score; tags / metadata when set). The result also carries `facts`: the knowledge-graph facts the query is about — current value, since when, the previous value ([KG.md](../KG.md)). And `rules`, when any fits: at most two of the repository's rules (`file`, `section`, `text`, and `about`: the files or tasks one is for, when it is not for everything), without those the client's own program has loaded, told by the name it gives itself ([USAGE](../USAGE.md#the-repositorys-rules)) |
 | `memory_write` | `title`, `body`, `scope`, `kind`, `tags`, `metadata`, `importance` (0–10, default 1), `decay_rate` (per day), `tier` (0–3), `dedup_strategy` (`update` merges a near-duplicate, `skip`, `append`), `created_at`, `verbose` — or `items`: up to 100 memories, each answered on its own | Answers with the memory's id, scope, kind, title and tier (`verbose`: the whole row). `metadata` may have at most 16 objects and lists in one another |
 | `memory_recent` | `scope`, `kind`, `limit`, `offset`, `tier_min` (default 1 — hides ephemeral tier 0), `verbose` | The newest first, compact rows as search's |
 | `memory_get` | `id`, `verbose` | The memory with its whole body, as a compact row (`verbose`: every field) |
@@ -145,7 +146,9 @@ memory's id, scope, kind, title and tier, not the text the agent just sent, and 
 The four `index_*` tools bring the code map up to date with the files before they
 answer. When the map may still be behind (more changed than about 2 seconds of work,
 or another process is updating it), the answer carries one line that says so
-([USAGE](../USAGE.md#codebase-index)).
+([USAGE](../USAGE.md#codebase-index)). Under what `index_search`, `index_outline` and
+`index_explore` answer, one line names the repository's rule files about that code
+([USAGE](../USAGE.md#the-repositorys-rules)).
 
 (The knowledge graph has no tool of its own: its facts come with `memory_search`,
 and people record and query them with `memo kg`.)
@@ -155,7 +158,7 @@ and people record and query them with `memo kg`.)
 | `index_search` | `query`, `kind`, `limit`, `scope`, `project` | Where code lives: `path:line — name (type) — doc` lines |
 | `index_outline` | `path`, `scope`, `project` | Everything one file defines |
 | `index_explore` | `query`, `limit`, `scope`, `project` | A symbol's callers and callees |
-| `index_status` | `scope`, `project` | Whether a code map exists, its size, and whether it is up to date |
+| `index_status` | `scope`, `project` | Whether a code map exists, its size, and whether it is up to date; how many rule files are kept, and any that could not be read |
 | `secret_list` | — | Names and metadata only |
 | `secret_execute` | `name`, `url`, `method`, `headers`, `body`, `multipart`, `timeout_ms`, `max_bytes` | An HTTP request with `{secret}` filled in server-side; only the response body comes back, the value masked in it, at most `max_bytes` (default 64 KB; `truncated` says it was cut). Uploads: regular files inside the project only, never hidden or credential files |
 | `secret_delete` | `name`, `confirm` | Two calls: the first shows which secret and returns a `confirm` token (5 minutes); the second, with it, deletes |

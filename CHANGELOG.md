@@ -134,6 +134,34 @@ when you choose that model and have built the engine's C kernels in a checkout. 
   is "Session", and the hash and static baselines were measured again (static, `_s`: the right session first in 71.8 % of
   the questions, not 72.6 %).
 
+- **Added: the repository's rules for coding agents, kept in step with their files.** What a repository says to agents
+  in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.claude/rules`, `.github/copilot-instructions.md`, `.github/instructions`
+  and `.cursor/rules` is now kept as memories of the highest tier in a scope of their own (`rules:<project>`), and any
+  agent meets it, whichever tool the file was written for: under the answers of `index_search`, `index_outline` and
+  `index_explore` one line names the rule files about that code, and `memory_search`, `memo search` and `memo context`
+  answer with at most two rules that fit the question, in a field `rules` beside the memories, each with the files or
+  tasks it is `about` when it is not for everything. The memories, their order and their scores stay the same. The files
+  stay the truth: a changed one is read again before the rules are used, and no tool changes these memories. A search, a
+  listing and an export that name no scope leave them out. **Do once per project:** run `memo index rules`
+  (`memo calibrate`, `memo index ingest` and `memo index update` do it too). It takes the place of the copies
+  `memo calibrate` made of `CLAUDE.md`, `AGENTS.md`, `.cursorrules` and `.github/copilot-instructions.md` once and never
+  updated, and removes them. `.aider.conf.yml`, `.copilot/instructions.md` and a `.cursor/rules` that is a file, not a
+  folder, are not read any more; what `memo calibrate` kept of them stays as it is. `memo index rules PATH` lists the
+  rules about one file; `memo doctor` and `index_status` say how many are kept and what could not be read;
+  `MEMO_RULES=false` turns it off. Tried on 28 public repositories (230,000 files): every file got the same rules as by
+  an independent YAML reader and git's own pattern matcher. More: [USAGE.md](USAGE.md#the-repositorys-rules).
+
+- **Fixed: `memo calibrate` cut a README at the comments of its shell examples.** A line such as `# Debian` in a code
+  block began a memory of its own, called after the comment. The next `memo calibrate` writes the sections right; a memory
+  with such a title from an earlier one stays until you delete it.
+
+- **Fixed: `memo agent install` could not import a memory note that begins with a byte-order mark,** or has a blank behind
+  the `---` of its front matter: it was "unreadable".
+
+- **Fixed: the code map left out `.github/`, `.gitignore` and every other path with `.git` in it.** It was meant to skip
+  git's own directory only. The next refresh adds the missing files; there is nothing to do. `.git` itself is never
+  read.
+
 - **Added: the code map keeps itself current.** Nothing used to update it but `memo index update`, so an agent was sent
   to lines a function had left and never shown new code. Now `index_search`, `index_outline`, `index_explore` and
   `index_status`, and the same `memo index` commands, first compare the files with the map and index what changed.

@@ -65,10 +65,10 @@ end
 
 -- A path as shown: relative to the working directory when under it, else ~/….
 local function home_path(p)
-    local here, home = os.getenv("PWD"), os.getenv("HOME")
-    if here and here ~= "" and p:sub(1, #here + 1) == here .. "/" then return p:sub(#here + 2) end
-    if home and home ~= "" and p:sub(1, #home + 1) == home .. "/" then return "~" .. p:sub(#home + 1) end
-    return p
+    local util = require("luamemo.util")
+    local here, home = util.env("PWD"), util.env("HOME")
+    local at_home = home and util.below(home, p)
+    return here and util.below(here, p) or at_home and "~/" .. at_home or p
 end
 
 local function cmd_list(json_out)

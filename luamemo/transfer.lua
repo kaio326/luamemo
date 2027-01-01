@@ -18,7 +18,8 @@
 --
 --   transfer.export(emit, opts) → report | nil, err
 --     emit(text) gets each line. opts.scopes: the scopes to export (default: every
---     scope but an org replica, which re-syncs); opts.vectors = false leaves vectors out.
+--     scope but an org replica, which re-syncs, and a repository's rules, which
+--     memo index rules loads from their files); opts.vectors = false leaves vectors out.
 --   transfer.import(next_line, opts) → report
 --     next_line() → the next line | nil at the end. opts.dedup: "append" (default) |
 --     "skip" | "update"; opts.scope: the scope of a memory line that names none;
@@ -46,7 +47,7 @@ M.MAX_ERRORS_KEPT = 20
 local function sodium() return require("luamemo.native.sodium") end
 local function config() return require("luamemo").config or {} end
 local iso = util.us_to_iso
-local function meta(key) return db.value("SELECT value FROM lm_meta WHERE key = ?", key) end
+local meta = db.meta
 local function embedder_sig(cfg) return require("luamemo.federation.common").embedder_sig(cfg) end
 
 -- ---------------------------------------------------------------------------
@@ -57,7 +58,8 @@ local function default_scopes()
     local policy = require("luamemo.federation.policy")
     local out = {}
     for _, r in ipairs(db.query("SELECT DISTINCT scope FROM lm_memories ORDER BY scope") or {}) do
-        if not policy.replica(r.scope) then out[#out + 1] = r.scope end
+        -- (a repository's rules come from its files, wherever it is)
+        if not policy.replica(r.scope) and not policy.is_rules(r.scope) then out[#out + 1] = r.scope end
     end
     return out
 end

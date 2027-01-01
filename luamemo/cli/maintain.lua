@@ -31,6 +31,7 @@ local M = {}
 local USAGE = "usage: memo maintain [--scope SCOPE] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet] [--max-seconds N]\n"
 
 local die = require("luamemo.cli._common").die_for("maintain", 2)
+local count_text = require("luamemo.util").count_text
 
 -- Each part of a scope's run, as the words of the line `memo maintain` prints
 local function digest_text(d)
@@ -70,8 +71,8 @@ local function report(maintenance, scope, res)
         digest_text(res.digest), summarize_text(res.summarize), review_text(res.review, res.digest ~= nil)))
     local problems = maintenance.problems(res)
     if problems then
-        io.write(("%s: %d thing%s went wrong (the maintenance log has them); the first: %s\n"):format(scope,
-            #problems, #problems == 1 and "" or "s", problems[1]))
+        io.write(("%s: %s went wrong (the maintenance log has them); the first: %s\n"):format(scope,
+            count_text(#problems, "thing"), problems[1]))
     end
     if res.learn then io.write(("%s: learned reranker %s\n"):format(scope, learn_text(res.learn))) end
 end
@@ -136,8 +137,8 @@ function M.run(argv)
             local deadline = maintenance.deadline(opts.max_seconds)
             for n, scope in ipairs(scopes) do
                 if os.time() >= deadline then
-                    local left = #scopes - n + 1
-                    if not quiet then io.write(("time box over: %d scope%s left for the next run\n"):format(left, left == 1 and "" or "s")) end
+                    local left = count_text(#scopes - n + 1, "scope")
+                    if not quiet then io.write(("time box over: %s left for the next run\n"):format(left)) end
                     break
                 end
                 local res = maintenance.run(scope, what, { deadline = deadline })

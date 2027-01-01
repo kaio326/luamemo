@@ -16,7 +16,8 @@ local M = {}
 -- Walk excludes used when the caller passes none. The CLI's --exclude adds to
 -- these; a library caller's opts.exclude_patterns replaces them. Credential
 -- files are skipped by the walker regardless (see walker.is_secret).
-M.DEFAULT_EXCLUDES = { ".git", "vendor/", "node_modules/" }
+-- (".git/", not ".git": a pattern holds anywhere in a path, and .github is the project's own.)
+M.DEFAULT_EXCLUDES = { ".git/", "vendor/", "node_modules/" }
 
 -- What a file's rows look like, kept in its file row (metadata.map). Raise it whenever the same file would give other
 -- rows (a parser, a row's text or metadata): the next update then goes over every file once more, and embeds only the
@@ -227,25 +228,13 @@ local function _remove_old_imports(scope)
     return true
 end
 
-local function _now() return require("luamemo.util").now_us() / 1e6 end
-
 -- One process at a time changes a database's code maps (an flock beside it): two updates would both write the rows of a
 -- changed file. wait_s: how long to wait for the lock (nil: until it is free; on_wait() is called once if it is not).
 -- → fn's results | nil, M.BUSY, or why there can be no lock
 M.BUSY = "another process is updating the code map"
 local function _locked(wait_s, on_wait, fn, ...)
-    local filelock = require("luamemo.filelock")
-    local path, give_up = require("luamemo.db").sibling(".index.lock"), wait_s and _now() + wait_s
-    local lock, why = filelock.take(path)
-    if not lock and not why and on_wait then on_wait() end
-    while not lock and not why and not (give_up and _now() >= give_up) do
-        require("socket").sleep(give_up and 0.01 or 0.2)
-        lock, why = filelock.take(path)
-    end
-    if not lock then return nil, why or M.BUSY end
-    local ok, res, err = pcall(fn, ...)
-    filelock.release(lock)
-    if not ok then error(res, 0) end
+    local had, res, err = require("luamemo.filelock").run(require("luamemo.db").sibling(".index.lock"), wait_s, on_wait, fn, ...)
+    if not had then return nil, res or M.BUSY end
     return res, err
 end
 
@@ -258,16 +247,14 @@ local META = { "run", "updated", "binaries" }
 local function _meta_key(scope, what) return "index_" .. what .. ":" .. scope end
 
 local function _meta(scope, what)
-    local raw = require("luamemo.db").value("SELECT value FROM lm_meta WHERE key = ?", _meta_key(scope, what))
+    local raw = require("luamemo.db").meta(_meta_key(scope, what))
     return type(raw) == "string" and require("luamemo.json").decode(raw) or nil
 end
 local function _set_meta(scope, what, value)
     local db = require("luamemo.db")
-    return db.run("INSERT OR REPLACE INTO lm_meta (key, value) VALUES (?, ?)", _meta_key(scope, what), db.json(value))
+    return db.set_meta(_meta_key(scope, what), db.json(value))
 end
-local function _forget_meta(scope, what)
-    return require("luamemo.db").run("DELETE FROM lm_meta WHERE key = ?", _meta_key(scope, what))
-end
+local function _forget_meta(scope, what) return require("luamemo.db").forget_meta(_meta_key(scope, what)) end
 
 -- A refresh goes by the recorded run, and by nothing else: the directory a server runs in can be another project's, and
 -- default options would widen a map made with --extensions.
@@ -284,7 +271,10 @@ end
 -- The run a refresh goes by → { root, needs_git, the options } | nil
 local function _recorded_run(scope)
     local rec = _record(scope)
-    return rec and not rec.mixed and rec or nil
+    if not rec or rec.mixed then return nil end
+    -- (up to 0.5.4 the defaults had ".git", which left .github out too; a map made with --exclude has them written down)
+    for i, p in ipairs(rec.exclude_patterns or {}) do if p == ".git" then rec.exclude_patterns[i] = ".git/" end end
+    return rec
 end
 
 -- May this run change the map? Not when it was made from another directory that is still there: an update would drop that
@@ -333,6 +323,27 @@ local function _walk(root, opts, known, binaries)
         known             = known,
         binaries          = binaries,
     })
+end
+
+-- Of a walk's files, the ones that can hold the rules of a subfolder (luamemo.rules) → paths | nil: the walk did not list
+-- every such file there is (opts: its options)
+local function _rule_files(files, opts)
+    local exts = opts.extensions
+    if opts.select_files or (type(exts) == "table" and not exts.md) then return nil end
+    local is_nested, out = require("luamemo.rules").is_nested, {}
+    for _, fe in ipairs(files) do if is_nested(fe.rel) then out[#out + 1] = fe.rel end end
+    return out
+end
+
+-- The same, looked for with a walk of its own: as the map of this directory was made (the defaults when it has none), so
+-- that both find the same files. root: canonical; opts: scope | project → paths | nil, err
+function M.rule_files(root, opts)
+    local rec = _recorded_run(_scope(opts))
+    local how = rec and rec.root == root and rec or {}
+    local walk = { extensions = { md = true }, exclude_patterns = how.exclude_patterns, respect_gitignore = how.respect_gitignore }
+    local files, err = _walk(root, walk)
+    if not files then return nil, err end
+    return _rule_files(files, walk)
 end
 
 -- Every path the map has rows for (a new file that failed half-way has no file row yet) → { { path }, … } | nil, err
@@ -543,7 +554,7 @@ end
 --   extensions          = { lua=true, ... } | "*" (default "*" — whole-repo)
 --   symbols             = bool  (default true; false = file-level index only)
 --   file_row_embeddings = bool  (default false; true = embed file rows too)
---   exclude_patterns    = { ".git", "vendor/", ... }  (replaces M.DEFAULT_EXCLUDES)
+--   exclude_patterns    = { ".git/", "vendor/", ... }  (replaces M.DEFAULT_EXCLUDES)
 --   respect_gitignore   = bool  (default true; skip gitignored files in a git work tree)
 --   max_file_bytes   = number
 --   dry_run          = bool  (walk + parse but do not write)
@@ -606,6 +617,7 @@ local function _ingest(root, opts)
         errors  = errors,
         scope   = scope,
         dry_run = opts.dry_run and true or false,
+        rule_files = _rule_files(files, opts),
     }
 end
 
@@ -618,9 +630,22 @@ local function _run_locked(fn, root, opts)
     return _locked(nil, opts.on_wait, fn, root, opts)
 end
 
-function M.ingest(root, opts) return _run_locked(_ingest, root, opts) end
+-- An ingest or an update, and with it the project's rules (luamemo.rules_sync; result.rules: its state). Not of a sample
+-- (select_files), nor with opts.rules = false.
+local function _run_with_rules(fn, root, opts)
+    opts = opts or {}
+    local res, err = _run_locked(fn, root, opts)
+    if not res or opts.dry_run or opts.select_files or opts.rules == false then return res, err end
+    local rules_sync = require("luamemo.rules_sync")
+    local state, why = rules_sync.start(root, { scope = res.scope, nested = res.rule_files, on_wait = opts.on_wait })
+    if not state and why ~= rules_sync.OFF then res.errors[#res.errors + 1] = "rules: " .. tostring(why) end
+    res.rules = state
+    return res
+end
 
-local function _out_of_time(run) return run.deadline ~= nil and _now() >= run.deadline end
+function M.ingest(root, opts) return _run_with_rules(_ingest, root, opts) end
+
+local function _out_of_time(run) return run.deadline ~= nil and require("luamemo.util").now_s() >= run.deadline end
 
 -- What a map holds of its files → { files = { [path] = { id, cksum } } the file rows, known = { [path] = stamp | false }
 -- every path it has rows for, paths = the same as a list, older = are there rows of another MAP_VERSION } | nil, err
@@ -769,8 +794,9 @@ end
 --   recorded = true         root and opts are the map's own record (_recorded_run)
 --   budget_s = number       stop after this long, counted from the end of the walk
 --   first    = "rel/path"   the file to begin with
--- Returns: { files, symbols, requires, deleted, skipped, left, errors, scope, dry_run }
+-- Returns: { files, symbols, requires, deleted, skipped, left, errors, scope, dry_run, rule_files, deadline }
 --   left: how many files the budget left for later (new, deleted, or not known to be unchanged)
+--   deadline: when the budget ends (util.now_s) | nil
 local function _update(root, opts)
     local run  = _run_of(root, opts)
     local scope = run.scope
@@ -787,13 +813,13 @@ local function _update(root, opts)
     if #files == 0 and #stored.paths > 0 then
         return nil, "update: no files found in " .. root .. " — the map is left as it is (memo index invalidate removes it)"
     end
-    run.deadline = opts.budget_s and _now() + opts.budget_s or nil
+    run.deadline = opts.budget_s and require("luamemo.util").now_s() + opts.budget_s or nil
     for i, fe in ipairs(files) do
         if fe.rel == opts.first then files[1], files[i] = fe, files[1]; break end
     end
 
     local res = { files = #files, symbols = 0, requires = 0, deleted = 0, skipped = 0, left = 0, errors = {}, scope = scope,
-                  dry_run = opts.dry_run and true or false }
+                  dry_run = opts.dry_run and true or false, rule_files = _rule_files(files, opts), deadline = run.deadline }
     if opts.dry_run then
         _update_files(run, files, stored, opts, res)
         return res
@@ -817,10 +843,7 @@ local function _update(root, opts)
     return res
 end
 
-function M.update(root, opts) return _run_locked(_update, root, opts) end
-
--- How long a read waits for another process that is changing a map: enough for one that found nothing to do.
-local LOCK_WAIT_S = 0.05
+function M.update(root, opts) return _run_with_rules(_update, root, opts) end
 
 -- What the budget left goes on in a process of its own: `memo index refresh`, detached, as maintenance's runs are.
 -- → true | false (background work is off, or it could not be started)
@@ -838,10 +861,8 @@ local function _last_updated(scope)
     return t and os.date("%Y-%m-%d %H:%M", math.max(t, tonumber(_meta(scope, "updated")) or 0))
 end
 
-local function _files(n) return ("%d file%s"):format(n, n == 1 and "" or "s") end
-
 local function _refresh(scope, opts)
-    local rec = _recorded_run(scope)
+    local rec, util = _recorded_run(scope), require("luamemo.util")
     if not rec then
         local last = _last_updated(scope)
         return last and ("last updated " .. last .. "; it can't refresh itself until `memo index update` has run once in "
@@ -852,7 +873,8 @@ local function _refresh(scope, opts)
     if not opts.whole then run.budget_s = require("luamemo.settings").number(cfg, "index_refresh_budget_ms") / 1000 end
     -- (one lock for all of a database's maps: a whole refresh waits for its turn, or another map's update would undo what
     -- a read said is being done)
-    local res, err = _locked(not opts.whole and LOCK_WAIT_S or nil, opts.on_wait, _update, rec.root, run)
+    local wait_s = not opts.whole and require("luamemo.filelock").READ_WAIT_S or nil
+    local res, err = _locked(wait_s, opts.on_wait, _update, rec.root, run)
     if not res then
         if err == M.BUSY then return err .. "; what changed lately may be missing or on other lines" end
         return "could not be refreshed: " .. tostring(err) .. "; if the project moved, `memo index update` in its directory "
@@ -861,17 +883,20 @@ local function _refresh(scope, opts)
     if res.left > 0 then
         -- ("may": one written in the last seconds is among them until it has been compared)
         local where = _spawn_refresh(scope) and "being indexed in the background" or "left for the next search"
-        return ("%s that may have changed %s; until then what this says of them may be old"):format(_files(res.left), where), res
+        return ("%s that may have changed %s; until then what this says of them may be old")
+            :format(util.count_text(res.left, "file"), where), res
     end
     if #res.errors > 0 then
-        return ("%s could not be indexed (%s)"):format(_files(#res.errors), res.errors[1]), res
+        return ("%s could not be indexed (%s)"):format(util.count_text(#res.errors, "file"), res.errors[1]), res
     end
     return nil, res
 end
 
--- refresh(opts) → note | nil, what the update did | nil
+-- refresh(opts) → note | nil, what the update did (_update's) | nil
 -- Bring a map up to date with its files, before it is read. note: one line for the reader when the map may be behind.
 -- Never raises: a read answers from the map as it is.
+-- With it the project's rules, which this walk finds a subfolder's new file of: result.rules, .rules_note are what
+-- rules_sync.refresh answered, for who goes on to read them (rules_line, rules_sync.status_text). One budget holds for both.
 -- opts: scope | project; first = "rel/path" (the file asked about: before the others); whole = true (memo index refresh:
 -- no time budget, and it waits for another process's update; on_wait: ingest's)
 function M.refresh(opts)
@@ -879,6 +904,10 @@ function M.refresh(opts)
     if not cfg or (cfg.index_refresh == false and not opts.whole) then return nil end
     local ok, note, res = pcall(_refresh, _scope(opts), opts)
     if not ok then note, res = "could not be refreshed: " .. tostring(note), nil end
+    if res then
+        res.rules, res.rules_note = require("luamemo.rules_sync").refresh({ scope = res.scope, nested = res.rule_files,
+            whole = opts.whole, deadline = res.deadline })
+    end
     return note and ("(code map: " .. note .. ")"), res
 end
 
@@ -891,15 +920,58 @@ function M.currency(opts)
     return "last updated " .. last
 end
 
--- freshness(opts) → how current the map is, as one line | nil (no map). Refreshes it first.
+-- freshness(opts) → how current the map is, as one line | nil (no map), what the update did | nil. Refreshes it first.
 function M.freshness(opts)
-    local note = M.refresh(opts)
-    if note then return note end
+    local note, done = M.refresh(opts)
+    if note then return note, done end
     local scope = _scope(opts)
     local last = _last_updated(scope)
-    if not last then return nil end
+    if not last then return nil, done end
     if cfg.index_refresh == false then return "(code map: last updated " .. last .. "; MEMO_INDEX_REFRESH is off)" end
-    return "(code map: up to date with " .. _recorded_run(scope).root .. ")"
+    return "(code map: up to date with " .. _recorded_run(scope).root .. ")", done
+end
+
+M.MAX_RULES_NAMED = 20   -- rule files named under one answer
+
+-- The files the rows of these lists are of, each once, in their order
+local function _paths_of(...)
+    local paths, seen = {}, {}
+    for i = 1, select("#", ...) do
+        for _, row in ipairs((select(i, ...))) do
+            local meta = type(row.metadata) == "table" and row.metadata or {}
+            local path = meta.path or meta.file_path   -- (file_path: a diff's)
+            if path and not seen[path] then paths[#paths + 1], seen[path] = path, true end
+        end
+    end
+    return paths
+end
+
+-- rules_line(opts, rows, …) → the project's rule files about the files these rows are of (luamemo.rules' covering), as the
+-- line under an answer; in the rows' order | nil (none, or MEMO_RULES is off). Not named are the rules that are about no
+-- file in particular: those for every task or a kind of task, of which a memory search brings the ones that fit, and those
+-- a person has to name.
+-- opts: scope | project; rules: their state, from the refresh made for this answer (nil: they are refreshed here)
+function M.rules_line(opts, ...)
+    local paths = _paths_of(...)
+    if #paths == 0 then return nil end
+    local scope = _scope(opts)
+    local state = opts.rules or require("luamemo.rules_sync").refresh({ scope = scope })
+    -- (`memo index rules --root` can follow another directory than the map: their paths are not the same)
+    local rec = state and _record(scope)
+    if not state or rec and rec.root ~= state.root then return nil end
+
+    local names, seen, more = {}, {}, 0
+    for _, path in ipairs(paths) do
+        for _, f in ipairs(require("luamemo.rules").covering(state.files, path)) do
+            if not seen[f] and f.path ~= path then
+                seen[f] = true
+                if #names < M.MAX_RULES_NAMED then names[#names + 1] = f.path else more = more + 1 end
+            end
+        end
+    end
+    if #names == 0 then return nil end
+    return ("(rules about this code: %s%s; read them before changing it)"):format(table.concat(names, ", "),
+        more > 0 and (" and %d more, which index_outline names file by file"):format(more) or "")
 end
 
 -- search(query, opts)
@@ -1235,12 +1307,14 @@ end
 -- invalidate(path_or_scope, opts)
 -- Remove index entries for a specific file or an entire project scope.
 -- Also clears the matching KG dependency facts so no orphans are left behind.
--- path_or_scope: a relative file path ("luamemo/store.lua") or a scope string ("codeindex:proj")
+-- path_or_scope: a relative file path ("luamemo/store.lua") or a scope string ("codeindex:proj", "rules:proj")
 local function _invalidate(path_or_scope, opts)
     local st = _store()
     local db = require("luamemo.db")
 
-    if path_or_scope:match("^codeindex:") then
+    if path_or_scope:match("^rules:") then   -- the rules kept for a project (an ingest or `memo index rules` makes them again)
+        return require("luamemo.rules_sync").forget(path_or_scope)
+    elseif path_or_scope:match("^codeindex:") then
         -- Full scope wipe: memory rows + all KG facts for the scope, and what is kept about it (or a refresh makes it
         -- again) — all of it or, on an error, nothing.
         local n

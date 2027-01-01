@@ -115,6 +115,22 @@ function M.run(argv)
         settings.same_memory(lm.config, "consolidate_threshold"),
         settings.same_memory(lm.config, "consolidate_reinforce_threshold"), same_from or "unmeasured"))
     for _, l in ipairs(require("luamemo.feedback").status_lines(lm.config)) do io.write(l, "\n") end
+    -- The rules this repository keeps for coding agents (luamemo.rules_sync); a file that can't be used is a WARN below.
+    local rules_sync = require("luamemo.rules_sync")
+    local rules, rules_note = rules_sync.refresh()
+    local rules_warn = {}
+    if rules then
+        io.write("    ", rules_sync.summary(rules), "\n")
+        local problems, more = rules_sync.problems(rules)
+        for i, p in ipairs(problems) do rules_warn[i] = "a rule file: " .. p end
+        if more > 0 then rules_warn[#rules_warn + 1] = ("%d more like these: memo index rules"):format(more) end
+    elseif lm.config.rules_enabled == false then
+        io.write("    rules:        none kept (MEMO_RULES is off)\n")
+    elseif not rules_note then
+        io.write("    rules:        none kept for this project; memo index rules loads the ones it has "
+            .. "(CLAUDE.md, AGENTS.md, …)\n")
+    end
+    if rules_note then rules_warn[#rules_warn + 1] = rules_note end
     io.write("\n")
 
     -- The MCP clients that started luamemo here, and what an old one loses (luamemo.clients).
@@ -156,12 +172,15 @@ function M.run(argv)
     end
     if format_warn then io.write("[WARN] " .. format_warn .. "\n") end
     if same_warn then io.write("[WARN] " .. same_warn .. "\n") end
+    for _, w in ipairs(rules_warn) do io.write("[WARN] " .. w .. "\n") end
     -- a backup kept because the database lost more than half its memories (luamemo.backup): the person's to delete
     local backup = require("luamemo.backup")
     local kept = backup.kept()
     for _, k in ipairs(kept) do io.write("[WARN] " .. backup.kept_text(k) .. "\n") end
     if #stats.warnings == 0 then
-        if exit_code == 0 and not format_warn and not same_warn and #kept == 0 then io.write("[OK] No issues detected.\n") end
+        if exit_code == 0 and not format_warn and not same_warn and #rules_warn == 0 and #kept == 0 then
+            io.write("[OK] No issues detected.\n")
+        end
     else
         for _, w in ipairs(stats.warnings) do
             io.write("[WARN] " .. w .. "\n")

@@ -239,6 +239,13 @@ M.vacuum_into = via("vacuum_into")
 function M.in_transaction() return _db ~= nil and _db.in_transaction() end
 
 -- ---------------------------------------------------------------------------
+-- What a database keeps about itself and about its scopes: lm_meta, a text under a key
+-- ---------------------------------------------------------------------------
+function M.meta(key) return M.value("SELECT value FROM lm_meta WHERE key = ?", key) end
+function M.set_meta(key, text) return M.run("INSERT OR REPLACE INTO lm_meta (key, value) VALUES (?, ?)", key, text) end
+function M.forget_meta(key) return M.run("DELETE FROM lm_meta WHERE key = ?", key) end
+
+-- ---------------------------------------------------------------------------
 -- Helpers
 -- ---------------------------------------------------------------------------
 function M.json(v)

@@ -247,7 +247,7 @@ M._cosine = _cosine    -- exposed for tests
 -- query — those rows are still found by their words.
 -- ---------------------------------------------------------------------------
 local function _db_dim()
-    return tonumber((db.value("SELECT value FROM lm_meta WHERE key = 'embed_dim'")))
+    return tonumber((db.meta("embed_dim")))
 end
 
 local function _check_dim(vec, switching)
@@ -561,7 +561,7 @@ end
 -- opts:
 --   batch_size       — rows per insert transaction (default 100)
 --   dedup_strategy   — "append" (default), "skip", or "update"
---   deadline         — when embedding stops (epoch seconds, util.now_us() / 1e6): a row without its vector by then is not
+--   deadline         — when embedding stops (util.now_s): a row without its vector by then is not
 --                      written, its error is M.OUT_OF_TIME; the others are
 -- Per row, besides write()'s fields: created_at / updated_at (epoch seconds or ISO
 -- 8601 — a backdated row; created_us / updated_us take exact µs), no_embed (FTS-only), and
@@ -649,7 +649,7 @@ function M.write_many(rows_in, opts)
         end
     end
     local deadline = tonumber(opts.deadline)
-    local function time_left() return deadline and deadline - util.now_us() / 1e6 or math.huge end
+    local function time_left() return deadline and deadline - util.now_s() or math.huge end
     if #pending > 1 or deadline then   -- (with a deadline a single row too: only this way can a request be cut)
         local async = require("luamemo.async")
         local tasks = {}
@@ -1213,7 +1213,7 @@ function M.delete(id, opts)
     id = tonumber(id)
     if not id then return nil, "delete: invalid id" end
     local row = db.first("SELECT scope, tier FROM " .. tbl() .. " WHERE id = ?", id)
-    if row and policy.active() then
+    if row then
         local ok_m, merr = policy.check_mutation(row.scope, row.tier, opts and opts._cap)
         if not ok_m then return nil, "delete: " .. merr end
     end
@@ -1498,13 +1498,13 @@ local WEIGHT_SQL = ("(importance * exp(-decay_rate * ((? - updated_at) / %d.0)))
 
 --- The rows luamemo's own maintenance may select — to summarize, to group as duplicates, to expire — as a WHERE
 --- fragment. Never: what the federation role must keep (replicas, org directives), a folded original waiting for
---- its review (luamemo.fold), or the code index (`codeindex:` scopes are rebuilt from source by memo index; they
---- are not memory). ONE predicate for the passes that select rows in store.lua (summarize, group, expire); the ones
---- that take a whole scope (digest, consolidate's observations, the fold review, training) ask
---- policy.maintenance_skip(scope) the same question.
+--- its review (luamemo.fold), or what is made from the repository's files (its code map and its rules: not memory).
+--- ONE predicate for the passes that select rows in store.lua (summarize, group, expire); the ones that take a whole
+--- scope (digest, consolidate's observations, the fold review, training) ask policy.maintenance_skip(scope) the same
+--- question.
 function M.maintenance_where(cap)
     -- (the cheap scope test first: a row of the code map never has its metadata parsed by the fold test)
-    return policy.NOT_CODEINDEX_SQL .. " AND " .. fold.not_folded_sql() .. policy.and_exclusion(cap)
+    return policy.NOT_FROM_FILES_SQL .. " AND " .. fold.not_folded_sql() .. policy.and_exclusion(cap)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1620,24 +1620,6 @@ function M.replace_with_summary(ids, summary_args)
     end)
     if not ok then return nil, "replace_with_summary: " .. tostring(err) end
     return row
-end
-
--- ---------------------------------------------------------------------------
--- recent
--- ---------------------------------------------------------------------------
-function M.recent(args)
-    args = args or {}
-    local limit  = math.min(tonumber(args.limit) or 20, 200)
-    local offset = math.max(tonumber(args.offset) or 0, 0)
-    local conds, params = { fold.not_folded_sql() }, {}   -- (a folded original is archived, not recent)
-    if args.scope then conds[#conds + 1] = "scope = ?"; params[#params + 1] = args.scope end
-    if args.kind then conds[#conds + 1] = "kind = ?"; params[#params + 1] = args.kind end
-    if tonumber(args.tier_min) then conds[#conds + 1] = "tier >= ?"; params[#params + 1] = tonumber(args.tier_min) end
-    local where = #conds > 0 and (" WHERE " .. table.concat(conds, " AND ")) or ""
-    params[#params + 1] = limit
-    params[#params + 1] = offset
-    return _out_all(db.query("SELECT " .. RETURN_COLS .. " FROM " .. tbl() .. where
-        .. " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", unpack(params, 1, #params)) or {})
 end
 
 -- ---------------------------------------------------------------------------
@@ -1804,7 +1786,8 @@ function M.reembed_scope(scope, opts)
         return nil, "reembed_scope: " .. scope .. " is the org replica — it re-embeds on sync "
             .. "when the embedder changes (force it with: memo org pull --full)"
     end
-    local cap = policy.protected(scope) and policy.capability("directive") or nil
+    local cap = policy.protected(scope) and policy.capability("directive")
+        or policy.is_rules(scope) and policy.capability("rules") or nil
 
     if opts.dry_run then
         return { would_update = tonumber(db.value("SELECT count(*) FROM " .. tbl() .. " WHERE scope = ?", scope)) or 0,
@@ -1886,6 +1869,8 @@ local function _filters(f, p, with_time)
     elseif f.scope and f.scope ~= "" then
         conds[#conds + 1] = p .. "scope = ?"; params[#params + 1] = f.scope
     end
+    -- (every scope: not the rules of a repository, which need not be the one asked about, nor in step with its files)
+    if #conds == 0 then conds[1] = p .. policy.NOT_RULES_SQL end
     if f.kind then conds[#conds + 1] = p .. "kind = ?"; params[#params + 1] = f.kind end
     if with_time then
         if f.since_us then conds[#conds + 1] = p .. "updated_at >= ?"; params[#params + 1] = f.since_us end
@@ -1908,6 +1893,16 @@ local function _filters(f, p, with_time)
     local mc, mp = _build_metadata_conds(f.metadata_filter, p)
     push_all(conds, mc); push_all(params, mp)
     return conds, params
+end
+
+-- recent{ scope, kind, tier_min, limit, offset } → the newest memories, by the filters of a search
+function M.recent(args)
+    args = args or {}
+    local conds, params = _filters({ scope = args.scope, kind = args.kind, tier_min = tonumber(args.tier_min) })
+    params[#params + 1] = math.min(tonumber(args.limit) or 20, 200)
+    params[#params + 1] = math.max(tonumber(args.offset) or 0, 0)
+    return _out_all(db.query("SELECT " .. RETURN_COLS .. " FROM " .. tbl() .. " WHERE " .. table.concat(conds, " AND ")
+        .. " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", unpack(params, 1, #params)) or {})
 end
 
 -- How importance counts in a result's score (MEMO_IMPORTANCE_CURVE): each curve's `factor(importance, β)` multiplies
@@ -2008,10 +2003,27 @@ function M._fts_sql(where)
         .. " ORDER BY s DESC LIMIT ?"
 end
 
+-- How well a row matches the question: its two signals (vec_score, fts_score), each brought to one scale by the largest
+-- there is in `lists`, blended by the weights. → function(row) → number
+function M.blender(lists, weights)
+    local max_vec, max_fts = 0, 0
+    for _, list in ipairs(lists) do
+        for _, r in ipairs(list) do
+            if (r.vec_score or 0) > max_vec then max_vec = r.vec_score end
+            if (r.fts_score or 0) > max_fts then max_fts = r.fts_score end
+        end
+    end
+    return function(r)
+        local vec_n = max_vec > 0 and (r.vec_score or 0) / max_vec or 0
+        local fts_n = max_fts > 0 and (r.fts_score or 0) / max_fts or 0
+        return weights.vector * vec_n + weights.fts * fts_n
+    end
+end
+
 -- The hybrid leg: the exact vector top N ∪ the FTS top N (N = max(50, limit)), each
 -- candidate scored on both signals, normalised by the candidates' maximum, blended
 -- wv·vec + wf·fts, times importance × decay. core_rule: the curve lifts relevant core memories
--- (_core_lift). → rows, nil, the lifted ids (or nil) | nil, err
+-- (_core_lift). → rows, nil, the lifted ids (or nil), every candidate | nil, err
 local function _search_hybrid(q, qvec, f, limit, wv, wf, ignore_decay, core_rule)
     local N = math.max(50, math.floor(tonumber(limit) or 10))
     local conds, params = _filters(f, "", true)
@@ -2082,29 +2094,63 @@ local function _search_hybrid(q, qvec, f, limit, wv, wf, ignore_decay, core_rule
             if not en then return nil, "search: db error: " .. tostring(eerr) end
         end
     end
-    if #cand == 0 then return {} end
+    if #cand == 0 then return {}, nil, nil, {} end
 
     local rows, qerr = db.query("SELECT " .. RETURN_COLS .. " FROM " .. tbl() .. " WHERE id IN ("
         .. db.placeholders(#cand) .. ")", unpack(cand, 1, #cand))
     if not rows then return nil, "search: db error: " .. tostring(qerr) end
-    local max_vec, max_fts = 0, 0
+    for _, r in ipairs(rows) do r.vec_score, r.fts_score = vec_of[r.id] or 0, fts_of[r.id] or 0 end
+    local blend_of, now_us = M.blender({ rows }, { vector = wv, fts = wf }), util.now_us()
     for _, r in ipairs(rows) do
-        r.vec_score = vec_of[r.id] or 0
-        r.fts_score = fts_of[r.id] or 0
-        if r.vec_score > max_vec then max_vec = r.vec_score end
-        if r.fts_score > max_fts then max_fts = r.fts_score end
-    end
-    local now_us = util.now_us()
-    for _, r in ipairs(rows) do
-        local vec_n = (max_vec > 0) and (r.vec_score / max_vec) or 0
-        local fts_n = (max_fts > 0) and (r.fts_score / max_fts) or 0
-        local blend = wv * vec_n + wf * fts_n
+        local blend = blend_of(r)
         r.relevance = blend * _score_row(r, blend, ignore_decay, now_us)   -- what the question matches (_core_lift)
     end
     table.sort(rows, function(a, b) return (a.score or 0) > (b.score or 0) end)
     -- the core rule reads every candidate, before the limit cuts them; the rows it lifts are kept whatever the limit
     local lift = core_rule and _core_lift(rows) or nil
-    return _trim(_core_first(rows, lift), limit), nil, lift
+    return _trim(_core_first(rows, lift), limit), nil, lift, rows
+end
+
+-- The rules of the searched projects that fit the question (luamemo.rules_fit) → list; none for a search of what is made
+-- from files, the rules themselves among it. found: every memory that was a candidate; client: rules_fit.loaded_by's.
+local function _fitting_rules(q, qvec, scopes, found, weights, client)
+    local rules_sync, fit = require("luamemo.rules_sync"), require("luamemo.rules_fit")
+    local rows, known, seen = {}, {}, {}
+    for _, s in ipairs(scopes) do
+        if policy.from_files(s) then return {} end
+        local scope = rules_sync.scope_for({ scope = s })
+        local state = not seen[scope] and rules_sync.refresh({ scope = scope })
+        seen[scope] = true
+        if state and #state.files > 0 then
+            local loaded, file_at = fit.loaded_by(client, state.files), {}
+            for _, f in ipairs(state.files) do file_at[f.path] = f end
+            local _, _, _, all = _search_hybrid(q, qvec, { scope = scope }, 50, weights.vector, weights.fts, true)
+            for _, r in ipairs(all or {}) do
+                local f = file_at[r.metadata.path]   -- (nil: the file is gone, and its memories go next)
+                r.file = f
+                -- ("manual": its tool leaves it to a person to name the file; "none": it is about no file there is)
+                if f and loaded[f.path] then known[#known + 1] = r
+                elseif f and f.when ~= "manual" and f.when ~= "none" then rows[#rows + 1] = r end
+            end
+        end
+    end
+    if #rows == 0 then return {} end
+    -- Two rules say the same as two memories do: settings.same_memory
+    local need = settings.same_memory(cfg)
+    local function alike(row, others)
+        local blob = db.value("SELECT embedding FROM " .. tbl() .. " WHERE id = ?", row.id)
+        if not blob then return false end
+        local ids, qv, yes = {}, vectors.query(vectors.unpack(blob)), false
+        for i, o in ipairs(others) do ids[i] = o.id end
+        local n, err = db.scan("SELECT embedding, emb_norm FROM " .. tbl() .. " WHERE embedding IS NOT NULL AND id IN ("
+            .. db.placeholders(#ids) .. ")", ids, function(r)
+            local ptr, bytes = r:blob_ptr(0)
+            yes = yes or vectors.cosine_ptr(ptr, bytes, r:double(1), qv) >= need
+        end)
+        if not n then error("db error: " .. tostring(err), 0) end
+        return yes
+    end
+    return fit.pick(q, found, rows, { fit = M.blender({ found, rows }, weights), known = known, alike = alike })
 end
 
 -- The temporal leg's rows for filter `f`: the `limit` nearest the window's focus, ordered and limited by
@@ -2224,6 +2270,15 @@ function M.search(args)
             pcall(function() require("luamemo.federation.client").maybe_sync({ budget_s = 3, pull_only = true }) end)
         end
     end
+    -- A repository's rules are brought in step with their files first (a few reads when nothing changed).
+    local asked = type(scope_arg) == "table" and scope_arg or { scope_arg or "" }
+    local rules_asked = policy.is_rules(scope)
+    for _, s in ipairs(asked) do
+        if policy.is_rules(s) then
+            rules_asked = true
+            require("luamemo.rules_sync").refresh({ scope = s })
+        end
+    end
     local limit = math.min(tonumber(args.limit) or 10, 100)
     local ignore_decay = args.ignore_decay and true or false
 
@@ -2277,8 +2332,8 @@ function M.search(args)
     local rrf_fetch = twindow and math.min(fetch_limit * 2, 100) or fetch_limit
 
     -- A relevant core memory first: only a curve with core_first (`bonus`), never when ranking by similarity only
-    local rows, lift
-    rows, err, lift = _search_hybrid(q, qvec, f, rrf_fetch, wv, wf, ignore_decay,
+    local rows, lift, found
+    rows, err, lift, found = _search_hybrid(q, qvec, f, rrf_fetch, wv, wf, ignore_decay,
                                      not ignore_decay and _curve().core_first)
     if not rows then return nil, err end
 
@@ -2398,7 +2453,8 @@ function M.search(args)
     -- training triple. Off by default; fail-silent; never affects results.
     -- args.skip_feedback: a system search (training / gating / evaluation), not
     -- a retrieval anyone acted on — logging it would feed learning its own probes.
-    if cfg.feedback_enabled and not args.skip_feedback and args.query and args.query ~= "" then
+    -- Nor a search of a repository's rules: nothing is learned about them.
+    if cfg.feedback_enabled and not args.skip_feedback and not rules_asked and args.query and args.query ~= "" then
         local ids = {}
         for i = 1, #final_rows do
             local r = final_rows[i]
@@ -2448,7 +2504,16 @@ function M.search(args)
         end
     end
 
-    return _out_all(final_rows)
+    -- The repository's rules that fit the question, beside the memories. Not for a search filtered on what a rule has not
+    -- (a kind, a period, …); and never a reason for the search to fail.
+    local rules
+    if args.with_rules and not filtered then
+        local rok, list = pcall(_fitting_rules, q, qvec, asked, found, weights, args.client)
+        if not rok then io.stderr:write("[luamemo] the repository's rules were not looked at: ", tostring(list), "\n") end
+        rules = rok and #list > 0 and list or nil
+    end
+
+    return _out_all(final_rows), rules
 end
 
 return M

@@ -24,7 +24,8 @@ local SECRET_NAMES = {
     ["id_rsa"] = true, ["id_dsa"] = true, ["id_ecdsa"] = true, ["id_ed25519"] = true,
 }
 local SECRET_EXTS   = { pem = true, key = true, p12 = true, pfx = true, jks = true, keystore = true }
-local SECRET_DIRS   = { [".ssh"] = true, [".aws"] = true, [".gnupg"] = true }
+-- (.git: its config can hold a remote's address with a token in it. In a worktree or a submodule it is a file.)
+local SECRET_DIRS   = { [".ssh"] = true, [".aws"] = true, [".gnupg"] = true, [".git"] = true }
 -- ".env.<variant>" is a secret (.env.local, .env.production) unless it is a
 -- committed template.
 local ENV_TEMPLATES = { example = true, sample = true, template = true, dist = true }
@@ -47,7 +48,7 @@ end
 M.is_secret = _is_secret
 
 -- exclude_patterns as Lua patterns, made once a walk: a relative path that holds one of them, anywhere, is excluded
--- (".git", "vendor/"; "*": anything within one name, "**": across directories).
+-- (".git/", "vendor/"; "*": anything within one name, "**": across directories).
 local function _exclude_patterns(excludes)
     local out = {}
     for i, pattern in ipairs(excludes) do
@@ -305,7 +306,7 @@ function M.walk(root, opts)
 
     -- Both commands are started before either is read: they run at the same time.
     local known = opts.known or {}
-    local started = util.now_us() / 1e6
+    local started = util.now_s()
     local asks_git = opts.respect_gitignore ~= false
     local git  = asks_git and _start_git(root) or nil
     local find = _start_find(root, opts)

@@ -162,12 +162,12 @@ handlers["write-many"] = function(_p)
 end
 
 -- search
--- search (luamemo.ops.search): with no --scope, every scope; the facts its query is about
+-- search (luamemo.ops.search): with no --scope, every scope but rules:; the facts its query is about
 -- come along, and tier 0 is left out unless it is asked for, as on MCP.
 handlers["search"] = function(p)
-    local rows, facts = ops.search(p, { tier_min = require("luamemo.store").DEFAULT_TIER_MIN })
+    local rows, facts, rules = ops.search(p, { tier_min = require("luamemo.store").DEFAULT_TIER_MIN })
     if not rows then return err_out(facts) end
-    out({ ok = true, results = list(rows), facts = #facts > 0 and facts or nil })
+    out({ ok = true, results = list(rows), facts = #facts > 0 and facts or nil, rules = rules })
 end
 
 -- recent
@@ -422,7 +422,7 @@ handlers["db-info"] = function(p)
     out(res)
 end
 
--- context: composite search + kg-query → formatted block
+-- context: a search, the scope's current facts and the repository's rules that fit → formatted block
 handlers["context"] = function(p)
     local store = require("luamemo.store")
     local kg    = require("luamemo.kg")
@@ -432,12 +432,13 @@ handlers["context"] = function(p)
     local no_kg = to_bool(p.no_kg) or false
     local fmt   = p.format or "text"
 
-    local mem_rows, merr = store.search({
+    local mem_rows, rules = store.search({
         query = q,
         scope = scope,
         limit = limit,
+        with_rules = true,
     })
-    if not mem_rows then mem_rows = {} end
+    if not mem_rows then mem_rows, rules = {}, nil end
 
     local kg_rows = {}
     if not no_kg and scope then
@@ -446,7 +447,7 @@ handlers["context"] = function(p)
     end
 
     if fmt == "json" then
-        out({ ok = true, memories = list(mem_rows), kg_facts = list(kg_rows) })
+        out({ ok = true, memories = list(mem_rows), kg_facts = list(kg_rows), rules = rules })
         return
     end
 
@@ -474,6 +475,15 @@ handlers["context"] = function(p)
             lines[#lines+1] = "• " .. (f.subject or "") .. " " .. (f.predicate or "") .. " " .. (f.object or "")
         end
         lines[#lines+1] = ""
+    end
+
+    if rules then
+        lines[#lines+1] = "=== THE REPOSITORY'S RULES (read the file for the whole rule) ==="
+        for _, r in ipairs(rules) do
+            lines[#lines+1] = r.file .. " — " .. r.section .. (r.about and " (about: " .. r.about .. ")" or "")
+            lines[#lines+1] = r.text
+            lines[#lines+1] = ""
+        end
     end
 
     lines[#lines+1] = "=== END CONTEXT ==="

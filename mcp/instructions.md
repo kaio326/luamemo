@@ -14,7 +14,9 @@ sessions, and a map of the codebase.
 - **Before answering about earlier work, decisions or this codebase:** call
   `memory_search` (the scope the brief names; several at once with `scopes`). When a
   result carries `facts`, they are authoritative for what is true now — memories may
-  repeat an older value.
+  repeat an older value. When it carries `rules`, follow them, each for what it is
+  `about` (nothing said: for everything): they come from this repository's rule files
+  (`file` holds the whole rule).
 - **Write as you go:** `memory_write` after a decision (`kind="decision"`), an
   established fact (`kind="fact"`) or a plan (`kind="plan"`), with a title and a body
   that stand on their own. Save what was settled, not the question that led to it.

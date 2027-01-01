@@ -45,6 +45,18 @@ memories came first for unrelated questions: MRR 0.612, against 0.802 with the b
 56.8 % and 77.4 %). The public benchmarks, where every memory has importance 1, rank every
 question the same either way. Details: [eval/README.md](eval/README.md#how-importance-weighs-in-ranking-memo_importance_curve).
 
+**The repository's rules are ranked apart.** A search also answers with at most two of
+[the repository's rules](USAGE.md#the-repositorys-rules), in a field of their own: neither the
+ranking above nor a reranker moves them, and they move no memory. A rule fits when it would
+stand among the first three had it been ranked with the memories (the same two scores and
+weights, each divided by its largest), so no embedder needs a threshold of its own. With few
+memories to stand against, in a new project, nearly every question gets two. One kept for
+several tools is told once (two rules are the same when two memories would be:
+`MEMO_DEDUP_THRESHOLD`), and none that the agent's program has loaded by itself. A search
+filtered by kind, date, `tier_max` or metadata gets none. On the same 50 real searches with
+EmbeddingGemma 2 the memories came out the same with and without rules; 10 questions got a
+rule. Of 30 questions about rules, 21 got the file they were about (static model: 15, hash: 17).
+
 ---
 
 ## Why this matters: prompt size is dominated by K

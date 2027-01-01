@@ -3,9 +3,9 @@
 -- `memo export [--scope S]… [--no-vectors] [--out FILE] [--db NAME|PATH]` — this
 -- database's (or --db's) memories and knowledge-graph facts as JSON Lines
 -- (luamemo.transfer has the format), to stdout or FILE (created 0600: it holds your
--- memories). Default: every scope but an org replica (it re-syncs). Vectors travel
--- too unless --no-vectors; `memo import` reuses them only when the target uses the
--- same embedder.
+-- memories). Default: every scope but an org replica (it re-syncs) and a repository's
+-- rules (memo index rules loads them from their files). Vectors travel too unless
+-- --no-vectors; `memo import` reuses them only when the target uses the same embedder.
 --
 --   memo export > project.jsonl
 --   memo export --db old | memo import --db new -

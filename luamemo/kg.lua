@@ -42,7 +42,7 @@
 --   M.timeline{ scope, subject, predicate }
 --     -> { row, row, ... } ordered by valid_from ASC
 --
---   M.for_query(scopes | scope | nil (every scope but codeindex:*), query, limit = 3)
+--   M.for_query(scopes | scope | nil (every scope but codeindex:* and rules:*), query, limit = 3)
 --     -> { { subject, predicate, value, since, previous = { value, until } | nil }, … }
 --     The currently valid facts whose subject / predicate words appear in a search
 --     query — memory_search and `memo search` add them to their results (KG spike 2,
@@ -260,7 +260,7 @@ function M.for_query(scopes, query, limit)
     if scopes == nil then   -- a search of every scope: every scope's facts but the code maps'
         scopes = {}
         for _, r in ipairs(db.query("SELECT DISTINCT scope FROM " .. TBL
-                .. " WHERE valid_until IS NULL AND " .. policy.NOT_CODEINDEX_SQL) or {}) do
+                .. " WHERE valid_until IS NULL AND " .. policy.NOT_FROM_FILES_SQL) or {}) do
             scopes[#scopes + 1] = r.scope
         end
     end
@@ -292,7 +292,7 @@ function M.for_query(scopes, query, limit)
     local found = {}
     for _, scope in ipairs(scopes) do
         -- (a code map's scope holds its dependency edges, not facts: never scanned here)
-        if type(scope) == "string" and scope ~= "" and not policy.is_codeindex(scope) then
+        if type(scope) == "string" and scope ~= "" and not policy.from_files(scope) then
             local had = {}
             for _, chunk in ipairs(chunks) do
                 for _, r in ipairs(db.query(chunk.sql, scope, unpack(chunk.params)) or {}) do

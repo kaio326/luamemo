@@ -1,7 +1,7 @@
 -- eval/corpus/sources.lua — the real source trees the benchmark corpus is built from.
 --
 -- A source is a project of the corpus: its code goes through `memo index ingest`'s own code
--- (scope codeindex:<name>) and its documents, instruction files and git history through
+-- (scope codeindex:<name>) and its documents and git history through
 -- `memo calibrate`'s own scan (scope repo:<name>) — so the rows are the rows luamemo writes.
 --
 --   { name, kind = "own" | "lib", root (code), scan_root (docs; nil: none),

@@ -565,7 +565,7 @@ named `bench*.db`, labelled `lm_meta bench = 1`; the builder and the runners ref
 | Part | Where the rows come from |
 |---|---|
 | Code (`codeindex:<project>`) | `memo index ingest`'s own code over real trees: the owner's repositories, the Python / Ruby / Perl standard libraries as huge single scopes (sampled with a seeded order), Node packages, Lua rocks |
-| Documents, instructions, ADRs, `ARCH:` / `DECISION:` comments, git history (`repo:<project>`) | `memo calibrate`'s scan (`luamemo.cli.calibrate.scan`) over the same projects and the READMEs under `/usr/share/doc` |
+| Documents, ADRs, `ARCH:` / `DECISION:` comments, git history (`repo:<project>`) | `memo calibrate`'s scan (`luamemo.cli.calibrate.scan`) over the same projects and the READMEs under `/usr/share/doc` |
 | Agent-written decisions, plans, facts | the owner's own notes (planner, change-log, research, per-project memory notes), split into sections as calibrate splits a README |
 | Vectors | the configuration in use (EmbeddingGemma 2, task prompts, 24,000 characters), in the real `embedding` column |
 

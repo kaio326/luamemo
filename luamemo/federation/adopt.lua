@@ -15,7 +15,8 @@
 -- COPIES — the source database is opened read-only, never modified — and is
 -- idempotent: every copied memory carries metadata.lm_adopted_from = "<source
 -- tag>:<old id>", and a re-run skips those. Copied: every non-org scope's memories
--- (org: rows are a replica — they re-sync), their reinforcements, retrieval events
+-- (org: rows are a replica — they re-sync; a repository's rules come from its files: memo
+-- index rules), their reinforcements, retrieval events
 -- (candidate ids remapped, events with no copied candidate dropped),
 -- knowledge-graph facts (deduplicated, source_memory_id remapped), observations
 -- (deduplicated, evidence remapped) and learned weights (only for scope/kind pairs
@@ -33,6 +34,8 @@ local vectors = require("luamemo.vectors")
 local M = {}
 
 M.PAGE = 300
+-- The memories that are copied (a WHERE fragment)
+M.COPIED_SQL = "scope NOT GLOB 'org:*' AND " .. require("luamemo.federation.policy").NOT_RULES_SQL
 
 local int_list = require("luamemo.federation.common").int_array
 local vec_params = require("luamemo.federation.common").vec_params   -- a vector → BLOB, norm
@@ -77,7 +80,7 @@ function M.run(source, target, opts)
         while true do
             local rows = src.query("SELECT id, scope, kind, title, body, tags, metadata, embedding, importance, "
                 .. "decay_rate, was_truncated, tier, created_at, updated_at, consolidated_at FROM lm_memories "
-                .. "WHERE scope NOT GLOB 'org:*' AND id > ? ORDER BY id LIMIT ?", cursor, M.PAGE) or {}
+                .. "WHERE " .. M.COPIED_SQL .. " AND id > ? ORDER BY id LIMIT ?", cursor, M.PAGE) or {}
             if #rows == 0 then break end
             local ok_page, perr = (opts.dry_run and function(f) f(); return true end or tgt.transaction)(function()
                 for _, r in ipairs(rows) do

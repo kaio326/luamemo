@@ -46,8 +46,9 @@ memo calibrate
    rather than settling for hash;
 2. creates the project's database (`~/.local/share/luamemo/my-app-<checksum>.db`)
    and records it in the project's `.luamemorc`, which it keeps out of git;
-3. reads what the project already knows into memories — agent instruction files,
-   ADRs, the README, `ARCH:` / `DECISION:` comments, architectural commit messages;
+3. reads what the project already knows into memories — ADRs, the README, `ARCH:` /
+   `DECISION:` comments, architectural commit messages — and loads the repository's
+   rules for coding agents (`CLAUDE.md`, `AGENTS.md`, …), which follow their files;
 4. writes the MCP entry for the clients it finds (VS Code, Cursor, Claude Desktop;
    asking first) and installs the VS Code agent plugin (`--no-mcp` and `--no-plugin`
    skip these);
@@ -83,6 +84,10 @@ searches and writes on its own — the tool descriptions tell it when.
 - **Maps your codebase.** `memo index` turns a repository into searchable files,
   symbols, imports and commit diffs, so the agent finds *where* code lives before
   grepping ([USAGE.md](USAGE.md#codebase-index)).
+- **Brings up the repository's rules.** What `CLAUDE.md`, `AGENTS.md`, and the rule
+  folders of Claude Code, Copilot and Cursor say is kept in step with the files, and
+  the rules that fit come with a search and with the code they are about, whichever
+  agent asks ([USAGE.md](USAGE.md#the-repositorys-rules)).
 - **Knows what is true now.** Facts that change — a rule, a version — are kept with
   validity windows; a search returns the current value beside the memories
   ([KG.md](KG.md)).

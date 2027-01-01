@@ -119,12 +119,15 @@ section("the knowledge graph: a search's facts never come from a code map", func
         scopes_of(kg.for_query({ "codeindex:kgx", "repo:kgx" }, "quasar")) == "repo:kgx")
     -- the Lua and SQL spellings of "the code map's scope" agree
     local agree = true
-    for _, s in ipairs({ "codeindex:a", "xcodeindex:a", "repo:codeindex:", "codeindex", "CODEINDEX:a", "" }) do
-        -- (the real constant, applied to a one-row table whose scope is `s`)
-        local excluded = tonumber(db.value("SELECT count(*) FROM (SELECT ? AS scope) WHERE " .. policy.NOT_CODEINDEX_SQL, s)) == 0
-        if policy.is_codeindex(s) ~= excluded then agree = false end
+    for _, s in ipairs({ "codeindex:a", "xcodeindex:a", "repo:codeindex:", "codeindex", "CODEINDEX:a", "",
+                         "rules:a", "xrules:a", "repo:rules:", "rules", "RULES:a" }) do
+        -- (the real constants, applied to a one-row table whose scope is `s`)
+        local function excluded(sql) return tonumber(db.value("SELECT count(*) FROM (SELECT ? AS scope) WHERE " .. sql, s)) == 0 end
+        if (policy.from_files(s) ~= nil) ~= excluded(policy.NOT_FROM_FILES_SQL) then agree = false end
+        if policy.is_rules(s) ~= excluded(policy.NOT_RULES_SQL) then agree = false end
     end
-    check("policy.is_codeindex and NOT_CODEINDEX_SQL say the same", agree)
+    check("policy.from_files and NOT_FROM_FILES_SQL say the same, is_rules and NOT_RULES_SQL too", agree)
+    check("… and both kinds are among them", policy.from_files("codeindex:a") == "codeindex" and policy.from_files("rules:a") == "rules")
     db.run("DELETE FROM lm_kg_facts WHERE scope IN ('codeindex:kgx', 'repo:kgx')")
 end)
 

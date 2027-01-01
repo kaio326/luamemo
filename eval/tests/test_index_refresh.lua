@@ -338,6 +338,14 @@ section("D. refreshed as it was made, or not at all", function()
     before, note = rows(), refresh()
     check("a sample of a tree is not refreshed into the whole of it", has(note, "can't refresh itself") and rows() == before, note)
 
+    -- A map made with --exclude by luamemo up to 0.5.4: the ".git" it wrote down left .github out as well.
+    project("old_exclude", { ["a.lua"] = fn_file("alpha"), [".github/AGENTS.md"] = "Pin every action.\n", ["dist/x.lua"] = fn_file("x") })
+    assert(index.ingest(root, { scope = SCOPE, exclude_patterns = { ".git", "dist/" } }))
+    check("(the old exclude left it out)", rows("AND title = '.github/AGENTS.md'") == 0)
+    put("b.lua", fn_file("beta"))
+    check("its next refresh takes .github in, and still leaves out what was asked", refresh() == nil
+        and rows("AND title = '.github/AGENTS.md'") == 1 and rows("AND title = 'dist/x.lua'") == 0 and rows("AND title = 'b.lua'") == 1)
+
     -- Every option a map is made with, one map each: after a change, the refreshed map is what a new ingest with the option
     -- gives, and not what one without it gives.
     local function kinds()   -- the map as it can differ by an option: paths, kinds, vectors, titles

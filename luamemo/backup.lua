@@ -169,7 +169,7 @@ local function stamp_of(file) return file:match("(" .. STAMP_SHAPE .. ")%.db$") 
 -- the database, and at another path its backups have another name (backup.auto_prefix). `path`: where the kept file
 -- is — another process may use the database under another data directory, with backups of its own elsewhere.
 local function read_record()
-    local ok, raw = pcall(db.value, "SELECT value FROM lm_meta WHERE key = ?", M.KEPT)
+    local ok, raw = pcall(db.meta, M.KEPT)
     local r = ok and type(raw) == "string" and require("luamemo.json").decode(raw) or nil
     if type(r) ~= "table" then r = {} end
     local kept = {}
@@ -267,8 +267,7 @@ function M.scheduled(cfg)
     end
     if changed then
         record.kept = held
-        local ok, werr = db.run("INSERT OR REPLACE INTO lm_meta (key, value) VALUES (?, ?)", M.KEPT,
-            require("luamemo.json").encode(record))
+        local ok, werr = db.set_meta(M.KEPT, require("luamemo.json").encode(record))
         if not ok then info.errors = { "backup: the kept backups could not be recorded (" .. tostring(werr) .. ")" } end
     end
     info.kept = M.kept()

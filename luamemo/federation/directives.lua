@@ -3,14 +3,9 @@
 -- protected core tier of the org scope — tier 3, never decaying — through the
 -- directive capability, the ONLY way anything reaches that tier there.
 --
---   directives.parse(text, name) → { { key, title, body }, ... }   (pure)
 --   directives.sync(path, opts)  → report | nil, err
 --
--- Granularity: every level-1/2 ATX section (`#` / `##`) with text is one directive; a level-2
--- title carries its document title for context ("Security — Passwords").
--- Deeper headings stay inside their section, `#` lines inside fenced code are
--- text, YAML front matter is dropped, and text before the first heading is a
--- directive titled by the file name.
+-- Granularity: every section of a document (luamemo.markdown: a `#` or `##` heading with text) is one directive.
 --
 -- Idempotent, keyed by (source, "<relpath>#<slug>"): unchanged sections are
 -- skipped, edited ones updated in place (re-embedded), new ones added, and —
@@ -26,78 +21,14 @@ local policy = require("luamemo.federation.policy")
 
 local M = {}
 
-M.MAX_FILE_BYTES = 1024 * 1024
+M.MAX_FILE_BYTES = require("luamemo.markdown").MAX_FILE_BYTES
 M.DEFAULT_EXTENSIONS = { md = true, markdown = true }
 
-local trim, is_dir = require("luamemo.util").trim, require("luamemo.util").is_dir
-
-local function slugify(s)
-    local x = s:lower():gsub("[^%w]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
-    return x ~= "" and x or "section"
-end
+local util = require("luamemo.util")
+local is_dir = util.is_dir
 
 local function basename(p) return (p:gsub("[/\\]+$", ""):match("[^/\\]+$")) or p end
 local function stem(name) return (name:gsub("%.[^%.]+$", "")) end
-
---- Split one Markdown document into directive sections. `name` is the file's
---- relative path (the key prefix).
-function M.parse(text, name)
-    text = tostring(text or ""):gsub("^\239\187\191", ""):gsub("\r\n?", "\n")   -- BOM, CRLF
-    if text:sub(1, 4) == "---\n" then                         -- YAML front matter
-        local _, e = text:find("\n%-%-%-[ \t]*\n", 4)
-        if e then text = text:sub(e + 1) end
-    end
-    local doc_title = stem(basename(name))
-    local out, seen = {}, {}
-    local h1
-    local cur = { level = 0, lines = {} }
-    local function flush()
-        local body = trim(table.concat(cur.lines, "\n"))
-        if body == "" then return end
-        local title, slug
-        if cur.level == 0 then title, slug = h1 or doc_title, "_"
-        elseif cur.level == 1 then title, slug = cur.heading, slugify(cur.heading)
-        else
-            title = h1 and (h1 .. " — " .. cur.heading) or cur.heading
-            slug  = (h1 and (slugify(h1) .. "/") or "") .. slugify(cur.heading)
-        end
-        local n = (seen[slug] or 0) + 1
-        seen[slug] = n
-        if n > 1 then slug = slug .. "-" .. n end
-        out[#out + 1] = { key = name .. "#" .. slug, title = title, body = body }
-    end
-    local fence
-    for line in (text .. "\n"):gmatch("([^\n]*)\n") do
-        local f = line:match("^ ? ? ?(```+)") or line:match("^ ? ? ?(~~~+)")
-        local hashes, heading
-        if not fence and not f then
-            hashes, heading = line:match("^(##?)[ \t]+(.-)[ \t]*$")
-            -- a closing #-run only when space-separated ("## C#" keeps its #)
-            if heading then heading = heading:gsub("^#+$", ""):gsub("[ \t]+#+$", "") end
-        end
-        if f then
-            if not fence then fence = f elseif f:sub(1, 1) == fence:sub(1, 1) and #f >= #fence then fence = nil end
-            cur.lines[#cur.lines + 1] = line
-        elseif hashes and heading ~= "" then
-            flush()
-            if #hashes == 1 then h1 = heading end
-            cur = { level = #hashes, heading = heading, lines = {} }
-        else
-            cur.lines[#cur.lines + 1] = line
-        end
-    end
-    flush()
-    return out
-end
-
-local function read_file(path)
-    local f, err = io.open(path, "rb")
-    if not f then return nil, err end
-    local data = f:read(M.MAX_FILE_BYTES + 1)
-    f:close()
-    if data and #data > M.MAX_FILE_BYTES then return nil, "larger than " .. M.MAX_FILE_BYTES .. " bytes" end
-    return data or ""
-end
 
 --- Sync the directives from a file or directory into the org scope.
 function M.sync(path, opts)
@@ -142,11 +73,11 @@ function M.sync(path, opts)
     for _, msg in ipairs(skipped) do report.errors[#report.errors + 1] = msg end
     local want, order = {}, {}
     for _, f in ipairs(files) do
-        local text, rerr = read_file(f.path)
+        local text, rerr = util.read_file(f.path, M.MAX_FILE_BYTES)
         if not text then
             report.errors[#report.errors + 1] = f.rel .. ": " .. tostring(rerr)
         else
-            for _, d in ipairs(M.parse(text, f.rel)) do
+            for _, d in ipairs(require("luamemo.markdown").sections(text, f.rel)) do
                 want[d.key] = d
                 order[#order + 1] = d
             end

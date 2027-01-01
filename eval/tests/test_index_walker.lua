@@ -67,14 +67,14 @@ for _, rel in ipairs({
     "sub/.memorc", ".pgpass", ".netrc", ".npmrc", ".pypirc", ".htpasswd",
     ".git-credentials", "certs/server.pem", "tls/private.KEY", "keystore.jks",
     "id_rsa", "home/id_ed25519", ".ssh/config", "deploy/.aws/credentials",
-    ".gnupg/pubring.kbx", "secrets/lm_master_key.txt",
+    ".gnupg/pubring.kbx", "secrets/lm_master_key.txt", ".git/config", "sub/.git/HEAD", "worktree/.git",
 }) do
     if walker.is_secret(rel) then pass("secret: " .. rel) else fail("NOT flagged as secret: " .. rel) end
 end
 for _, rel in ipairs({
     ".env.example", ".env.sample", ".env.template", "config/.env.dist", "src/env.lua",
     "environment.lua", "src/.environment", "id_rsa.pub", "keys.lua", "docs/ssh.md",
-    "monkey.lua", "README.md", "luamemo/secrets.lua",
+    "monkey.lua", "README.md", "luamemo/secrets.lua", ".github/workflows/ci.yml", ".gitignore", ".gitattributes",
 }) do
     if not walker.is_secret(rel) then pass("not secret: " .. rel) else fail("wrongly flagged as secret: " .. rel) end
 end
@@ -375,6 +375,8 @@ if not os.getenv("MEMO_DB") then
 elseif not repo then
     info("no git repo fixture — skipping CLI test")
 else
+    write(repo, "vendor/dep.lua", "return 1\n")
+    write(repo, ".github/AGENTS.md", "Pin every action.\n")
     local out = sh("./cli/memo index ingest --root " .. q(repo)
         .. " --scope codeindex:walkertest --no-gitignore --exclude build/ --dry-run")
     local listed = {}
@@ -386,8 +388,11 @@ else
     if next(listed) == nil then
         fail("CLI dry-run listed no files — output: " .. out:sub(1, 300))
     else
-        if git_internals == 0 then pass("--exclude kept the default '.git' exclude")
-        else fail("--exclude replaced the defaults: " .. git_internals .. " .git/ files walked") end
+        if git_internals == 0 then pass("git's own files are not walked")
+        else fail(git_internals .. " .git/ files walked") end
+        expect(listed, "vendor/dep.lua",    false, "--exclude kept the default excludes")
+        expect(listed, ".github/AGENTS.md", true,  "'.git/' leaves .github in")
+        expect(listed, ".gitignore",        true,  "'.git/' leaves .gitignore in")
         expect(listed, "build/out.lua", false, "--exclude pattern applied")
         expect(listed, "debug.log",     true,  "--no-gitignore passed through")
     end

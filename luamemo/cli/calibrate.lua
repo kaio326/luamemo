@@ -16,12 +16,12 @@
 --     memory per line (NDJSON) to stdout; the bash wrapper pipes it into
 --     `api write-many`. All scan progress goes to stderr.
 --
--- Sources scanned (Phase 3):
---   1. Agent instruction files (.github/copilot-instructions.md, AGENTS.md, …)
---   2. ADR / decision documents in docs/adr/, decisions/, rfcs/, …
---   3. Top-level markdown: README.md, ARCHITECTURE.md, CONTRIBUTING.md, …
---   4. Source comments tagged ARCH:, DECISION:, DESIGN:
---   5. Git commit messages (architectural language filter)
+-- Sources scanned (Phase 3; the rule files for coding agents, CLAUDE.md, AGENTS.md, …, are luamemo.rules_sync's: the
+-- wrapper runs `memo index rules`):
+--   1. ADR / decision documents in docs/adr/, decisions/, rfcs/, …
+--   2. Top-level markdown: README.md, ARCHITECTURE.md, CONTRIBUTING.md, …
+--   3. Source comments tagged ARCH:, DECISION:, DESIGN:
+--   4. Git commit messages (architectural language filter)
 --
 -- Flags (parsed by run()):
 --   --root DIR          project root for scanning (default ".")
@@ -91,76 +91,7 @@ local function emit(scope, kind, title, body, importance, tags, meta)
 end
 
 -- ---------------------------------------------------------------------------
--- Markdown section splitter
--- Splits on any heading level (# / ## / ###). Sections with < 40 chars of
--- body are skipped (badges, blank intros, etc.).
--- ---------------------------------------------------------------------------
-
-local function split_md(content, default_title)
-    local sections = {}
-    local cur_title = default_title or "Overview"
-    local cur_lines = {}
-    for line in (content .. "\n"):gmatch("([^\n]*)\n") do
-        local h = line:match("^#+%s+(.+)")
-        if h then
-            local body = trim(table.concat(cur_lines, "\n"))
-            if #body > 40 then
-                table.insert(sections, { title = trim(cur_title), body = body })
-            end
-            cur_title = h
-            cur_lines = {}
-        else
-            table.insert(cur_lines, line)
-        end
-    end
-    local body = trim(table.concat(cur_lines, "\n"))
-    if #body > 40 then
-        table.insert(sections, { title = trim(cur_title), body = body })
-    end
-    return sections
-end
-
--- ---------------------------------------------------------------------------
--- Source 1: Agent instruction files
--- Importance = 5 — these are authoritative; agents trust them above all else.
--- ---------------------------------------------------------------------------
-
-local AGENT_FILES = {
-    ".github/copilot-instructions.md",
-    ".cursorrules",
-    "AGENTS.md",
-    "CLAUDE.md",
-    ".cursor/rules",
-    ".aider.conf.yml",
-    ".copilot/instructions.md",
-}
-
-local function scan_agent_files(root, scope)
-    for _, rel in ipairs(AGENT_FILES) do
-        local path = root .. "/" .. rel
-        local content = read_file(path)
-        if content and #content > 50 then
-            io.stderr:write("  [agent-file] " .. rel .. "\n")
-            local sections = split_md(content, rel)
-            if #sections == 0 then
-                emit(scope, "fact",
-                    "Agent instructions: " .. rel,
-                    content, 5, { "calibrate", "agent-instructions" },
-                    { source = rel, calibrate = true })
-            else
-                for _, sec in ipairs(sections) do
-                    emit(scope, "fact",
-                        "Agent instructions / " .. sec.title,
-                        sec.body, 5, { "calibrate", "agent-instructions" },
-                        { source = rel, section = sec.title, calibrate = true })
-                end
-            end
-        end
-    end
-end
-
--- ---------------------------------------------------------------------------
--- Source 2: ADR / decision documents
+-- Source 1: ADR / decision documents
 -- Importance = 4 — explicit, dated architectural decisions.
 -- ---------------------------------------------------------------------------
 
@@ -188,7 +119,7 @@ local function scan_adr_files(root, scope)
 end
 
 -- ---------------------------------------------------------------------------
--- Source 3: Top-level documentation markdown
+-- Source 2: Top-level documentation markdown
 -- Importance = 3 — project-level context, less authoritative than ADRs.
 -- ---------------------------------------------------------------------------
 
@@ -204,15 +135,16 @@ local function scan_readme_files(root, scope)
         if content and #content > 100 then
             io.stderr:write("  [readme] " .. name .. "\n")
             local label = name:gsub("%.md$", "")
-            local sections = split_md(content, label)
-            for _, sec in ipairs(sections) do
+            -- (every heading level begins a section, titled by its own words)
+            for _, sec in ipairs(require("luamemo.markdown").sections(content, name, 6)) do
                 -- Skip sections that are pure badge/image lines or very short
                 local non_badge = sec.body:gsub("%[!%[.-%]%(.-%)", ""):gsub("%s", "")
                 if #non_badge > 60 then
+                    local title = sec.heading or label
                     emit(scope, "fact",
-                        label .. ": " .. sec.title,
+                        label .. ": " .. title,
                         sec.body, 3, { "calibrate", "readme" },
-                        { source = name, section = sec.title, calibrate = true })
+                        { source = name, section = title, calibrate = true })
                 end
             end
         end
@@ -220,7 +152,7 @@ local function scan_readme_files(root, scope)
 end
 
 -- ---------------------------------------------------------------------------
--- Source 4: Source comments tagged ARCH:, DECISION:, DESIGN:
+-- Source 3: Source comments tagged ARCH:, DECISION:, DESIGN:
 -- Importance = 3 — inline rationale is high-signal.
 -- ---------------------------------------------------------------------------
 
@@ -278,7 +210,7 @@ local function scan_source_comments(root, scope)
 end
 
 -- ---------------------------------------------------------------------------
--- Source 5: Git commit messages (architectural language filter)
+-- Source 4: Git commit messages (architectural language filter)
 -- Importance = 2 — useful context, but noisier than explicit docs.
 -- ---------------------------------------------------------------------------
 
@@ -415,7 +347,6 @@ end
 -- ---------------------------------------------------------------------------
 
 local function scan_all(root, scope, flags)
-    scan_agent_files(root, scope)
     scan_adr_files(root, scope)
     scan_readme_files(root, scope)
     if not flags.no_comments then

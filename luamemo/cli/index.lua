@@ -1,5 +1,5 @@
 -- luamemo.cli.index
--- `memo index` subcommands: ingest, update, refresh, search, outline, explore, status, invalidate, diff
+-- `memo index` subcommands: ingest, update, refresh, search, outline, explore, status, rules, invalidate, diff
 -- Called via: cmd_local_lua index <subcommand> [flags]
 
 local M = {}
@@ -45,7 +45,7 @@ end
 
 -- Apply the scan-related flags shared by ingest and update onto an opts table:
 --   --exclude a,b,c       comma-separated exclude patterns, ADDED to the defaults
---                         (.git, vendor/, node_modules/)
+--                         (.git/, vendor/, node_modules/)
 --   --no-gitignore        also index files git ignores (default: skip them)
 --   --extensions lua,py   narrow the walk (or "*" for all text files; default)
 --   --no-symbols          file-level index only (skip symbol extraction)
@@ -81,10 +81,18 @@ end
 -- Said once when another process is changing a code map (the lock of luamemo.index).
 local function on_wait() io.stderr:write("memo index: another process is updating the code map — waiting for it\n") end
 
--- Bring the map up to date before it is read, as the MCP tools do; what may be behind is said on stderr.
+-- Bring the map up to date before it is read, as the MCP tools do; what may be behind is said on stderr. → the state of
+-- the project's rules, for print_rules | nil
 local function refresh(index, opts)
-    local note = index.refresh(opts)
+    local note, done = index.refresh(opts)
     if note then io.stderr:write(note .. "\n") end
+    return done and done.rules
+end
+
+-- The rule files about the code just listed (index.rules_line)
+local function print_rules(index, scope, rules, ...)
+    local line = index.rules_line({ scope = scope, rules = rules }, ...)
+    if line then io.write(line, "\n") end
 end
 
 -- What an ingest or an update did, and what went wrong.
@@ -94,6 +102,10 @@ local function report(result)
     if #result.errors > 0 then
         io.write("Errors:\n")
         for _, e in ipairs(result.errors) do io.write("  " .. e .. "\n") end
+    end
+    -- (a project that keeps no rules is told nothing about them)
+    if result.rules and #result.rules.files + #result.rules.problems > 0 then
+        io.write(table.concat(require("luamemo.rules_sync").lines(result.rules), "\n"), "\n")
     end
 end
 
@@ -177,7 +189,7 @@ local function cmd_search(argv)
         limit  = tonumber(flags.limit) or 20,
     }
 
-    refresh(luamemo.index, { scope = flags.scope })
+    local rules = refresh(luamemo.index, { scope = flags.scope })
     local rows, err = luamemo.index.search(query, opts)
     if not rows then
         io.stderr:write("memo index search: " .. tostring(err) .. "\n")
@@ -194,6 +206,7 @@ local function cmd_search(argv)
             i, r.title or "", r.kind or "", location(r) or "",
             require("luamemo.util").cut_utf8(r.body or "", 120)))
     end
+    print_rules(luamemo.index, flags.scope, rules, rows)
 end
 
 -- ---------------------------------------------------------------------------
@@ -204,7 +217,7 @@ local function cmd_status(argv)
     local luamemo = setup()
     local opts = { scope = flags.scope, project = flags.project }
 
-    local fresh = luamemo.index.freshness(opts)
+    local fresh, done = luamemo.index.freshness(opts)
     local counts, err = luamemo.index.status(opts)
     if not counts then
         io.stderr:write("memo index status: " .. tostring(err) .. "\n")
@@ -217,6 +230,48 @@ local function cmd_status(argv)
         io.write(("  %-12s %d\n"):format(kind, n))
     end
     if fresh then io.write(fresh .. "\n") end
+    local rules = require("luamemo.rules_sync").status_text(opts, done)
+    if rules then io.write(rules, "\n") end
+end
+
+-- ---------------------------------------------------------------------------
+-- Subcommand: rules
+-- Load the project's rule files (as an ingest does), and list them; with a path, only those about that file.
+-- --memory-scope (memo calibrate's): where an earlier one wrote its copies of these files, which go (default: repo:<project>).
+-- ---------------------------------------------------------------------------
+local WHEN = { always = "every task", described = "when it fits", manual = "only when named",
+    none = "no file: its patterns can't be read, or can't be used" }
+
+local function cmd_rules(argv)
+    local flags, positional = parse_args(argv)
+    local util, rules_sync = require("luamemo.util"), require("luamemo.rules_sync")
+    setup()
+    local root = type(flags.root) == "string" and flags.root or util.env("MEMO__PROJECT_DIR") or "."
+    local state, err = rules_sync.start(root, { scope = flags.scope, project = flags.project, on_wait = on_wait,
+        dry_run = flags.dry_run and true or nil, memory_scope = flags.memory_scope })
+    if not state then
+        if err == rules_sync.OFF then io.write("(MEMO_RULES is off: no rules are kept)\n"); return end
+        io.stderr:write("memo index rules: " .. tostring(err) .. "\n")
+        os.exit(1)
+    end
+    local path = positional[1]
+    local list = state.files
+    if path then
+        path = path:gsub("^%./", "")
+        path = util.below(state.root, path) or path
+        list = require("luamemo.rules").covering(state.files, path)
+        if #list == 0 then io.write("(no rule file is about " .. path .. " in particular)\n"); return end
+    end
+    for _, f in ipairs(list) do
+        local when, about = WHEN[f.when], require("luamemo.rules").about(f)
+        io.write(("%-44s %-11s %s\n"):format(f.path, util.count_text(#f.sections, "section"),
+            when and about and when .. ": " .. about or when or about))
+    end
+    if path then return end
+    if #list == 0 then io.write("(no rule files in " .. state.root .. ")\n") end
+    -- (every problem: this is where the other commands, which show the first few, send for the rest)
+    io.write(flags.dry_run and "(--dry-run: nothing was written)\n" or "",
+        table.concat(rules_sync.lines(state, #state.problems), "\n"), "\n")
 end
 
 -- ---------------------------------------------------------------------------
@@ -230,13 +285,14 @@ local function cmd_outline(argv)
         os.exit(2)
     end
     local index = setup().index
-    refresh(index, { scope = flags.scope, first = path })
+    local rules = refresh(index, { scope = flags.scope, first = path })
     local res, err = index.outline(path, { scope = flags.scope })
     if not res then
         io.stderr:write("memo index outline: " .. tostring(err) .. "\n")
         os.exit(1)
     end
     io.write(index.format.outline(res.file, res.symbols), "\n")
+    print_rules(index, flags.scope, rules, { res.file }, res.symbols)
 end
 
 -- ---------------------------------------------------------------------------
@@ -354,7 +410,7 @@ local function cmd_explore(argv)
         limit = tonumber(flags.limit) or 20,
     }
 
-    refresh(luamemo.index, { scope = flags.scope })
+    local rules = refresh(luamemo.index, { scope = flags.scope })
     local res, err = luamemo.index.explore(query, opts)
     if not res then
         io.stderr:write("memo index explore: " .. tostring(err) .. "\n")
@@ -372,12 +428,13 @@ local function cmd_explore(argv)
     _print_group("callers (required_by)", res.callers)
     _print_group("callees (requires)", res.callees)
     io.write(("\ntotal unique symbols: %d\n"):format(#res.all))
+    print_rules(luamemo.index, flags.scope, rules, res.all)
 end
 
 -- ---------------------------------------------------------------------------
 -- Entry point
 -- ---------------------------------------------------------------------------
-local USAGE = "usage: memo index <ingest|update|refresh|search|outline|explore|status|invalidate|diff> [opts]\n"
+local USAGE = "usage: memo index <ingest|update|refresh|search|outline|explore|status|rules|invalidate|diff> [opts]\n"
 
 function M.run(argv)
     argv = argv or {}
@@ -392,6 +449,7 @@ function M.run(argv)
     elseif subcmd == "outline"    then cmd_outline(argv)
     elseif subcmd == "search"     then cmd_search(argv)
     elseif subcmd == "status"     then cmd_status(argv)
+    elseif subcmd == "rules"      then cmd_rules(argv)
     elseif subcmd == "invalidate" then cmd_invalidate(argv)
     elseif subcmd == "diff"       then cmd_diff(argv)
     elseif subcmd == "explore"    then cmd_explore(argv)

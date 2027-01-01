@@ -57,8 +57,9 @@ local function str(v) return (type(v) == "string" and v ~= "") and v or nil end
 
 -- ── Memories ─────────────────────────────────────────────────────────────────
 
---- Search, and the facts its query is about → rows, facts | nil, err.
---- d: the surface's defaults { scope (searched when the call names none), tier_min }.
+--- Search, and beside the memories the facts its query is about and the repository's rules that fit it
+--- (luamemo.rules_fit) → rows, facts, rules (nil: none) | nil, err.
+--- d: the surface's defaults { scope (searched when the call names none), tier_min, client (the MCP client's name) }.
 function M.search(p, d)
     d = d or {}
     local mf, err = M.json_arg(p.metadata_filter, "metadata_filter")
@@ -77,7 +78,7 @@ function M.search(p, d)
     local tier_min, tier_max = tonumber(p.tier_min), tonumber(p.tier_max)
     -- (a highest tier under the default lowest one asks for tier 0)
     if not tier_min and not (tier_max and d.tier_min and tier_max < d.tier_min) then tier_min = d.tier_min end
-    local rows, serr = require("luamemo.store").search({
+    local rows, more = require("luamemo.store").search({
         query           = query,
         scope           = scope,
         scopes          = scopes,
@@ -93,9 +94,11 @@ function M.search(p, d)
         tier_min        = tier_min,
         tier_max        = tier_max,
         ignore_decay    = to_bool(p.ignore_decay),
+        with_rules      = true,
+        client          = d.client,
     })
-    if not rows then return nil, serr end
-    return rows, require("luamemo.kg").for_query(scopes or scope, tostring(query or ""))
+    if not rows then return nil, more end
+    return rows, require("luamemo.kg").for_query(scopes or scope, tostring(query or "")), more
 end
 
 --- The newest memories → rows | nil, err (d.scope when the call names none).

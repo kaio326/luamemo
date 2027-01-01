@@ -163,6 +163,8 @@ local b = store.write({ scope = SCOPE, kind = "fact", title = "api port", body =
 local c = store.write({ scope = "codeindex:p", kind = "file", title = "src/api.lua", body = "api module", importance = 0.5 })
 assert(db.run("INSERT INTO lm_memories (scope, kind, title, body, metadata, importance, tier) "
     .. "VALUES ('org:x', 'fact', 'replica', 'org row', '{\"lm_org_id\":\"7\"}', 0.5, 2)"))
+assert(db.run("INSERT INTO lm_memories (scope, kind, title, body, metadata, importance, tier) "
+    .. "VALUES ('rules:p', 'rule', 'Style', 'tabs', '{\"path\":\"CLAUDE.md\"}', 1, 3)"))
 require("luamemo.digest").record_event(a.id, SCOPE, "praise", 0.5, "useful")
 assert(db.run("INSERT INTO lm_retrieval_feedback (scope, query, candidate_ids, created_at) "
     .. "VALUES (?, 'which driver', ?, ?)", SCOPE, db.json({ a.id, b.id }), now))
@@ -191,8 +193,8 @@ local before = count(src)
 local dry = adopt.run(src, tgt, { dry_run = true })
 check("dry-run counts, writes nothing", dry and dry.memories == 3 and count(tgt) == 0, dry and dry.memories)
 local r, err = adopt.run(src, tgt)
-check("adopt copies the project's memories (not the org replica row)", r and r.memories == 3
-    and count(tgt, " WHERE scope GLOB 'org:*'") == 0, err or (r and r.memories))
+check("adopt copies the project's memories (not the org replica row, nor its repository's rules)", r and r.memories == 3
+    and count(tgt, " WHERE scope GLOB 'org:*' OR scope GLOB 'rules:*'") == 0, err or (r and r.memories))
 check("… with reinforcement, retrieval event, graph fact, observation, learned weights",
     r and r.reinforcements == 1 and r.retrievals == 1 and r.facts == 1 and r.observations == 1 and r.weights == 1,
     r and ("%d/%d/%d/%d/%d"):format(r.reinforcements, r.retrievals, r.facts, r.observations, r.weights))
@@ -304,6 +306,15 @@ check("a fresh project joins the org database", o2:find("LINK=switched", 1, true
 check("… and takes its embedder (one embedding space per database)", rcv(rcb, "MEMO_EMBED_DIM") == "384"
     and o2:find("embedder:", 1, true), rcb)
 check("… and names the database it now uses", o2:find(A, 1, true) ~= nil, o2)
+local RO = newdb("rulesonly")
+with(RO, function(c)
+    assert(c.run("INSERT INTO lm_memories (scope, kind, title, body, metadata, importance, tier) "
+        .. "VALUES ('rules:ro', 'rule', 'Style', 'tabs', '{\"path\":\"CLAUDE.md\"}', 1, 3)"))
+end)
+local pro = project("pro", RO)
+local oro = org(pro, "link --scope repo:ro")
+check("so does one that has nothing but its repository's rules yet", oro:find("LINK=switched", 1, true) ~= nil, oro)
+org(pro, "leave --scope repo:ro")   -- (the last to leave, below, is another)
 local o3 = org(pc, "link --scope repo:c")
 check("a project with its own memories is offered adopt (not switched)", o3:find("LINK=adopt 3", 1, true)
     and rcv(slurp(pc .. "/.luamemorc"), "MEMO_DB") == C, o3)

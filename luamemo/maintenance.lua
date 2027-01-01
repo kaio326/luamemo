@@ -274,7 +274,7 @@ end
 --- The scopes that have folded memories whose review is due.
 function M.due_scopes()
     local due, p1, p2 = fold.due_clause(util.now_us())   -- (the review's own definition of "due")
-    local rows = db.query("SELECT DISTINCT scope FROM lm_memories WHERE " .. policy.NOT_CODEINDEX_SQL .. " AND " .. due, p1, p2) or {}
+    local rows = db.query("SELECT DISTINCT scope FROM lm_memories WHERE " .. policy.NOT_FROM_FILES_SQL .. " AND " .. due, p1, p2) or {}
     local out = {}
     for _, r in ipairs(rows) do out[#out + 1] = r.scope end
     return out

@@ -74,6 +74,7 @@ function M.setup(opts)
     secrets.configure(M.config)
     patterns.configure(M.config)
     index.configure(M.config)
+    require("luamemo.rules_sync").configure(M.config)
 
     -- Fail-fast embedder health check.
     local probe_ok, probe_err = M._init_embedder(M.config)

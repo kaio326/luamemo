@@ -467,10 +467,11 @@ local function _upload_path(fpath, restrict)
     local full = fpath:sub(1, 1) == "/" and fpath or (project .. "/" .. fpath)
     local dir, base = full:match("^(.*)/([^/]+)$")
     local real = dir and util.real_dir(dir ~= "" and dir or "/")
-    if not real or not (real == real_proj or real:sub(1, #real_proj + 1) == real_proj .. "/") then
+    local below = real and util.below(real_proj, real)
+    if not below and real ~= real_proj then
         return nil, "only files inside the project directory can be uploaded (" .. real_proj .. ")"
     end
-    local rel = (real == real_proj and "" or (real:sub(#real_proj + 2) .. "/")) .. base
+    local rel = (below and below .. "/" or "") .. base
     for part in rel:gmatch("[^/]+") do
         if part:sub(1, 1) == "." then return nil, "hidden files and directories can't be uploaded: " .. rel end
     end

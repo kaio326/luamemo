@@ -326,10 +326,13 @@ Tools.memory_write = {
     end,
 }
 
+local client_name   -- what the client whose request is being answered calls itself (client_seen)
+
 Tools.memory_search = {
     description = "Search memories (meaning + words), ranked by relevance, importance and age — call it "
-        .. "before answering about earlier work or decisions. `facts` in the result: the current values "
-        .. "of things that change over time — authoritative for what is true now; memories may be older.",
+        .. "before answering about earlier work or decisions. `facts` in the result: current values, "
+        .. "authoritative for what is true now. `rules`: this repository's own; follow them "
+        .. "(only for what `about` names).",
     inputSchema = {
         type = "object",
         properties = {
@@ -361,9 +364,10 @@ Tools.memory_search = {
         ensure_setup()
         -- The project's scope when the call names none; tier_min 1 hides ephemeral events
         -- unless the call passes tier_min = 0.
-        local rows, facts = ops.search(args, { scope = MEMO_SCOPE, tier_min = require("luamemo.store").DEFAULT_TIER_MIN })
+        local rows, facts, rules = ops.search(args, { scope = MEMO_SCOPE, client = client_name,
+            tier_min = require("luamemo.store").DEFAULT_TIER_MIN })
         if not rows then return nil, facts end
-        local res = { ok = true, results = rows_out(rows, to_bool(args.verbose)) }
+        local res = { ok = true, results = rows_out(rows, to_bool(args.verbose)), rules = rules }
         -- The facts the query is about ride along (KG spike 2: agents read them here;
         -- they rarely ask a separate fact tool).
         if #facts > 0 then res.facts = facts end
@@ -450,7 +454,7 @@ local _delete_key
 local function delete_token(filter, count, expires)
     local sodium = require("luamemo.native.sodium")
     _delete_key = _delete_key or sodium.random_bytes(32)
-    local db_id = require("luamemo.db").value("SELECT value FROM lm_meta WHERE key = 'db_id'")
+    local db_id = require("luamemo.db").meta("db_id")
     local mac = sodium.hmac_sha256(_delete_key, table.concat({ tostring(db_id), json.encode(filter, true),
         tostring(count), tostring(expires) }, "\n"))
     return ("%s.%d.%d"):format(util.to_hex(mac):sub(1, 32), count, expires)
@@ -886,6 +890,7 @@ local function client_seen(info, version, caps)
     local clip = require("luamemo.clients")._clip
     local rec = { name = clip(type(info) == "table" and info.name or nil) or "unknown client",
         version = clip(type(info) == "table" and info.version or nil) or "?", protocol = clip(version, 20) }
+    client_name = rec.name
     seen_clients[tostring(rec.name) .. "|" .. tostring(rec.version) .. "|" .. tostring(version)] = rec
     pcall(require("luamemo.clients").record, info, version, caps)
 end
@@ -1031,7 +1036,10 @@ Tools.memory_diary_read = {
 local function index_scope(args) return require("luamemo.index").scope_for(args) end
 
 -- Text about the map, after the line that says the map may be behind (luamemo.index.refresh's note), if any.
-local function with_note(note, text) return note and (note .. "\n" .. text) or text end
+-- (rules: index.rules_line's, under the answer)
+local function with_note(note, text, rules)
+    return (note and (note .. "\n") or "") .. text .. (rules and ("\n" .. rules) or "")
+end
 
 -- The index_* tools' project / scope parameters.
 local INDEX_PROJECT = { type = "string", description = "Default: this project." }
@@ -1055,14 +1063,15 @@ Tools.index_search = {
         ensure_setup()
         local index = require("luamemo.index")
         local scope = index_scope(args)
-        local note = index.refresh({ scope = scope })
+        local note, done = index.refresh({ scope = scope })
         local rows, err = index.search(args.query, {
             scope = scope,
             kind  = args.kind,
             limit = math.max(1, math.min(math.floor(tonumber(args.limit) or 15), 50)),
         })
         if not rows then return nil, err end
-        return with_note(note, index.format.results(rows))   -- prose, sent as it is (no JSON escapes)
+        -- (prose, sent as it is: no JSON escapes)
+        return with_note(note, index.format.results(rows), index.rules_line({ scope = scope, rules = done and done.rules }, rows))
     end,
 }
 
@@ -1082,10 +1091,11 @@ Tools.index_outline = {
         ensure_setup()
         local index = require("luamemo.index")
         local scope = index_scope(args)
-        local note = index.refresh({ scope = scope, first = args.path })
+        local note, done = index.refresh({ scope = scope, first = args.path })
         local res, err = index.outline(args.path, { scope = scope })
         if not res then return nil, err end
-        return with_note(note, index.format.outline(res.file, res.symbols))
+        return with_note(note, index.format.outline(res.file, res.symbols),
+            index.rules_line({ scope = scope, rules = done and done.rules }, { res.file }, res.symbols))
     end,
 }
 
@@ -1105,18 +1115,18 @@ Tools.index_explore = {
         ensure_setup()
         local index = require("luamemo.index")
         local scope = index_scope(args)
-        local note = index.refresh({ scope = scope })
+        local note, done = index.refresh({ scope = scope })
         local res, err = index.explore(args.query, {
             scope = scope,
             limit = math.max(1, math.min(math.floor(tonumber(args.limit) or 10), 30)),
         })
         if not res then return nil, err end
-        return with_note(note, index.format.explore(res))
+        return with_note(note, index.format.explore(res), index.rules_line({ scope = scope, rules = done and done.rules }, res.all))
     end,
 }
 
 Tools.index_status = {
-    description = "Whether a codebase map exists for this project, and its size.",
+    description = "Whether this project has a codebase map and rule files, and their size.",
     inputSchema = {
         type       = "object",
         properties = {
@@ -1128,7 +1138,7 @@ Tools.index_status = {
         ensure_setup()
         local index = require("luamemo.index")
         local scope = index_scope(args)
-        local fresh = index.freshness({ scope = scope })
+        local fresh, done = index.freshness({ scope = scope })
         local counts, err = index.status({ scope = scope })
         if not counts then return nil, err end
         local total = (counts.file or 0) + (counts.symbol or 0)
@@ -1142,7 +1152,8 @@ Tools.index_status = {
                 counts.dependency or 0, counts.diff or 0)
             if fresh then text = text .. "\n" .. fresh end
         end
-        return text   -- the counts are in it (they were sent twice)
+        local rules = require("luamemo.rules_sync").status_text({ scope = scope }, done)
+        return text .. (rules and "\n" .. rules or "")   -- the counts are in it (they were sent twice)
     end,
 }
 

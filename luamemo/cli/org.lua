@@ -74,6 +74,7 @@ usage:
 ]==]
 
 local die = require("luamemo.cli._common").die_for("org", 2)
+local count_text = require("luamemo.util").count_text
 
 local function line(k, v) io.write(("%-14s %s\n"):format(k .. ":", tostring(v))) end
 
@@ -106,8 +107,8 @@ end
 
 local function print_pull(s)
     line("org scope", s.org_scope)
-    line("pulled", ("%d new/updated, %d unchanged, %d repaired, %d removed (%d page%s%s)"):format(
-        s.upserted, s.unchanged, s.repaired, s.deleted, s.pages, s.pages == 1 and "" or "s",
+    line("pulled", ("%d new/updated, %d unchanged, %d repaired, %d removed (%s%s)"):format(
+        s.upserted, s.unchanged, s.repaired, s.deleted, count_text(s.pages, "page"),
         s.full and ", full resync" or ""))
     print_left_out(s.left_out)
     line("vectors", s.vectors_reused and "reused from the central (same embedder)" or "re-embedded locally")
@@ -236,7 +237,7 @@ local function run_dev(sub, argv)
             io.write("LINK=same\n")
         else
             local n = tonumber((require("luamemo.db").value("SELECT count(*) FROM lm_memories "
-                .. "WHERE scope NOT GLOB 'org:*'"))) or 0
+                .. "WHERE " .. require("luamemo.federation.adopt").COPIED_SQL))) or 0
             -- Only projects ON the org database count as its users (leave's last-project rule).
             registry.link(fp, fields, n == 0 and project or nil, flags.scope)
             if n == 0 then
@@ -544,8 +545,7 @@ local function run_org(sub, argv)
             prune = not flags["no-prune"], allow_empty = flags["allow-empty"] })
         if not r then die(err, 1) end
         line("org scope", r.scope)
-        line("source", ("%s (%d file%s, %d section%s)"):format(r.source, r.files, r.files == 1 and "" or "s",
-            r.sections, r.sections == 1 and "" or "s"))
+        line("source", ("%s (%s, %s)"):format(r.source, count_text(r.files, "file"), count_text(r.sections, "section")))
         line("project", r.project or "(org-wide)")
         line(r.dry_run and "would" or "directives", ("%d added, %d updated, %d unchanged, %d removed"):format(
             r.added, r.updated, r.unchanged, r.removed))

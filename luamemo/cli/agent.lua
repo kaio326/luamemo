@@ -363,16 +363,16 @@ end
 -- A note's frontmatter and body → { name, description, type }, body | nil. The keys are read line by line: `type:`
 -- is found flat (name / description / type) or nested under `metadata:`.
 local function parse_note(text)
-    local fm, body = text:match("^%-%-%-\r?\n(.-)\r?\n%-%-%-\r?\n(.*)$")
-    if not fm then return nil end
+    local fm, body = require("luamemo.markdown").front_matter(text)
+    if not fm or fm == "" then return nil end
     local fields = {}
-    for line in (fm .. "\n"):gmatch("([^\n]*)\n") do
+    for line in fm:gmatch("([^\n]*)\n") do
         local key, value = line:match("^%s*([%w_%-]+):%s*(.-)%s*$")
         if key and value ~= "" and fields[key] == nil then fields[key] = value end
     end
     local desc = (fields.description or ""):gsub('^"(.*)"$', "%1"):gsub("^'(.*)'$", "%1"):gsub('\\"', '"')
     return { name = fields.name or "", description = desc, type = fields.type or "project" },
-        (body:gsub("^%s+", ""):gsub("%s+$", ""))
+        util.trim(body)
 end
 
 -- One note into luamemo → "imported" | "updated" (its text changed since an earlier import) | "same" | "unreadable"

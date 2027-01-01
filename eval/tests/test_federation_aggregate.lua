@@ -1,6 +1,6 @@
 -- eval/tests/test_federation_aggregate.lua
 -- Phase 12.4 — org central aggregation.
---   A. directives.parse (pure): sections, document-title context, deeper
+--   A. markdown.sections (pure; a directive is one): document-title context, deeper
 --      headings, fenced code, front matter, preamble, duplicate slugs, CRLF
 --   B. directives.sync (DB, org role): add → unchanged → update in place →
 --      prune; dry-run; empty-path guard + allow_empty; source isolation; file
@@ -23,8 +23,9 @@ local check, section, finish = T.check, T.section, T.finish
 local directives = require("luamemo.federation.directives")
 
 -- ---------------------------------------------------------------------------
-section("A parse", function()
-io.write("\n--- A: directives.parse ---\n")
+section("A sections", function()
+io.write("\n--- A: markdown.sections ---\n")
+local sections = require("luamemo.markdown").sections
 local doc = table.concat({
     "---", "title: ignored", "---",
     "Intro before any heading.",
@@ -39,7 +40,7 @@ local doc = table.concat({
     "# Style",
     "Prefer small functions.",
 }, "\r\n")
-local s = directives.parse(doc, "std/security.md")
+local s = sections(doc, "std/security.md")
 check("4 sections (empty + title-only skipped)", #s == 4, #s)
 check("preamble → titled by the file name", s[1] and s[1].title == "security" and s[1].key == "std/security.md#_"
     and s[1].body == "Intro before any heading.", s[1] and s[1].title)
@@ -51,13 +52,13 @@ check("# inside fenced code is text", s[2] and s[2].body:find("# not a heading",
 check("duplicate heading → unique key", s[3] and s[3].key == "std/security.md#security/passwords-2", s[3] and s[3].key)
 check("level-1 section with text", s[4] and s[4].title == "Style" and s[4].key == "std/security.md#style")
 check("CRLF normalised", s[4] and not s[4].body:find("\r", 1, true))
-local h = directives.parse("\239\187\191## Use C#\nx\n## Closed ##\ny\n##\nz\n", "h.md")
+local h = sections("\239\187\191## Use C#\nx\n## Closed ##\ny\n##\nz\n", "h.md")
 check("BOM stripped; '## C#' keeps its #", h[1] and h[1].title == "Use C#", h[1] and h[1].title)
 check("space-separated closing #-run dropped", h[2] and h[2].title == "Closed", h[2] and h[2].title)
 check("bare '##' is text, not a heading", h[2] and h[2].body:find("##\nz", 1, true) ~= nil, h[2] and h[2].body)
-local flat = directives.parse("Just one rule.\n", "rules/plain.md")
+local flat = sections("Just one rule.\n", "rules/plain.md")
 check("no headings → one directive titled by the file", #flat == 1 and flat[1].title == "plain")
-check("empty document → none", #directives.parse("\n\n", "x.md") == 0)
+check("empty document → none", #sections("\n\n", "x.md") == 0)
 end)
 
 local lua_bin = H.lua_bin()
@@ -121,8 +122,9 @@ check("edited section updated in place", r3.updated == 1 and row2.id == row.id
     and row2.body == "Declare every variable local, always." and tonumber(row2.tier) == 3, r3.updated)
 
 put("security.md", "# Security\n## Passwords\nUse a password manager for every credential.\n")
+put("empty.md", "")   -- (a file that can't be read stops the pruning; an empty one can be)
 local r4 = directives.sync(ROOT) or {}
-check("removed section pruned", r4.removed == 1 and ndir("standards") == 3, r4.removed)
+check("removed section pruned, an empty file beside it", r4.removed == 1 and ndir("standards") == 3 and #r4.errors == 0, r4.removed)
 
 put("testing.md", "# Testing\nEvery change ships with tests.\n")
 local r5 = directives.sync(ROOT, { dry_run = true }) or {}
