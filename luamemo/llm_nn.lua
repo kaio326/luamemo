@@ -112,7 +112,8 @@ local OPEN = {
     end },
     gguf = { reader = "luamemo.nn.gguf", refusal = "luamemo's own engine (MEMO_GEN_BACKEND=nn) can't run %s: %s. "
         .. "The GGUF runtime may: MEMO_GEN_BACKEND=llama", load = function(g, k, asked, markup)
-        local trained = tonumber(g:get("llama.context_length"))   -- (one that is no number: refused by load)
+        -- (a family, or a number, that is none: refused by load)
+        local trained = tonumber(g:get(tostring(g:get("general.architecture")) .. ".context_length"))
         local m = must(require("luamemo.nn.llama").load(g, { kernels = k, ctx = math.min(asked, trained or asked) }))
         local tok = must(require("luamemo.nn.bpe").from_gguf(g))
         local chat = require("luamemo.chat")

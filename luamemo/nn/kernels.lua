@@ -169,10 +169,10 @@ M.KV = {
     f16  = { id = 1, k = "f16", v = "f16" },
     q8_0 = { id = 2, k = "q8_0", v = "f16" },
 }
---- the kinds' names, for a message
-function M.kv_names()
+--- t's keys, sorted, for a message that says what there is (M.KV's kinds, a graph's families)
+function M.names(t)
     local out = {}
-    for name in pairs(M.KV) do out[#out + 1] = name end
+    for name in pairs(t) do out[#out + 1] = name end
     table.sort(out)
     return table.concat(out, ", ")
 end
@@ -261,7 +261,7 @@ end
 --- heads of hd values → K's, V's | nil, why (a kind there is not; heads that are no whole blocks of K's type)
 function M.kv_bytes(kv, ctx, nkv, hd)
     local t = M.KV[kv]
-    if not t then return nil, ("kernels: no cache of kind %s (%s)"):format(tostring(kv), M.kv_names()) end
+    if not t then return nil, ("kernels: no cache of kind %s (%s)"):format(tostring(kv), M.names(M.KV)) end
     local kh, why = M.row_bytes(t.k, hd)
     if not kh then return nil, why end
     local heads = math.ceil(ctx / M.KV_BLOCK) * M.KV_BLOCK * nkv
@@ -468,7 +468,7 @@ local function wrap(fns, name, path)
     end
     function k.attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, ctx, npos, npad, scale, S, kq, kp, A, window)
         local t = M.KV[kv]
-        if not t then error(("kernels.attention: no cache of kind %s (%s)"):format(tostring(kv), M.kv_names()), 2) end
+        if not t then error(("kernels.attention: no cache of kind %s (%s)"):format(tostring(kv), M.names(M.KV)), 2) end
         if type(causal) ~= "boolean" then error("kernels.attention: causal is true or false, not " .. tostring(causal), 2) end
         if not (positive(n) and positive(nh) and positive(group) and nh % group == 0 and positive(hd)
                 and positive(npos) and npos >= n and count(npad) and npad >= npos and positive(ctx) and npad <= ctx
@@ -491,7 +491,7 @@ local function wrap(fns, name, path)
     end
     function k.store_v(kv, x, rows, width, Vc, pos, ctx)
         local t = M.KV[kv]
-        if not t then error(("kernels.store_v: no cache of kind %s (%s)"):format(tostring(kv), M.kv_names()), 2) end
+        if not t then error(("kernels.store_v: no cache of kind %s (%s)"):format(tostring(kv), M.names(M.KV)), 2) end
         if not (count(rows) and count(width) and count(pos) and positive(ctx) and pos + rows <= ctx
                 and ctx < 2 ^ 31 and width * ctx < 2 ^ 53) or x == nil or Vc == nil then
             error("kernels.store_v: bad count, position or pointer", 2)

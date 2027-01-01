@@ -26,7 +26,8 @@
 --                                    one (KV f16, ctx 64), bits
 --     kq…-RUN-sha SHA-256, kq…-RUN ROW HEX…  nn_fixture.KQ_RUNS (plan 7.11): K in Q8_0 (--kv q8_0), heads of 64, 32,
 --                                    128 and 192 values: every row's bits in one hash, and the pinned rows in full
---                                    (kq192f16, plan 7.12: K in F16, a prompt of 127 in a context of 127)
+--                                    (kq192f16, plan 7.12: K in F16, a prompt of 127 in a context of 127; kqwide and
+--                                    kqwidef16, plan 20.1: heads of 64 over an embedding of 96, K in Q8_0 and in F16)
 --
 -- llama_ref is the dev build over libllama, eval/nn/llama_ref.c (eval/nn/llama_ref.sh builds it); it is named here,
 -- never searched for. The pins were made with llama.cpp b11829's x86-64 build (AVX-512), the build the engine

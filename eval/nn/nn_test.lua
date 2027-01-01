@@ -41,6 +41,14 @@
 --                            spread) (F32 values around + normal() · spread, spread 0.1 when nil); B.ref = { W = { name
 --                            → { d_in, d_out, v, type } }, V = { name → values } }; B.write(path) writes the GGUF, with
 --                            o.tensors_extra added. Needs the test harness.
+--   NT.decoder_layout(o)     what a file of luamemo.nn.llama's families holds, for every writer of one → its metadata's
+--                            entries; its tensors, in the order they are drawn: { name, what (tok, norm, q, k, v, o, gate,
+--                            up, down, bias, out), layer (nil outside the layers), d_in, d_out (nil: a vector) }; the
+--                            heads' size. o: d, n_layer, n_ff, n_head, n_head_kv, vocab, ctx_train, eps; hd (the heads'
+--                            size, written as the file's own; nil: d / n_head, not in the file), base and scale (nil: not
+--                            in the file), bias (every optional one), out (given: a head of its own), arch ("llama"
+--                            when nil: the family's name, and its keys'), ffn_norm (the norm before the feed-forward, by
+--                            another name)
 --   NT.scripted(ids, n_vocab[, ctx])  → m, a stand-in for a luamemo.nn.llama model of n_vocab tokens that writes `ids`,
 --                            the last one again and again (ctx: 1000 when nil), for luamemo.nn.generate's loop; and its
 --                            logits (the float * every answer of m is written to). m:reset() starts the script over;
@@ -61,7 +69,9 @@
 --                            fn, …) whose buffers are unmapped when it ends. A read or write past a buffer's end (a
 --                            kernel, C or Lua, handed a buffer smaller than its counts say) faults at that access —
 --                            one past an ffi.new array lands in LuaJIT's heap, silently, until a later collection
---                            crashes somewhere else (plan 7.7: V's 256-position blocks written into a 12-float buffer)
+--                            crashes somewhere else (plan 7.7: V's 256-position blocks written into a 12-float buffer).
+--                            F.tensors(fn, …) → what fn(…) gives, every buffer luamemo.nn.tensor makes meanwhile being one
+--                            of F's: a model loaded and run in it can't write past any of its own. Needs the harness.
 
 local bit = require("bit")
 local ffi = require("luamemo.native.loader").ffi
@@ -105,6 +115,12 @@ function NT.fenced()
             section(name, fn, ...)
             F.release(mark)
         end
+    end
+    function F.tensors(fn, ...)
+        local tensor, with = require("luamemo.nn.tensor"), require("eval.tests._harness").with
+        local function floats(n) return F.alloc(4 * n, "float *") end
+        local function bytes(n) return F.alloc(n, "uint8_t *") end
+        return with(tensor, "floats", floats, with, tensor, "bytes", bytes, with, tensor, "mapped", bytes, fn, ...)
     end
     return F
 end
@@ -287,6 +303,44 @@ function NT.model(kv, o, make_weight, normal)
         H.write_file(path, H.gguf({ kv = kept, tensors = tensors }))
     end
     return B
+end
+
+function NT.decoder_layout(o)
+    local arch, d, ff = o.arch or "llama", o.d, o.n_ff
+    local hd = o.hd or d / o.n_head
+    local q_width, kv_width = o.n_head * hd, o.n_head_kv * hd
+    local kv = { { "general.architecture", "string", arch } }
+    local function key(name, kind, value) kv[#kv + 1] = { arch .. "." .. name, kind, value } end
+    key("embedding_length", "u32", d); key("block_count", "u32", o.n_layer); key("feed_forward_length", "u32", ff)
+    key("attention.head_count", "u32", o.n_head); key("attention.head_count_kv", "u32", o.n_head_kv)
+    key("context_length", "u32", o.ctx_train); key("attention.layer_norm_rms_epsilon", "f32", o.eps)
+    key("rope.dimension_count", "u32", hd)
+    if o.hd then key("attention.key_length", "u32", hd); key("attention.value_length", "u32", hd) end
+    if o.base then key("rope.freq_base", "f32", o.base) end
+    if o.scale then key("attention.scale", "f32", o.scale) end
+    local tensors = {}
+    local function put(name, what, layer, d_in, d_out)
+        tensors[#tensors + 1] = { name = name, what = what, layer = layer, d_in = d_in, d_out = d_out }
+    end
+    put("token_embd.weight", "tok", nil, d, o.vocab)
+    for l = 0, o.n_layer - 1 do
+        local p = "blk." .. l .. "."
+        put(p .. "attn_norm.weight", "norm", l, d)
+        put(p .. "attn_q.weight", "q", l, d, q_width); put(p .. "attn_k.weight", "k", l, d, kv_width)
+        put(p .. "attn_v.weight", "v", l, d, kv_width); put(p .. "attn_output.weight", "o", l, q_width, d)
+        put(p .. (o.ffn_norm or "ffn_norm") .. ".weight", "norm", l, d)
+        put(p .. "ffn_gate.weight", "gate", l, d, ff); put(p .. "ffn_up.weight", "up", l, d, ff)
+        put(p .. "ffn_down.weight", "down", l, ff, d)
+        if o.bias then
+            put(p .. "attn_q.bias", "bias", l, q_width); put(p .. "attn_k.bias", "bias", l, kv_width)
+            put(p .. "attn_v.bias", "bias", l, kv_width); put(p .. "attn_output.bias", "bias", l, d)
+            put(p .. "ffn_gate.bias", "bias", l, ff); put(p .. "ffn_up.bias", "bias", l, ff)
+            put(p .. "ffn_down.bias", "bias", l, d)
+        end
+    end
+    put("output_norm.weight", "norm", nil, d)
+    if o.out then put("output.weight", "out", nil, d, o.vocab) end
+    return kv, tensors, hd
 end
 
 function NT.scripted(ids, n_vocab, ctx)

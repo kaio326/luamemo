@@ -38,7 +38,10 @@
 --       L.weight(name, d_in, d_out, matmul)      tensor.weight; `matmul`: read by matmuls only, so computed as
 --                                    llama.cpp computes it (kernels.matmul_type: repacked, where it does that)
 --       L.vector(name, n, optional)              tensor.vector (nil: absent and optional)
+--       L.all_read()               refuses a file with a tensor that neither L.weight nor L.vector was asked for: a graph
+--                                    that leaves a weight out computes another model
 --       L.kernels(opts)            tensor.kernels
+--       L.refuse(why)              the architecture's own refusal → nil, L.err
 
 local ffi = require("luamemo.native.loader").ffi
 local floats = require("luamemo.native.floats")
@@ -157,7 +160,12 @@ end
 
 function M.loader(g, arch)
     local L = { c = {} }
-    local function refuse(why) L.err = arch .. ": " .. why end
+    local asked = {}   -- (the tensors' names)
+    local function refuse(why)
+        L.err = L.err or arch .. ": " .. why
+        return nil, L.err
+    end
+    L.refuse = refuse
     function L.need(field, key, default, whole, lo)
         if L.err then return end
         local v, why = M.meta(g, arch .. "." .. key, default, whole, lo)
@@ -176,6 +184,7 @@ function M.loader(g, arch)
     end
     function L.weight(name, d_in, d_out, matmul)
         if L.err then return end
+        asked[name] = true
         local w, why = M.weight(g, name, d_in, d_out)
         if not w then refuse(why); return end
         if matmul then w.type = kernels.matmul_type(w.type, d_out) end
@@ -184,9 +193,16 @@ function M.loader(g, arch)
     function L.vector(name, n, optional)
         if L.err then return end
         if optional and not g:tensor(name) then return end
+        asked[name] = true
         local v, why = M.vector(g, name, n)
         if not v then refuse(why) end
         return v
+    end
+    function L.all_read()
+        if L.err then return end
+        for _, name in ipairs(g:names()) do
+            if not asked[name] then refuse(name .. " is a tensor this graph does not compute"); return end
+        end
     end
     function L.kernels(opts)
         if L.err then return end

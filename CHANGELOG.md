@@ -438,9 +438,14 @@ when you choose that model and install it and, with `memo nn install`, the engin
 - **Added: `MEMO_GEN_BACKEND` says which engine runs a `.gguf` language model (plan Phase 9.1).** `llama` is the GGUF
   runtime (llama.cpp), and so is `auto`, the default: nothing changes until you set it. `nn` is luamemo's own engine, for
   every feature that asks the language model; for now it can run one family, SmolLM2. A file it can't run is refused with
-  what in the file is in the way, and the other engine is never used in its place. Models that luamemo lists, and folders,
-  run on its own engine whatever the setting says. `memo doctor` has a new line, `engine:`. A mistyped
+  what in the file is in the way (a weight the engine would have to leave out is one such thing), and the other engine is
+  never used in its place. Models that luamemo lists, and folders, run on its own engine whatever the setting says. `memo doctor` has a new line, `engine:`. A mistyped
   `MEMO_GEN_BACKEND` or `MEMO_GEN_MARKUP` stops a `.gguf` language model, and the warning says so.
+- **Changed (development): one decoder for the families of `.gguf` language models (plan Phase 20.1).**
+  `luamemo.nn.llama` describes a family by what its files leave unsaid and reads the rest from the file, the heads' size
+  too where it is no share of the embedding (checked bit for bit against llama.cpp). No new family yet: the same
+  answers, speed and memory as before. The engine's BERT encoder now refuses a file with a weight it does not compute, in
+  any layer.
 - **Fixed: a prompt longer than the language model's context ended the whole process.** llama.cpp aborts the program
   that gives it one: the MCP server, or `memo maintain` in the middle of its work. It took a long turn, or twenty notes in
   Chinese or full of symbols, which hold more tokens than luamemo estimated. The GGUF runtime now counts a prompt's tokens

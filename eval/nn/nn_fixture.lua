@@ -12,7 +12,7 @@
 --   F.llama_spec(), F.bert_spec(), F.quant_spec(q)  → a gguf_write spec (eval/nn/gguf_write.lua)
 --   F.QUANTS                       the quantised Llamas ({ name, seed, tok, types }): "quants", "quants2" …
 --                                    "quants4"
---   F.KQ, F.kq_spec(q), F.KQ_RUNS  the Llamas for a Q8_0 K cache ({ name, seed, hd, shift }), and the runs with one
+--   F.KQ, F.kq_spec(q), F.KQ_RUNS  the Llamas for a Q8_0 K cache ({ name, seed, hd, d, shift }), and the runs with one
 --   F.write(dir)                   → { llama = path, bert = path, and a path for each of F.QUANTS and F.KQ by its name }
 --                                    (dir must exist)
 --   F.QUANT_TOKENS, F.QUANT_RUNS   the quantised Llamas' tokens and runs ({ name, mode step | batch, n tokens })
@@ -113,40 +113,24 @@ M.VOCAB = VOCAB
 
 -- A Llama of 2 layers: o.seed, o.d (n_embd), o.vocab, o.types[layer] (q, k, v, o, gate, up, down), o.tok
 -- (token_embd's type), o.out (output.weight's type; nil: tied to token_embd), o.shift (each weight's exponent: tok, q,
--- k, v, o, gate, up, down, out), o.heads and o.kv_heads (default 4 on 2). The draws in one order, so a spec's bytes
--- depend on nothing else.
+-- k, v, o, gate, up, down, out), o.heads and o.kv_heads (default 4 on 2), o.hd (the heads' size, written as the file's
+-- own; nil: d / heads). The draws in one order (NT.decoder_layout's), so a spec's bytes depend on nothing else.
 local function llama_build(o)
     local g = stream(o.seed)
-    local d, s, vocab = o.d, o.shift, o.vocab
-    local heads, kv_heads = o.heads or HEADS, o.kv_heads or KV_HEADS
-    local hd = d / heads
-    local nkv = kv_heads * hd
-    local kv = {
-        { "general.architecture", "string", "llama" },
-        { "llama.embedding_length", "u32", d }, { "llama.block_count", "u32", 2 },
-        { "llama.feed_forward_length", "u32", FF }, { "llama.attention.head_count", "u32", heads },
-        { "llama.attention.head_count_kv", "u32", kv_heads }, { "llama.context_length", "u32", CTX },
-        { "llama.attention.layer_norm_rms_epsilon", "f32", 1e-5 }, { "llama.rope.dimension_count", "u32", hd },
-        { "llama.rope.freq_base", "f32", 10000 }, { "llama.vocab_size", "u32", vocab },
-        { "tokenizer.ggml.model", "string", "none" },
-    }
+    local kv, layout = NT.decoder_layout({ d = o.d, n_layer = 2, n_ff = FF, n_head = o.heads or HEADS,
+        n_head_kv = o.kv_heads or KV_HEADS, hd = o.hd, vocab = o.vocab, ctx_train = CTX, eps = 1e-5, base = 10000, out = o.out })
+    kv[#kv + 1] = { "llama.vocab_size", "u32", o.vocab }
+    kv[#kv + 1] = { "tokenizer.ggml.model", "string", "none" }
     local tensors = {}
-    local function w(name, wt, d_in, d_out, shift)
-        tensors[#tensors + 1] = { name = name, dims = { d_in, d_out }, type = TYPE_ID[wt], data = weight(g, wt, d_in, d_out, shift) }
+    for i, t in ipairs(layout) do
+        if t.d_out then
+            local wt = t.layer and o.types[t.layer][t.what] or o[t.what]   -- (tok and out are of no layer)
+            tensors[i] = { name = t.name, dims = { t.d_in, t.d_out }, type = TYPE_ID[wt],
+                data = weight(g, wt, t.d_in, t.d_out, o.shift[t.what]) }
+        else
+            tensors[i] = { name = t.name, dims = { t.d_in }, type = 0, data = vector(g, t.d_in, 1) }   -- (norms: no biases here)
+        end
     end
-    local function v(name, n, around) tensors[#tensors + 1] = { name = name, dims = { n }, type = 0, data = vector(g, n, around) } end
-    w("token_embd.weight", o.tok, d, vocab, s.tok)
-    for l = 0, 1 do
-        local p, t = "blk." .. l .. ".", o.types[l]
-        v(p .. "attn_norm.weight", d, 1)
-        w(p .. "attn_q.weight", t.q, d, d, s.q); w(p .. "attn_k.weight", t.k, d, nkv, s.k)
-        w(p .. "attn_v.weight", t.v, d, nkv, s.v); w(p .. "attn_output.weight", t.o, d, d, s.o)
-        v(p .. "ffn_norm.weight", d, 1)
-        w(p .. "ffn_gate.weight", t.gate, d, FF, s.gate); w(p .. "ffn_up.weight", t.up, d, FF, s.up)
-        w(p .. "ffn_down.weight", t.down, FF, d, s.down)
-    end
-    v("output_norm.weight", d, 1)
-    if o.out then w("output.weight", o.out, d, vocab, s.out) end
     return { kv = kv, tensors = tensors }
 end
 
@@ -201,15 +185,16 @@ end
 -- The Llamas for a cache with K in Q8_0 (plan 7.11), 2 heads on 1 kv head, vocab 64, tied Q8_0, small float and Q8_0
 -- weights: the head size decides what llama.cpp does to q and k first (kernels.kv_rot) — 32: nothing; 128: a rotation
 -- by the 128 × 128 matrix; 192: by the 64 × 64 one, three runs a head. (64, one run: the quantised Llama "quants".)
+-- kqwide (plan 20.1): heads of 64 values over an embedding of 96 (d; else 2 · hd), a size the file gives itself.
 M.KQ = {
     { name = "kq32", seed = 20261224, hd = 32, shift = 9 }, { name = "kq128", seed = 20261225, hd = 128, shift = 10 },
-    { name = "kq192", seed = 20261226, hd = 192, shift = 10 },
+    { name = "kq192", seed = 20261226, hd = 192, shift = 10 }, { name = "kqwide", seed = 20270101, hd = 64, d = 96, shift = 10 },
 }
 --- the gguf_write spec of an entry of M.KQ
 function M.kq_spec(q)
     local s = q.shift
-    return llama_build({ seed = q.seed, d = 2 * q.hd, heads = 2, kv_heads = 1, vocab = VOCAB, tok = "q8_0",
-        shift = { tok = 7, q = s, k = s, v = s + 1, o = s + 1, gate = s, up = s + 1, down = 11 },
+    return llama_build({ seed = q.seed, d = q.d or 2 * q.hd, hd = q.d and q.hd, heads = 2, kv_heads = 1,
+        vocab = VOCAB, tok = "q8_0", shift = { tok = 7, q = s, k = s, v = s + 1, o = s + 1, gate = s, up = s + 1, down = 11 },
         types = { [0] = { q = "f32", k = "f16", v = "bf16", o = "q8_0", gate = "q8_0", up = "f16", down = "q8_0" },
                   [1] = { q = "q8_0", k = "q8_0", v = "f16", o = "f16", gate = "bf16", up = "q8_0", down = "f16" } } })
 end
@@ -297,6 +282,9 @@ M.KQ_RUNS = {
     -- same whichever kernel computes K·q (its rounding is lost before the head); here 34 rows change
     { pin = "kq192f16", model = "kq192", kv = "f16", ctx = 127, tokens = { unpack(M.LLAMA_LONG.tokens, 1, 127) },
       rows = { 1, 2, 16, 17, 64, 126, 127 }, runs = { { name = "batch", mode = "batch", n = 127 } } },
+    -- heads whose size is the file's own, no share of the embedding (plan 20.1)
+    { pin = "kqwide", model = "kqwide", ctx = 64, tokens = first8, runs = eight },
+    { pin = "kqwidef16", model = "kqwide", kv = "f16", ctx = 64, tokens = first8, runs = eight },
 }
 
 -- one token (row by row), 7 (below the tiled matmul's 8 rows), 8, 21 (two softmax groups and a tail), 64; 256 (V's

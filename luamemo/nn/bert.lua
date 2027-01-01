@@ -33,8 +33,8 @@
 --   normalised    L2, the sum of squares in a double (llama.cpp's lmembed and llama_ref do the same)
 -- llama.cpp embeds with flash attention on (its "auto"), which sums the attention in another order; this computes
 -- its plain attention path. The difference is rounding: plan 6.7 measures both against this (G-ENG, MiniLM).
--- Refused by name (not computed): another pooling (CLS, last, rank, none), causal attention, a fused attn_qkv
--- weight, q/k norms, experts.
+-- Refused by name (not computed): another pooling (CLS, last, rank, none), causal attention, experts, and any tensor the
+-- graph does not read (a norm of q or k, …). A file whose q, k and v are fused (attn_qkv) is refused for the attn_q it lacks.
 
 local kernels = require("luamemo.nn.kernels")
 local tensor = require("luamemo.nn.tensor")
@@ -80,9 +80,6 @@ function M.load(g, opts)
     if c.n_head_kv ~= c.n_head then return nil, "bert: head_count_kv other than head_count is not computed" end
     c.hd = c.n_embd / c.n_head
     c.kq_scale = f32(1 / f32(sqrt(c.hd)))   -- llama.cpp: 1.0f/sqrtf(float(n_embd_head))
-    for _, name in ipairs({ "blk.0.attn_qkv.weight", "blk.0.attn_q_norm.weight", "blk.0.attn_k_norm.weight" }) do
-        if g:tensor(name) then return nil, ("bert: %s is not computed"):format(name:gsub("^blk%.0%.", "")) end
-    end
 
     local vocab = L.rows("token_embd.weight")
     local n_types = L.rows("token_types.weight", true)   -- (optional: without it, no type row is added)
@@ -109,6 +106,7 @@ function M.load(g, opts)
             n2w = V(p .. "layer_output_norm.weight", d), n2b = V(p .. "layer_output_norm.bias", d),
         }
     end
+    L.all_read()
     local k = L.kernels(opts)
     if L.err then return nil, L.err end
     m.k = k

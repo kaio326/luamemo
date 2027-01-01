@@ -10,8 +10,8 @@
 -- prompt in two chunks of 512 rows), the BERT's embedding of eight texts of 1 to 300 tokens, the quantised Llamas
 -- of n_embd 256 (plan 7.10: every type llama.cpp computes in blocks of 256, in every place; one per head type
 -- llama.cpp repacks elsewhere) over 24 steps and prompts of 24 and 6 tokens, and Llamas with heads of 32, 64, 128 and
--- 192 values on a cache with K in Q8_0 (plan 7.11: q and k rotated first where llama.cpp does). Here
--- the engine runs the files with the pure-Lua kernels and, when a C compiler is there, with the C library
+-- 192 values on a cache with K in Q8_0 (plan 7.11: q and k rotated first where llama.cpp does), and one whose heads'
+-- size is the file's own, no share of the embedding (plan 20.1). Here the engine runs the files with the pure-Lua kernels and, when a C compiler is there, with the C library
 -- (nnkern/build.sh), and is checked against those pins:
 --   * where this machine's libm answers the graph's calls as the pinning machine's did (the libm fingerprint,
 --     nn_fixture.libm_fingerprint, is the same: x86-64 Linux, glibc): every value bit for bit, as llama.cpp gave it;

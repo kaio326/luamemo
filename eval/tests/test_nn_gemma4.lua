@@ -18,7 +18,6 @@ local ffi = require("luamemo.native.loader").ffi
 local json = require("luamemo.json")
 local util = require("luamemo.util")
 local kernels = require("luamemo.nn.kernels")
-local tensor = require("luamemo.nn.tensor")
 local safetensors = require("luamemo.nn.safetensors")
 local spbpe = require("luamemo.nn.spbpe")
 local gemma4 = require("luamemo.nn.gemma4")
@@ -544,21 +543,12 @@ end)
 section("whatever sizes a file gives: no write past a buffer", function()
     -- (every buffer of the engine ends where memory with no access begins. A file may make any of its widths the largest)
     local FENCE = NT.fenced()
-    local function fenced(path, k, ctx)
-        local floats, bytes, mapped = tensor.floats, tensor.bytes, tensor.mapped
-        tensor.floats = function(n) return FENCE.alloc(4 * n, "float *") end
-        tensor.bytes = function(n) return FENCE.alloc(n, "uint8_t *") end
-        tensor.mapped = tensor.bytes
-        local ok, m = pcall(loaded, path, k, ctx)
-        tensor.floats, tensor.bytes, tensor.mapped = floats, bytes, mapped
-        return assert(ok and m, m)
-    end
     for _, x in ipairs({ { "the per-layer input", { P = 128, vocab = 64 } }, { "the residual", { E = 160, vocab = 64 } },
         { "the feed-forward", { vocab = 64, nh = 1 } }, { "the heads", { nh = 8, vocab = 64 } } }) do
         local model = calibrated(google("wgwg", 2, x[2]))
         local path, ids, want = converted(model), tokens(gemma4.UBATCH + 140, model.vocab), nil
         for _, k in ipairs(BEST == K and { K } or { K, BEST }) do
-            local m = fenced(path, k, 400)
+            local m = FENCE.tensors(loaded, path, k, 400)
             local got = NT.bits_of(m:prompt(ids), model.vocab)
             m:step(1)
             want = want or got

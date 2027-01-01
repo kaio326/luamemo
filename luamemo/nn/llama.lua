@@ -1,8 +1,10 @@
--- luamemo.nn.llama — a Llama-architecture language model from a GGUF file (plan Phases 6.7, 7.4): llama.cpp b11829's
--- graph with its arithmetic (D17) — a prompt as its batch path computes it, generation one token at a time as its
--- step path does; one graph over rows, a step being one row. Lua decides, the kernels compute (luamemo.nn.kernels:
--- native or the pure-Lua twin: the same floats, on arm64 only with k.exact(true) — see kernels.lua); weights are read
--- in place from the mapped file, never copied.
+-- luamemo.nn.llama — the decoder: a language model of one of the families in M.FAMILIES, today Llama's, from a GGUF file
+-- (plan Phases 6.7, 7.4, 20.1): llama.cpp b11829's graph with its arithmetic (D17) — a prompt as its batch path computes
+-- it, generation one token at a time as its step path does; one graph over rows, a step being one row, and one graph
+-- for every family, each described by what differs. (Gemma 4's "mobile" form is luamemo.nn.gemma4's: its matmuls are
+-- whole-number arithmetic.) Lua decides, the kernels compute (luamemo.nn.kernels: native or the pure-Lua twin: the same
+-- floats, on arm64 only with k.exact(true) — see kernels.lua); weights are read in place from the mapped file, never
+-- copied.
 --
 --   local m, why = llama.load(g, opts)   g: an open luamemo.nn.gguf file (kept open while m is used)
 --       opts.kernels: a luamemo.nn.kernels table (default kernels.load())
@@ -58,12 +60,13 @@
 --                 FFN, final norm and head run on those rows (a prompt's last token: one row, the step's kernels)
 --   FFN           kernels.swiglu: silu(gate)·up
 --   head          output.weight, or token_embd when the file has none (tied)
--- The per-head layout of q / k (6.3, SmolLM2-135M, every tensor checked against its Hugging Face twin):
---   blk.N.attn_q.weight [n_embd, n_head·hd]   permuted per head: GGUF row h·hd + 2i + j = HF row h·hd + j·hd/2 + i
---   blk.N.attn_k.weight [n_embd, n_kv·hd]     permuted the same way with n_head_kv          → RoPE NORM
+-- The per-head layout of q / k (6.3, SmolLM2-135M, every tensor checked against its Hugging Face twin; hd: the file's
+-- attention.key_length, or n_embd / n_head):
+--   blk.N.attn_q.weight [n_embd, n_head·hd]    permuted per head: GGUF row h·hd + 2i + j = HF row h·hd + j·hd/2 + i
+--   blk.N.attn_k.weight [n_embd, n_head_kv·hd] permuted the same way with n_head_kv         → RoPE NORM
 --   attn_v, attn_output, ffn_gate, ffn_up, ffn_down: as HF; token_embd one row per token (also the tied head)
--- Refused by name (the engine does not compute them yet): rope scaling, rope_freqs factors, experts, an n_rot other
--- than the head size.
+-- Refused by name (the engine does not compute them yet): rope scaling, experts, an n_rot other than the head size, V's
+-- heads of another size than K's, and any tensor the graph does not read (rope_freqs, a norm of q or k, …).
 
 local ffi = require("luamemo.native.loader").ffi
 local kernels = require("luamemo.nn.kernels")
@@ -87,15 +90,25 @@ local f32 = floats.f32   -- (v rounded to a float, as C's float arithmetic round
 M.KV_PAD = 256   -- llama.cpp's n_kv padding (llama-kv-cache.cpp, get_n_kv)
 M.UBATCH = 512   -- llama.cpp's default n_ubatch: a prompt is computed this many tokens at a time
 
-local Model = { arch = "llama", step = lm.step }
+local Model = { step = lm.step }
 Model.__index = Model
 
-function M.load(g, opts)
-    opts = opts or {}
-    local arch = g:get("general.architecture")
-    if arch ~= "llama" then return nil, ("llama: the file's architecture is %s, not llama"):format(tostring(arch)) end
-    local L = tensor.loader(g, "llama")
-    local c, need = L.c, L.need
+-- The families this graph computes, by the file's general.architecture: what a file of the family leaves unsaid. What
+-- it says (the sizes, the heads and their size, biases, a head of its own, RoPE's base, the scores' scale) is read from
+-- it, under the family's own keys.
+--   ffn_norm   the tensor with the norm before a layer's feed-forward
+-- The rest of the graph is the same for every entry: RoPE on adjacent pairs (llama.cpp's NORM), RMS norms, SwiGLU, no
+-- other scale. A family that differs in one of them needs a field for it here first. A weight the graph leaves out
+-- refuses the file (L.all_read). No other difference does by itself: it may stand in a key of the file that constants()
+-- does not read (a scale of the embedding or of the logits), or nowhere (how RoPE pairs the values). So a new family's
+-- keys are compared with constants(), and llama.cpp's answers for a file of it pinned (eval/nn/nn_fixture.lua).
+M.FAMILIES = {
+    llama = { ffn_norm = "ffn_norm" },
+}
+
+-- Every number the graph uses, from the file's metadata, into L.c; L.err says what is not computed.
+local function constants(g, arch, L)
+    local c, need, refuse = L.c, L.need, L.refuse
     need("n_embd", "embedding_length", nil, true, 1)
     need("n_layer", "block_count", nil, true, 1)
     need("n_ff", "feed_forward_length", nil, true, 1)
@@ -103,48 +116,70 @@ function M.load(g, opts)
     need("n_ctx_train", "context_length", nil, true, 1)
     need("eps", "attention.layer_norm_rms_epsilon", nil, false, 0)
     need("freq_base", "rope.freq_base", 10000, false, 0)   -- (llama.cpp's default when the file has none)
-    if L.err then return nil, L.err end
     need("n_head_kv", "attention.head_count_kv", c.n_head, true, 1)
-    if L.err then return nil, L.err end
-    if c.n_embd % c.n_head ~= 0 then return nil, "llama: embedding_length is not a multiple of head_count" end
-    c.hd = c.n_embd / c.n_head
-    need("n_rot", "rope.dimension_count", c.hd, true, 1)
     need("n_expert", "expert_count", 0, true, 0)
-    if L.err then return nil, L.err end
-    if c.n_rot ~= c.hd then return nil, ("llama: rope.dimension_count %d is not the head size %d"):format(c.n_rot, c.hd) end
-    if c.hd % 2 ~= 0 then return nil, "llama: the head size is odd" end
-    if c.n_head % c.n_head_kv ~= 0 then return nil, "llama: head_count is not a multiple of head_count_kv" end
-    if c.n_expert > 0 then return nil, "llama: a mixture of experts (expert_count > 0) is not computed" end
-    if c.freq_base <= 0 then return nil, "llama: rope.freq_base is not positive" end
-    local scaling = g:get("llama.rope.scaling.type")
-    if scaling ~= nil and scaling ~= "none" then
-        return nil, ("llama: rope scaling %s is not computed"):format(tostring(scaling))
+    if L.err then return end
+    -- (the heads' values: n_embd shared among them, unless the file gives their size, as Mistral Nemo's does)
+    local share = c.n_embd / c.n_head
+    need("hd", "attention.key_length", share, true, 1)
+    need("hd_v", "attention.value_length", share, true, 1)
+    need("n_rot", "rope.dimension_count", c.hd, true, 1)
+    if L.err then return end
+    if c.hd % 1 ~= 0 then return refuse("embedding_length is not a multiple of head_count") end
+    if c.hd_v ~= c.hd then
+        return refuse(("heads of another size in V (%s) than in K (%d) are not computed"):format(tostring(c.hd_v), c.hd))
     end
-    if g:tensor("rope_freqs.weight") then return nil, "llama: rope_freqs factors are not computed" end
-    local scale = g:get("llama.attention.scale")
+    if c.n_rot ~= c.hd then
+        return refuse(("rope.dimension_count %d is not the head size %d"):format(c.n_rot, c.hd))
+    end
+    if c.hd % 2 ~= 0 then return refuse("the head size is odd") end
+    if c.n_head % c.n_head_kv ~= 0 then return refuse("head_count is not a multiple of head_count_kv") end
+    if c.n_expert > 0 then return refuse("a mixture of experts (expert_count > 0) is not computed") end
+    if c.freq_base <= 0 then return refuse("rope.freq_base is not positive") end
+    local scaling = g:get(arch .. ".rope.scaling.type")
+    if scaling ~= nil and scaling ~= "none" then
+        return refuse(("rope scaling %s is not computed"):format(tostring(scaling)))
+    end
+    local scale = g:get(arch .. ".attention.scale")
     if scale ~= nil and (type(scale) ~= "number" or scale ~= scale or scale < 0) then
-        return nil, "llama: attention.scale is not a number ≥ 0"
+        return refuse("attention.scale is not a number ≥ 0")
     end
     -- llama.cpp: 1.0f/sqrtf(head size) unless the file sets a scale (0 means unset)
     c.kq_scale = (scale == nil or scale == 0) and f32(1 / f32(sqrt(c.hd))) or f32(scale)
     c.group = c.n_head / c.n_head_kv
+    c.q_width, c.kv_width = c.n_head * c.hd, c.n_head_kv * c.hd   -- (a row of q, or of the heads' outputs; of k, or v)
+end
+
+function M.load(g, opts)
+    opts = opts or {}
+    local arch = g:get("general.architecture")
+    local family = M.FAMILIES[arch]
+    if not family then
+        return nil, ("llama: the file's architecture is %s: this graph computes %s"):format(tostring(arch),
+            kernels.names(M.FAMILIES))
+    end
+    local L = tensor.loader(g, arch)
+    constants(g, arch, L)
+    if L.err then return nil, L.err end
+    local c = L.c
 
     local ctx, no = lm.context(opts.ctx, c.n_ctx_train)
-    if not ctx then return nil, "llama: " .. no end
+    if not ctx then return L.refuse(no) end
     local kv = opts.kv or "f16"
     if not kernels.KV[kv] then
-        return nil, ("llama: no KV cache of kind %s (%s)"):format(tostring(kv), kernels.kv_names())
+        return L.refuse(("no KV cache of kind %s (%s)"):format(tostring(kv), kernels.names(kernels.KV)))
     end
     -- (heads that are no whole blocks of K's type: llama.cpp aborts on them)
     local kok, kwhy = kernels.row_bytes(kernels.KV[kv].k, c.hd)
-    if not kok then return nil, ("llama: a %s KV cache does not fit this file's heads: %s"):format(kv, kwhy) end
+    if not kok then return L.refuse(("a %s KV cache does not fit this file's heads: %s"):format(kv, kwhy)) end
 
     local vocab = L.rows("token_embd.weight")
     if L.err then return nil, L.err end
     -- (a weight; `true`: read by matmuls only, so llama.cpp repacks it when it can: kernels.matmul_type)
     local W, V = L.weight, L.vector
-    local d, nkv = c.n_embd, c.n_head_kv * c.hd
-    local m = setmetatable({ g = g, c = c, constants = c, ctx = ctx, kv = kv, vocab_size = vocab, pos = 0 }, Model)
+    local d, qw, kvw = c.n_embd, c.q_width, c.kv_width
+    local m = setmetatable({ arch = arch, g = g, c = c, constants = c, ctx = ctx, kv = kv, vocab_size = vocab, pos = 0 },
+        Model)
     m.tok = W("token_embd.weight", d, vocab, false)
     -- (tied: llama.cpp loads token_embd a second time as the head — TENSOR_DUPLICATED, in the output layer's buffer,
     -- where only the matmul reads it, so it is repacked as any matmul weight; here a second view of the same bytes)
@@ -154,17 +189,18 @@ function M.load(g, opts)
     for i = 0, c.n_layer - 1 do
         local p = "blk." .. i .. "."
         m.L[i] = {
-            n1 = V(p .. "attn_norm.weight", d), n2 = V(p .. "ffn_norm.weight", d),
-            q = W(p .. "attn_q.weight", d, d, true), k = W(p .. "attn_k.weight", d, nkv, true),
-            v = W(p .. "attn_v.weight", d, nkv, true), o = W(p .. "attn_output.weight", d, d, true),
-            qb = V(p .. "attn_q.bias", d, true), kb = V(p .. "attn_k.bias", nkv, true),
-            vb = V(p .. "attn_v.bias", nkv, true), ob = V(p .. "attn_output.bias", d, true),
+            n1 = V(p .. "attn_norm.weight", d), n2 = V(p .. family.ffn_norm .. ".weight", d),
+            q = W(p .. "attn_q.weight", d, qw, true), k = W(p .. "attn_k.weight", d, kvw, true),
+            v = W(p .. "attn_v.weight", d, kvw, true), o = W(p .. "attn_output.weight", qw, d, true),
+            qb = V(p .. "attn_q.bias", qw, true), kb = V(p .. "attn_k.bias", kvw, true),
+            vb = V(p .. "attn_v.bias", kvw, true), ob = V(p .. "attn_output.bias", d, true),
             g = W(p .. "ffn_gate.weight", d, c.n_ff, true), u = W(p .. "ffn_up.weight", d, c.n_ff, true),
             dn = W(p .. "ffn_down.weight", c.n_ff, d, true),
             gb = V(p .. "ffn_gate.bias", c.n_ff, true), ub = V(p .. "ffn_up.bias", c.n_ff, true),
             db = V(p .. "ffn_down.bias", d, true),
         }
     end
+    L.all_read()
     m.k = L.kernels(opts)
     if L.err then return nil, L.err end
 
@@ -187,14 +223,14 @@ function Model:_rows(rows)
     if rows <= self.cap then return end
     rows = max(rows, min(2 * self.cap, M.UBATCH))
     local c = self.c
-    local d, nkv, ff = c.n_embd, c.n_head_kv * c.hd, c.n_ff
+    local d, qw, kvw, ff = c.n_embd, c.q_width, c.kv_width, c.n_ff
     local F = tensor.floats
-    self.x, self.h, self.Q, self.A, self.O = F(rows * d), F(rows * d), F(rows * d), F(rows * d), F(rows * d)
-    self.Kt, self.Vt, self.G, self.U = F(rows * nkv), F(rows * nkv), F(rows * ff), F(rows * ff)
+    self.x, self.h, self.Q, self.A, self.O = F(rows * d), F(rows * d), F(rows * qw), F(rows * qw), F(rows * d)
+    self.Kt, self.Vt, self.G, self.U = F(rows * kvw), F(rows * kvw), F(rows * ff), F(rows * ff)
     self.rope = F(rows * c.n_rot)
     self.xq = {}
     for _, t in pairs(kernels.VEC) do
-        if not self.xq[t] then self.xq[t] = tensor.bytes(4 * rows * max(d, ff)) end
+        if not self.xq[t] then self.xq[t] = tensor.bytes(4 * rows * max(d, qw, ff)) end
     end
     self.cap = rows
 end
@@ -230,7 +266,7 @@ end
 -- self.S and self.A (every head's output); self.rope holds the rows' angles.
 function Model:_attention(l, li, pos, n, h)
     local c, k, tr = self.c, self.k, self.trace
-    local d, hd, nh, nk, cells = c.n_embd, c.hd, c.n_head, c.n_head_kv, self.cells
+    local qw, kvw, hd, nh, nk, cells = c.q_width, c.kv_width, c.hd, c.n_head, c.n_head_kv, self.cells
     local Q, Kt, Vt, A, O = self.Q, self.Kt, self.Vt, self.A, self.O
     local npos = pos + n
     local npad = ceil(npos / M.KV_PAD) * M.KV_PAD   -- (≤ cells: npos ≤ ctx)
@@ -238,19 +274,19 @@ function Model:_attention(l, li, pos, n, h)
     linear(self, conv, l.q, h, n, Q, l.qb)
     linear(self, conv, l.k, h, n, Kt, l.kb)
     linear(self, conv, l.v, h, n, Vt, l.vb)
-    if tr then tr("Qcur", li, Q, n, d); tr("Kcur", li, Kt, n, nk * hd); tr("Vcur", li, Vt, n, nk * hd) end
+    if tr then tr("Qcur", li, Q, n, qw); tr("Kcur", li, Kt, n, kvw); tr("Vcur", li, Vt, n, kvw) end
     k.rope_norm(Q, n, nh, hd, self.rope)
     k.rope_norm(Kt, n, nk, hd, self.rope)
-    if tr then tr("Qcur_rope", li, Q, n, d); tr("Kcur_rope", li, Kt, n, nk * hd) end
+    if tr then tr("Qcur_rope", li, Q, n, qw); tr("Kcur_rope", li, Kt, n, kvw) end
     local rot = kernels.kv_rot(self.kv, hd)   -- (a quantised K: q and k rotated alike, llama.cpp's default)
-    if rot then k.fwht(Q, n, nh * hd, rot); k.fwht(Kt, n, nk * hd, rot) end
+    if rot then k.fwht(Q, n, qw, rot); k.fwht(Kt, n, kvw, rot) end
     -- into the cache at positions pos …: the rows' k as they come ([cells][n_head_kv][hd]) in K's type, their v as
     -- channels of those positions (kernels.store_v: V transposed in blocks)
     local kc, vc, kt = self.kc[li], self.vc[li], kernels.KV[self.kv].k
-    local kr = kernels.row_bytes(kt, nk * hd)   -- (a position's K)
+    local kr = kernels.row_bytes(kt, kvw)   -- (a position's K)
     if kt == "f32" then ffi.copy(kc + pos * kr, Kt, n * kr)
-    else k.quant(kt, Kt, n, nk * hd, kc + pos * kr) end
-    k.store_v(self.kv, Vt, n, nk * hd, vc, pos, cells)
+    else k.quant(kt, Kt, n, kvw, kc + pos * kr) end
+    k.store_v(self.kv, Vt, n, kvw, vc, pos, cells)
     -- every row and head (head i reads kv head floor(i / group)) in one call: K·q, the softmax, V·p
     local kq, kp
     if tr then kq, kp = tensor.floats(n * nh * npad), tensor.floats(n * nh * npad) end
@@ -263,10 +299,10 @@ function Model:_attention(l, li, pos, n, h)
                 tr("kq", li, kq + r, 1, vis, i, t); tr("kq_soft_max", li, kp + r, 1, vis, i, t)
             end
         end
-        tr("kqv_out", li, A, n, d)
+        tr("kqv_out", li, A, n, qw)
     end
     linear(self, {}, l.o, A, n, O, l.ob)
-    if tr then tr("attn_out", li, O, n, d) end
+    if tr then tr("attn_out", li, O, n, c.n_embd) end
 end
 
 -- Layer li's feed-forward for n rows: h (ffn_norm's output) → self.O (ffn_out), through self.G (gate) and self.U (up,
@@ -334,7 +370,7 @@ end
 
 function Model:prompt(ids, opts)
     local want = opts and opts.logits or "last"
-    if want ~= "last" and want ~= "all" then error("llama: prompt's logits are \"last\" or \"all\"", 2) end
+    if want ~= "last" and want ~= "all" then error(self.arch .. ": prompt's logits are \"last\" or \"all\"", 2) end
     local n = lm.tokens(self, ids)
     local all
     if want == "all" then
