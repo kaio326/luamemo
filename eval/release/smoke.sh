@@ -12,6 +12,8 @@
 # Env: LUAROCKS (default luarocks), LUAJIT (default luajit), SMOKE_KEEP=1 keeps the tree,
 # SMOKE_GGUF_BUNDLE=<luamemo-gguf-X.Y.Z-<os>-<arch>.tar.gz>: also check that this prebuilt
 # runtime loads through the installed rock (the release passes the one it is about to publish).
+# SMOKE_NNKERN_BUNDLE=<luamemo-nnkern-X.Y.Z-<os>-<arch>.tar.gz>: also install the own engine's kernels from this archive
+# (memo nn install, the archive's folder standing for the release's page) and run a tiny language model on them.
 # Prints one PASS / FAIL line per check; exit 1 when any fails. The tree, home and
 # project are temporary: nothing on this machine is read or changed.
 set -uo pipefail
@@ -33,6 +35,7 @@ lr() { env -u LUA_PATH -u LUA_CPATH -u LUA_PATH_5_1 -u LUA_CPATH_5_1 "$LUAROCKS"
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 [[ "$SPEC" == /* ]] || SPEC="$PWD/$SPEC"
 [[ -z "${SMOKE_GGUF_BUNDLE:-}" || "$SMOKE_GGUF_BUNDLE" == /* ]] || SMOKE_GGUF_BUNDLE="$PWD/$SMOKE_GGUF_BUNDLE"
+[[ -z "${SMOKE_NNKERN_BUNDLE:-}" || "$SMOKE_NNKERN_BUNDLE" == /* ]] || SMOKE_NNKERN_BUNDLE="$PWD/$SMOKE_NNKERN_BUNDLE"
 SMOKE_TMP="${TMPDIR:-/tmp}"
 WORK=$(mktemp -d "${SMOKE_TMP%/}/luamemo-smoke.XXXXXX")
 TREE="$WORK/tree" HOMEDIR="$WORK/home" PROJ="$WORK/project"
@@ -86,15 +89,19 @@ dep_path() {
 }
 DEP_PATH="$(lr path --lr-path 2>/dev/null);$(dep_path "${LUA_PATH:-}")"
 DEP_CPATH="$(lr path --lr-cpath 2>/dev/null);$(dep_path "${LUA_CPATH:-}")"
-bad=$(cd "$WORK" && "${RUN[@]}" LUA_PATH="$TREE/share/lua/5.1/?.lua;$TREE/share/lua/5.1/?/init.lua;$DEP_PATH;;" \
-    LUA_CPATH="$DEP_CPATH;;" "$LUAJIT" -e "local bad = {}
+# tree_lua ARG…: luajit on the tree's modules and the dependencies', never the checkout's
+tree_lua() {
+    (cd "$WORK" && "${RUN[@]}" LUA_PATH="$TREE/share/lua/5.1/?.lua;$TREE/share/lua/5.1/?/init.lua;$DEP_PATH;;" \
+        LUA_CPATH="$DEP_CPATH;;" "$LUAJIT" "$@" 2>&1)
+}
+bad=$(tree_lua -e "local bad = {}
 for name in ('$mods'):gmatch('%S+') do
     local where = package.searchpath(name, package.path)
     local ok, err = pcall(require, name)
     if not ok then bad[#bad+1] = name .. ': ' .. tostring(err):sub(1, 120)
     elseif not (where or ''):find('$TREE', 1, true) then bad[#bad+1] = name .. ' loaded from ' .. tostring(where) end
 end
-io.write(table.concat(bad, '; '))" 2>&1)
+io.write(table.concat(bad, '; '))")
 n=$(wc -w <<<"$mods")
 if [[ -z "$bad" && "$n" -gt 50 ]]; then pass "all $n modules load from the tree"; else fail "all modules load from the tree" "$bad"; fi
 
@@ -246,14 +253,65 @@ if command -v cc >/dev/null 2>&1; then
 fi
 [[ -z "${SMOKE_GGUF_BUNDLE:-}" ]] || bundle_check "the release's prebuilt runtime loads through the installed rock" "$SMOKE_GGUF_BUNDLE"
 
+# ── The own engine: a tiny language model on the installed rock, without its C kernels and with them ──
+nn_model=$(cd "$REPO" && "$LUAJIT" eval/release/smoke_nn.lua write "$WORK" 2>&1)
+nn_run() { tree_lua "$REPO/eval/release/smoke_nn.lua" run "$nn_model"; }
+pure=$(nn_run)
+NL=$'\n'   # (by name: bash 3.2, macOS's, reads $'…' otherwise inside a quoted ${…})
+if [[ "$pure" == "pure$NL"* ]]; then pass "the own engine runs a language model without C kernels"
+else fail "the own engine runs a language model without C kernels" "$nn_model | $pure"; fi
+# nn_install NAME WANT [ARG…]: memo nn install ARG…, whose output must hold WANT; then the same tokens on those kernels
+nn_install() {
+    local name="$1" want="$2"; shift 2
+    rm -f "$HOMEDIR/.local/share/luamemo/native/nnkern.so"
+    out=$(cd "$PROJ" && "${RUN[@]}" ${NN_INIT:+"LUA_INIT=$NN_INIT"} memo nn install "$@" 2>&1); rc=$?
+    out2=$(nn_run)
+    if [[ $rc -eq 0 && "$out" == *"$want"* && "$out2" == "native$NL${pure#*"$NL"}" ]]; then pass "$name"
+    else fail "$name" "$out | $out2"; fi
+}
+NN_INIT=""
+if [[ -n "${SMOKE_NNKERN_BUNDLE:-}" ]]; then
+    # The archive as the release will hold it, in a folder that stands for the release's page; the checksum is the rock's
+    # own when it has them (a release's rock), else the one of this file.
+    mkdir -p "$WORK/page/releases/download/v$VERSION" && cp "$SMOKE_NNKERN_BUNDLE" "$WORK/page/releases/download/v$VERSION/"
+    cat > "$WORK/page.lua" <<EOF
+local real_require = require
+function require(name)
+    local m = real_require(name)
+    if name == "luamemo.native.prebuilt" then m.REPO_URL = "file://$WORK/page" end
+    if name == "luamemo.native.prebuilt_sums" and not m.version then
+        m.version = "$VERSION"
+        m.nnkern = { [real_require("luamemo.native.prebuilt").platform()] = { asset = "$(basename "$SMOKE_NNKERN_BUNDLE")",
+            sha256 = real_require("luamemo.fetch").sha256_file("$SMOKE_NNKERN_BUNDLE") } }
+    end
+    return m
+end
+EOF
+    NN_INIT="@$WORK/page.lua"
+    nn_install "memo nn install: the release's prebuilt kernels, and the engine gives the same tokens on them" "downloading "
+    # (root's tar would keep the owner of whoever packed the archive: the ci job no-compiler runs this as root, on one
+    # another user packed)
+    if [[ -O "$HOMEDIR/.local/share/luamemo/native/nnkern.so" ]]; then pass "… and they are this user's, whoever packed them"
+    else fail "… and they are this user's, whoever packed them" "$(ls -ln "$HOMEDIR/.local/share/luamemo/native" 2>&1)"; fi
+fi
+if command -v cc >/dev/null 2>&1; then
+    nn_install "memo nn install --build: built from the rock's source, and the engine gives the same tokens on them" \
+        "building " --build
+elif [[ -z "${SMOKE_NNKERN_BUNDLE:-}" ]]; then
+    out=$(cd "$PROJ" && "${RUN[@]}" memo nn install 2>&1); rc=$?
+    [[ $rc -eq 1 && "$out" == *"needs a C compiler"* ]] && pass "memo nn install without a compiler says what it needs" \
+        || fail "memo nn install without a compiler says what it needs" "$out"
+fi
+
 # ── What the rock copies ─────────────────────────────────────────────────────────
 for f in mcp/server.lua mcp/instructions.md hooks/claude/pre_compact.sh hooks/claude/post_message.sh \
-         hooks/claude/_save.sh hooks/hooks.json gguf/build.sh gguf/gguf_shim.c; do
+         hooks/claude/_save.sh hooks/hooks.json gguf/build.sh gguf/gguf_shim.c nnkern/build.sh nnkern/nnkern.c; do
     [[ -f "$ROCKDIR/$f" ]] || fail "the rock ships $f"
 done
-[[ -f "$ROCKDIR/gguf/gguf_shim.so" ]] && fail "no built gguf_shim.so in the rock"
+built=$(find "$ROCKDIR" -name '*.so' | head -3)
+[[ -z "$built" ]] || fail "no built library in the rock" "$built"
 [[ -e "$ROCKDIR/eval" ]] && fail "no eval/ in the rock (the eval kit is a release asset)"
-pass "the rock ships mcp/, hooks/, gguf/ (the shim's source; no built .so, no eval/ checked above)"
+pass "the rock ships mcp/, hooks/, gguf/ and nnkern/ (sources; no built .so, no eval/ checked above)"
 
 echo ""
 if [[ $FAILS -eq 0 ]]; then echo "smoke: all checks passed ($VERSION)"; exit 0; fi

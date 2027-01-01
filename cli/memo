@@ -321,6 +321,16 @@
 #                    release's prebuilt one for this machine, checked against the checksum
 #                    the install ships)
 #
+#   memo nn         [status | install [--build]]
+#                   (the C kernels of luamemo's own engine, which the language model
+#                    gemma-4-E2B needs: where they are, whether this machine can use them,
+#                    what CPU instructions they are built for; install downloads this
+#                    release's prebuilt ones, checked against the checksum the install ships,
+#                    and keeps the fastest this CPU can run — where the release has none for
+#                    this machine, or they don't load here, it builds them from the package's
+#                    source, one C file, which needs a C compiler; --build: build them from
+#                    source even where a prebuilt one exists)
+#
 #   memo model      [status | install [NAME] [--quiet]]
 #                   (the models luamemo lists — potion-base-8M-f16 and potion-base-8M-q8, the
 #                    static embedder's models in half precision and in 8 bits, and
@@ -2596,6 +2606,7 @@ case "$sub" in
     mcp)     cmd_mcp "$@" ;;
     agent)   cmd_agent "$@" ;;
     gguf)    cmd_gguf "$@" ;;
+    nn)      cmd_local_lua nn "$@" ;;
     model)   cmd_local_lua model "$@" ;;
     backup)  cmd_local_lua backup "$@" ;;
     export)  cmd_local_lua export "$@" ;;

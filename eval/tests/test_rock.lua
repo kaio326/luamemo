@@ -36,10 +36,12 @@ if have("cc") then
         "memo mcp with gguf_ffi loads every luamemo module from the tree",
         "gguf/build.sh --where names the shim memo looks for",
         "a prebuilt-runtime tarball (the release's layout) loads through the installed rock",
+        "the own engine runs a language model without C kernels",
+        "memo nn install --build: built from the rock's source, and the engine gives the same tokens on them",
     }) do
         if not out:find("PASS  " .. name, 1, true) then missing[#missing + 1] = name end
     end
-    check("… including the GGUF embedder checks (a C compiler is here)", #missing == 0, table.concat(missing, "; "))
+    check("… including the GGUF embedder's and the own engine's checks (a C compiler is here)", #missing == 0, table.concat(missing, "; "))
 end
 end)
 

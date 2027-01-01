@@ -146,15 +146,16 @@ section("the native library: built by nnkern/build.sh, loaded, nothing linked it
             .. "memmove, the thread pool's (pthreads, clock_gettime, sigfillset, dladdr, dlopen), arm64's getauxval "
             .. "and the C runtime's own", #extra == 0, table.concat(extra, " "))
     end
-    -- the same source under each compiler the build names, for this CPU and portable, with build.sh's -Werror: a
-    -- helper that only one CPU's path calls, left defined everywhere, is an error in clang's build (macOS builds with
-    -- clang; plan 7.4)
+    -- the same source under each compiler the build names, for this CPU and portable, without a warning (build.sh itself
+    -- only shows them): a helper that only one CPU's path calls, left defined everywhere, is one in clang's build (macOS
+    -- builds with clang; plan 7.4)
     for _, cc in ipairs({ "gcc", "clang" }) do
         if (H.sh("command -v " .. cc)) ~= "" then
             for _, opt in ipairs({ "", "--portable" }) do
-                local out, code = H.sh(("CC=%s XDG_DATA_HOME=%s bash nnkern/build.sh %s"):format(cc,
+                local out, code = H.sh(("CC=%s XDG_DATA_HOME=%s bash nnkern/build.sh %s 2>&1"):format(cc,
                     q(base .. "/cc-" .. cc .. opt), opt))
-                check(("%s builds it%s, warning-free"):format(cc, opt == "" and "" or " " .. opt), code == 0, out)
+                check(("%s builds it%s, warning-free"):format(cc, opt == "" and "" or " " .. opt), code == 0
+                    and not out:find("warning", 1, true), out)
             end
         end
     end
@@ -164,8 +165,7 @@ section("load: modes, a missing library, a stale one, a file that is no library"
     local k = assert(kernels.load({ kernels = "auto", path = base .. "/none.so" }))
     check("auto without a library: the twin", k.name == "pure")
     local n, why = kernels.load({ kernels = "native", path = base .. "/none.so" })
-    check("native without a library: an error naming it and nnkern/build.sh",
-        n == nil and why:find("none.so", 1, true) and why:find("nnkern/build.sh", 1, true), why)
+    check("native without a library: an error naming it", n == nil and why:find("none.so", 1, true), why)
     local b, bwhy = kernels.load({ kernels = "fast" })
     check("an unknown mode is refused", b == nil and bwhy:find("auto, native or pure", 1, true), bwhy)
     H.write_file(base .. "/junk.so", "not a library")
@@ -173,22 +173,14 @@ section("load: modes, a missing library, a stale one, a file that is no library"
     check("a file that is no library: an error naming it, also in auto (never a silent fall back)",
         j == nil and jwhy:find("junk.so", 1, true) and jwhy:find("can't be loaded", 1, true), jwhy)
     if have_cc then
-        H.write_file(base .. "/old.c", "int nn_abi(void) { return 0; }\n")
-        H.sh(("cc -shared -fPIC %s -o %s"):format(q(base .. "/old.c"), q(base .. "/old.so")))
-        local o, owhy = kernels.load({ path = base .. "/old.so" })
+        local o, owhy = kernels.load({ path = NT.stand_in(base .. "/old.so", { abi = 0 }) })
         check("a library of another ABI: named, with the ABI it has and the one needed",
             o == nil and owhy:find("old.so", 1, true) and owhy:find("ABI 0", 1, true)
                 and owhy:find("needs " .. kernels.ABI, 1, true), owhy)
         -- this luamemo's ABI and every function but one dequantisation: refused at load, naming it
-        local src = { ("int nn_abi(void) { return %d; }"):format(kernels.ABI) }
-        for _, fn in ipairs(kernels.symbols()) do
-            if fn ~= "nn_abi" and fn ~= "nn_dequant_q6_k" then src[#src + 1] = ("void %s(void) {}"):format(fn) end
-        end
-        H.write_file(base .. "/part.c", table.concat(src, "\n") .. "\n")
-        H.sh(("cc -shared -fPIC %s -o %s"):format(q(base .. "/part.c"), q(base .. "/part.so")))
-        local p, pwhy = kernels.load({ path = base .. "/part.so" })
-        check("a library of this ABI missing a kernel: refused at load, naming the kernel and nnkern/build.sh",
-            p == nil and (pwhy or ""):find("has no nn_dequant_q6_k", 1, true) and pwhy:find("nnkern/build.sh", 1, true), pwhy)
+        local p, pwhy = kernels.load({ path = NT.stand_in(base .. "/part.so", { without = "nn_dequant_q6_k" }) })
+        check("a library of this ABI missing a kernel: refused at load, naming the kernel",
+            p == nil and (pwhy or ""):find("has no nn_dequant_q6_k", 1, true), pwhy)
     end
 end)
 
@@ -265,22 +257,11 @@ section("instruction sets: a library needs what this CPU has, one for another CP
     -- the logic, whatever this CPU: libraries of this ABI with every function, saying what they need and what the
     -- CPU has
     if have_cc then
-        local function fake(name, built, cpu)
-            local src = { ("int nn_abi(void) { return %d; }"):format(kernels.ABI),
-                          ("unsigned nn_isa_built(void) { return %du; }"):format(built),
-                          ("unsigned nn_isa_cpu(void) { return %du; }"):format(cpu) }
-            for _, fn in ipairs(kernels.symbols()) do
-                if fn ~= "nn_abi" and fn ~= "nn_isa_built" and fn ~= "nn_isa_cpu" then src[#src + 1] = ("void %s(void) {}"):format(fn) end
-            end
-            H.write_file(base .. "/" .. name .. ".c", table.concat(src, "\n") .. "\n")
-            H.sh(("cc -shared -fPIC %s -o %s"):format(q(base .. "/" .. name .. ".c"), q(base .. "/" .. name .. ".so")))
-            return base .. "/" .. name .. ".so"
-        end
+        local function fake(name, built, cpu) return NT.stand_in(base .. "/" .. name .. ".so", { built = built, cpu = cpu }) end
         for _, mode in ipairs({ "auto", "native" }) do
             local k, why = kernels.load({ kernels = mode, path = fake("isa_v4", 0x07, 0x03) })
-            check(("%s: a library for v2,v3,v4 on a CPU with v2,v3: refused, naming v4, the crash it avoids and the "
-                .. "rebuild"):format(mode), k == nil and (why or ""):find("does not have (v4)", 1, true)
-                    and why:find("crash", 1, true) and why:find("nnkern/build.sh", 1, true), why)
+            check(("%s: a library for v2,v3,v4 on a CPU with v2,v3: refused, naming v4 and the crash it avoids")
+                :format(mode), k == nil and (why or ""):find("does not have (v4)", 1, true) and why:find("crash", 1, true), why)
         end
         local k, why = kernels.load({ path = fake("isa_unknown", 0x103, 0x1f) })
         check("a library needing a set no name has: refused, the bit named", k == nil
@@ -375,8 +356,7 @@ section("instruction sets: a library needs what this CPU has, one for another CP
             for _, mode in ipairs({ "auto", "native" }) do
                 local k, why = kernels.load({ kernels = mode, path = pick.path })
                 check(("%s: a real library built for %s, which this CPU lacks: refused, naming %s, the process alive")
-                    :format(mode, pick.list, pick.last), k == nil and (why or ""):find("(" .. pick.last, 1, true)
-                        and why:find("nnkern/build.sh", 1, true), why)
+                    :format(mode, pick.list, pick.last), k == nil and (why or ""):find("(" .. pick.last, 1, true), why)
             end
         else
             io.write("[INFO] this CPU has every set build.sh knows: no real library for another CPU to refuse\n")

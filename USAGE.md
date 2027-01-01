@@ -87,12 +87,14 @@ the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
   model you configured (`MEMO_GEN_MODEL`; without one they are joined as they were). It is
   one of two kinds, both run inside luamemo's own process, on this machine:
   - **`gemma-4-E2B`**, on luamemo's own engine: nothing else to install but the model
-    (`memo model install gemma-4-E2B`, 1.9 GB) and the engine's C kernels. The kernels
-    are not part of the package yet: `nnkern/build.sh` in a checkout of luamemo builds
-    them in a few seconds, with gcc or clang. A batch of 20 memories takes about half a
-    minute on two threads of a desktop CPU and about 1 GB of memory, most of it pages of
-    the model's file that the system can take back. An answer that is not a finished
-    title and body is never stored: its memories stay as they were.
+    (`memo model install gemma-4-E2B`, 1.9 GB) and the engine's C kernels (`memo nn
+    install`, under 1 MB). Each release has the kernels ready-built for Linux (x86-64 and
+    arm64, with glibc 2.34 or newer: Ubuntu 22.04, Debian 12, RHEL 9) and for Macs with
+    Apple silicon; elsewhere the same command builds them from the package, in about half
+    a minute, with gcc or clang. A batch of 20 memories takes
+    about half a minute on two threads of a desktop CPU and about 1 GB of memory, most of
+    it pages of the model's file that the system can take back. An answer that is not a
+    finished title and body is never stored: its memories stay as they were.
   - **An instruct `.gguf`** of your own (its path), on the GGUF runtime (`memo gguf
     install`). Its prompts are written in the chat format its template names (Gemma 4,
     Gemma 1–3, ChatML or Granite), with what the template adds unasked: its default
@@ -128,6 +130,7 @@ the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
 | `memo calibrate` | Set up a project: embedder, database, existing knowledge, [the repository's rules](#the-repositorys-rules), MCP clients (`--help`) |
 | `memo mcp [--project P]` · `--print-config` | The MCP server, as clients start it / the entry that starts it ([mcp/README.md](mcp/README.md)) |
 | `memo gguf [status / install]` | The in-process GGUF embedder's runtime: what is in use; install the release's prebuilt one |
+| `memo nn [status / install [--build]]` | The C kernels of luamemo's own engine, which `gemma-4-E2B` needs: whether this machine can use them; install the release's prebuilt ones, or build them where there are none (`--build`: always) |
 | `memo model [status / install [NAME] [--quiet]]` | The models luamemo lists (potion-base-8M-f16 and potion-base-8M-q8, the static embedder's models in half precision and in 8 bits, and potion-base-8M, the same model in full precision; and gemma-4-E2B, the language model luamemo's own engine runs, a 1.9 GB download: see "Summarizing" above): size, licence, source, installed or not, or how much of an unfinished install has arrived; install downloads one — interrupted, the same command goes on where it stopped — (no NAME: the static model for this machine's free memory — q8 with less than 1 GiB available, f16 otherwise; unlike `memo calibrate`, it does not look at what is installed or set), checked against the SHA-256 this install ships, and prints the settings that switch a project to it and what a language model still needs to run here (`--quiet`: only the download and its result, as `memo calibrate`'s offer shows it) |
 | `memo maintain [--scope S] [--all] [--digest] [--summarize] [--review] [--learn] [--quiet] [--max-seconds N]` | The maintenance that runs beside the agent — the digest, one batch of summarizing, the review of folded memories whose grace period is over, the learned reranker's training, the usage log's retention. A write that makes it due starts it in the background, silent (`<database>.maintenance.log` has the result); run by hand it prints a line per scope, and what went wrong. `--max-seconds N` (default 900): no part is started after N seconds, for the whole run however many scopes `--all` takes, and the review stops there, and so does an in-process language model's answer in progress (a summary cut short is never stored: its memories stay as they were; an observation whose wording is cut short is made from its best member's text instead); N must be a positive number or it is a usage error. The in-process models compute with `MEMO_MAINTAIN_THREADS` threads (2) here, and a run a write starts has a lower priority (`nice -n 10`) |
 | `memo usage [--scope S] [--days N] [--gap SECONDS] [--json]` | What the usage log says about how your agent really uses memory — searches, follow-ups within `--gap` seconds (default 120: asked again / in other words), what was said afterwards, where a memory confirmed useful stood in the results. The search lines need `MEMO_FEEDBACK_ENABLED=true`; reads only. With `MEMO_SENSE_NUDGE` on (no usage log needed) it also says how often the prompt hook's nudge fired, why, at what cost in tokens, and what the agent wrote after a nudge and after a prompt without one (`--json` lists those memories) |

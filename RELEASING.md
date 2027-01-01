@@ -1,7 +1,8 @@
 # Releasing luamemo
 
 A release is one manual run of the **Release** workflow. The workflow tests the code,
-builds the rock and the prebuilt GGUF runtimes, tags the release and publishes it.
+builds the rock, the prebuilt GGUF runtimes and the own engine's prebuilt C kernels, tags
+the release and publishes it.
 Every step can be checked locally first.
 
 ## Before the run (on `main`)
@@ -20,7 +21,11 @@ Every step can be checked locally first.
 5. Commit, push, and wait for **CI** to pass. CI runs the suite on Ubuntu,
    plus the smoke test. A macOS and an arm64 Linux job also run, but they don't
    block yet. The `GGUF shim from source` job (llama.cpp built as `memo calibrate`
-   says, then `gguf/build.sh`) runs on Ubuntu **and macOS, and both block**.
+   says, then `gguf/build.sh`) runs on Ubuntu **and macOS, and both block**. So do the
+   `own engine's kernels, packed` jobs, which build the archives a release attaches
+   (`eval/release/nnkern_bundle.sh`, on Linux x86-64, Linux arm64 and macOS arm64), and
+   `no C compiler`, which installs the rock and the Linux x86-64 archive in a container
+   without one.
 
 ## The run
 
@@ -33,7 +38,8 @@ The workflow does this, and stops at the first failure:
 
 1. **Checks:** the version is `luamemo.VERSION`, its rockspec is current, the
    CHANGELOG has its section, and no tag `vX.Y.Z` exists yet.
-2. **CI:** the whole of CI on that commit.
+2. **CI:** the whole of CI on that commit. The release attaches the kernel archives this
+   run packed.
 3. **GGUF runtimes:** `eval/release/gguf_bundle.sh` runs on Linux x86_64 and on
    macOS arm64. It builds llama.cpp at `M.LLAMA_TAG` (in
    `luamemo/embedders/native/bundle.lua`) and the shim (`gguf/gguf_shim.c`). The
@@ -45,21 +51,22 @@ The workflow does this, and stops at the first failure:
    personalization set, the fixtures, the baselines and the dataset list (the files
    `luamemo/cli/eval.lua` lists in `M.KIT_FILES`) into
    `luamemo-evalkit-X.Y.Z.tar.gz`.
-5. **Release commit:** one commit holds the runtimes' checksums
-   (`luamemo/embedders/native/bundles.lua`), the eval kit's (`luamemo/evalkit.lua`,
-   by `eval/release/write_evalkit.lua`) and the CHANGELOG date. Only the tag `vX.Y.Z`
-   points to it; `main` is left as it is.
+5. **Release commit:** one commit holds the runtimes' and the kernels' checksums
+   (`luamemo/native/prebuilt_sums.lua`, by `eval/release/write_bundles.lua`), the eval
+   kit's (`luamemo/evalkit.lua`, by `eval/release/write_evalkit.lua`) and the CHANGELOG
+   date. Only the tag `vX.Y.Z` points to it; `main` is left as it is.
 6. **The source rock**, packed from that tag. It gets the smoke test, exactly as it
-   will be published.
-7. **The GitHub Release:** the rock, the rockspec, the runtimes and the eval kit with
-   their `.sha256` files, and notes taken from the CHANGELOG section.
+   will be published, with the kernels installed from their archive by the rock's own
+   checksums.
+7. **The GitHub Release:** the rock, the rockspec, the runtimes, the kernels and the eval
+   kit with their `.sha256` files, and notes taken from the CHANGELOG section.
 8. With **publish**: `luarocks upload`.
 
 `memo gguf install` (offered by `memo calibrate`) downloads the runtime for its
-machine from that release; `memo eval install` downloads the eval kit. Both refuse
-any download that doesn't match the checksum the installed rock carries. (The eval
-kit's release steps were tested against a local asset — `eval/tests/test_eval_cli.lua`
-— and first run for real in 0.5.2's release.)
+machine from that release, `memo nn install` the own engine's kernels, and
+`memo eval install` the eval kit. All three refuse any download that doesn't match the
+checksum the installed rock carries. (The eval kit's release steps were tested against a
+local asset — `eval/tests/test_eval_cli.lua` — and first run for real in 0.5.2's release.)
 
 To publish new benchmark numbers, run `memo eval run --tier standard --embedder
 gguf,hash,ollama,tei` and `memo eval run membench longmemeval_s --embedder hash` on the

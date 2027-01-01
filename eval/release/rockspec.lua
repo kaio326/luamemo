@@ -131,9 +131,11 @@ build = {
     -- mcp/: the server and its usage rules (instructions.md); hooks/: the Claude Code
     -- hooks `memo agent install` wires (brief, sensing, file-memory guard, optional
     -- transcript capture); gguf/: the GGUF shim's source and build.sh (built on demand — a
-    -- built gguf_shim.so is never shipped). Nothing under luamemo/ is copied: a second copy of
-    -- a module beside mcp/ is what 0.5.3's server loaded in place of the installed one.
-    copy_directories = { "examples", "gguf", "hooks", "mcp" },
+    -- built gguf_shim.so is never shipped); nnkern/: the own engine's C kernels, source and
+    -- build.sh (memo nn install: a release's prebuilt ones, else built from these). Nothing
+    -- under luamemo/ is copied: a second copy of a module beside mcp/ is what 0.5.3's server
+    -- loaded in place of the installed one.
+    copy_directories = { "examples", "gguf", "hooks", "mcp", "nnkern" },
 }
 ]=]
 

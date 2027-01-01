@@ -159,10 +159,11 @@ section("why a model can't be used, by name", function()
     end
     local out = elsewhere(base .. "/none")
     check("no C kernels: not usable (the pure-Lua ones would take hours), and how to get them", out:find("no native library", 1, true)
-        and out:find("nnkern/build.sh", 1, true), out)
+        and out:find("memo nn install", 1, true), out)
     H.put(base, "stale/luamemo/native/nnkern.so","not a library")
     out = elsewhere(base .. "/stale")
-    check("a library that does not load: said, no crash", out:find("rebuild it: nnkern/build.sh", 1, true), out)
+    check("a library that does not load: said, no crash, and how to get another", out:find("can't be loaded", 1, true)
+        and out:find("memo nn install", 1, true), out)
     -- (what the refusal tells the user to do must work without restarting a server that runs for days)
     H.write_file(base .. "/late.lua", ([[
 package.path = "./?.lua;./?/init.lua;" .. package.path

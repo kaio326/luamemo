@@ -361,28 +361,64 @@ function H.models_fixture(model_dir, release_root)
     return entry, "file://" .. release_root, publish
 end
 
---- A models release as another process sees it (memo model install, calibrate's offer, eval/release/model_assets.lua):
---- LUA_INIT runs `file` first in every luajit of that command; it wraps require, so luamemo.models gets `entry` in its
---- list and `repo_url` (a file:// folder) as its release when it loads; opts.default: `entry` is also the static model
---- picked for any machine (models.pick_static: what calibrate offers, what memo model install installs unnamed) —
---- nothing else is changed. → the shell assignment
---- LUA_INIT='@file', for an env prefix
-function H.models_release(file, entry, repo_url, opts)
+-- What a release holds, as another process sees it: LUA_INIT runs `file` first in every luajit of that command. The
+-- checksums a release's tag has filled in (the ready-built archives', the eval kit's) are `sums` (Lua text) and none, or
+-- none at all, as in a checkout: a test gives the same on the tag, and never asks GitHub. And `patch`, Lua text, changes
+-- `module` (m) when it loads. → the shell assignment LUA_INIT='@file', for an env prefix
+local function release_init(file, sums, module, patch)
     H.write_file(file, ([[
+package.preload["luamemo.native.prebuilt_sums"] = function() return %s end
+package.preload["luamemo.evalkit"] = function() return {} end
 local real_require, patched = require, false
 function require(name)
     local m = real_require(name)
-    if name == "luamemo.models" and not patched then
+    if name == %q and not patched then
         patched = true
-        local e = real_require("luamemo.json").decode(%q)
-        m.REPO_URL = %q
-        m.LIST[#m.LIST + 1] = e
-        if %s then m.pick_static = function() return e.name end end
+        %s
     end
     return m
 end
-]]):format(require("luamemo.json").encode(entry), repo_url, tostring(opts and opts.default == true)))
+]]):format(sums or "{}", module, patch))
     return "LUA_INIT=" .. require("luamemo.util").shell_quote("@" .. file)
+end
+
+--- A models release as another process sees it (memo model install, calibrate's offer, eval/release/model_assets.lua):
+--- luamemo.models gets `entry` in its list and `repo_url` (a file:// folder) as its release; opts.default: `entry` is
+--- also the static model picked for any machine (models.pick_static: what calibrate offers, what memo model install
+--- installs unnamed). Nothing is ready-built there: if something were, calibrate would offer the GGUF runtime before the
+--- model.
+--- → the shell assignment LUA_INIT='@file'
+function H.models_release(file, entry, repo_url, opts)
+    return release_init(file, nil, "luamemo.models", ([[
+local e = real_require("luamemo.json").decode(%q)
+m.REPO_URL = %q
+m.LIST[#m.LIST + 1] = e
+if %s then m.pick_static = function() return e.name end end]])
+        :format(require("luamemo.json").encode(entry), repo_url, tostring(opts and opts.default == true)))
+end
+
+--- A release's ready-built archives as another process sees them (memo nn, memo gguf): `sums` is Lua text, what its
+--- luamemo/native/prebuilt_sums.lua returns (none, as in a checkout, when nil), `repo_url` a file:// folder.
+--- → the shell assignment LUA_INIT='@file'
+function H.prebuilt_release(file, sums, repo_url)
+    return release_init(file, sums, "luamemo.native.prebuilt", ("m.REPO_URL = %q"):format(repo_url or "file:///no-release"))
+end
+
+--- A new empty folder on another filesystem than the temporary files' (Linux's /dev/shm), for what has to work across
+--- two: a rename fails there → its path (the caller removes it) | nil, where there is none a library can be loaded from
+--- (Docker mounts its /dev/shm noexec)
+function H.other_disk()
+    local function device(dir) return (H.sh(("stat -c %%d %s 2>/dev/null"):format(dir))) end
+    local here = device('"$(dirname "$(mktemp -u)")"')
+    if here == "" or device("/dev/shm") == "" or device("/dev/shm") == here then return nil end
+    local dir = (H.sh("mktemp -d /dev/shm/luamemo-tests.XXXXXX 2>/dev/null"))
+    if dir == "" then return nil end
+    local script = dir .. "/runs"
+    H.write_file(script, "#!/bin/sh\necho yes\n")
+    local runs = H.sh(("chmod +x %s && %s"):format(script, script)) == "yes"
+    os.remove(script)
+    if not runs then os.remove(dir); return nil end
+    return dir
 end
 
 --- The directory of the Lua interpreter the tests run under (a narrowed PATH must still find it) — "/usr/bin" when unknown.

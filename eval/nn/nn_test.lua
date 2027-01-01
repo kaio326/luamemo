@@ -13,6 +13,9 @@
 --   NT.portable(base)        the same library built --portable, into <base>/portable → its kernels: the baseline (on x86-64
 --                            the generic vector code a CPU without AVX2 runs, on arm64 NEON without the dot product), so a
 --                            run on this CPU checks code it does not run itself. Only where NT.native could build
+--   NT.stand_in(path, { abi, built, cpu, without })  a library whose kernels do nothing, built at `path` with cc → path:
+--                            the ABI it says it has (kernels.ABI when nil), the instruction sets (bits) it says it is
+--                            built for and the CPU has (none when nil); `without`: the one function it lacks
 --   NT.struct_is(name, fields)  whether nnkern.h's struct `name` has exactly these fields (white space aside) → true |
 --                            false, and the fields it has
 --   NT.FAST_COSINE        the least cosine between the fast path's outputs of the test models and the exact ones
@@ -109,6 +112,23 @@ function NT.portable(base)
         require("luamemo.util").shell_quote(base .. "/portable")))
     assert(code == 0, out)
     return assert(kernels.load({ kernels = "native", path = base .. "/portable/luamemo/native/nnkern.so" }))
+end
+
+function NT.stand_in(path, o)
+    local H = require("eval.tests._harness")
+    local q = require("luamemo.util").shell_quote
+    local says = { nn_abi = o.abi or kernels.ABI, nn_isa_built = o.built or 0, nn_isa_cpu = o.cpu or 0 }
+    local src = {}
+    for _, fn in ipairs(kernels.symbols()) do
+        if fn ~= o.without then
+            src[#src + 1] = says[fn] and ("int %s(void) { return %d; }"):format(fn, says[fn]) or ("void %s(void) {}"):format(fn)
+        end
+    end
+    H.write_file(path .. ".c", table.concat(src, "\n") .. "\n")
+    local out, code = H.sh(("cc -shared -fPIC %s -o %s"):format(q(path .. ".c"), q(path)))
+    assert(code == 0, out)
+    os.remove(path .. ".c")
+    return path
 end
 
 function NT.struct_is(name, fields)

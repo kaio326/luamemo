@@ -383,8 +383,8 @@ function M.install(name, opts)
     opts = opts or {}
     local e = M.get(name)
     if not e then return nil, ("%s is not a model luamemo lists (%s)"):format(tostring(name), M.names()) end
-    local refusal = util.data_dir_refusal()
-    if refusal then return nil, "no place to install it: " .. refusal .. " — fix that first" end
+    local refusal = util.no_place_to_install()
+    if refusal then return nil, refusal end
     util.private_dir(util.data_dir())
     util.private_dir(M.root())
     local filelock = require("luamemo.filelock")

@@ -1,6 +1,7 @@
-# The full test suite and the rock's smoke test, the own engine's kernels on other architectures, and
-# the GGUF shim built from source (Linux and macOS), on every push and pull request; the own engine's
-# speed against llama.cpp on ARM on main and by hand.
+# The full test suite and the rock's smoke test, the own engine's kernels on other architectures, packed
+# as a release has them and used where there is no C compiler, and the GGUF shim built from source
+# (Linux and macOS), on every push and pull request; the own engine's speed against llama.cpp on ARM on
+# main and by hand.
 # Linux x86-64 is the reference; macOS and Linux arm64 run too but may fail without blocking (they
 # are newer to the suite: the runner and the tests pick GNU or BSD tools — timeout / gtimeout,
 # stat -c / -f, script -qec / -q — through eval/tests/_harness.lua).
@@ -128,6 +129,64 @@ jobs:
               -isystem "/usr/$t/include" -c nnkern/nnkern.c -o "$RUNNER_TEMP/nnkern-$t-clang.o"
             echo "$t: compiled by $("$t-gcc" -dumpfullversion) and $(clang -dumpversion)"
           done
+
+  # The own engine's C kernels ready-built, one archive a platform (`memo nn install` downloads it): packed on every
+  # push, and the release workflow, which runs this file, attaches the ones packed here. macOS blocks here too.
+  nnkern-archive:
+    name: own engine's kernels, packed (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]   # (macos-15 is arm64)
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8   # v5.0.0 (pinned by commit; Node 24)
+      - name: Install
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential luajit
+          else
+            brew install luajit
+          fi
+      - name: Pack
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"   # (the runner is macOS 15; the kernels should still load on 14. Ignored on Linux)
+        run: |
+          v=$(luajit -e 'package.path="./?.lua;./?/init.lua;"..package.path io.write(require("luamemo").VERSION)')
+          bash eval/release/nnkern_bundle.sh "$v" dist
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f   # v6.0.0 (Node 24)
+        with:
+          name: nnkern-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  # A machine without a C compiler, as many a user's is: the own engine's tests on its pure-Lua kernels alone, then the
+  # installed rock, which gets its C kernels from the archive above.
+  no-compiler:
+    name: no C compiler (ubuntu-24.04)
+    needs: nnkern-archive
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    steps:
+      - name: Install
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git jq \
+            luajit luarocks libsqlite3-0 libsodium23 lua-socket lua-sec
+          for c in cc gcc clang; do if command -v "$c"; then echo "::error::$c is here"; exit 1; fi; done
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8   # v5.0.0 (pinned by commit; Node 24)
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131   # v7.0.0 (Node 24)
+        with:
+          name: nnkern-ubuntu-24.04
+          path: dist
+      - name: The engine without its C kernels
+        run: luajit eval/tests/run.lua --only nn_install,nn_fixture,nn_kernels,nn_llama,nn_bert
+      - name: Rock smoke test, the kernels from the archive
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$PWD"   # (the checkout belongs to the runner's user, not to this one)
+          v=$(luajit -e 'package.path="./?.lua;./?/init.lua;"..package.path io.write(require("luamemo").VERSION)')
+          SMOKE_NNKERN_BUNDLE="dist/luamemo-nnkern-$v-linux-x86_64.tar.gz" bash eval/release/smoke.sh "luamemo-$v-1.rockspec"
 
   # The GGUF shim built from source, as a user does it (llama.cpp built with the commands
   # `memo calibrate` prints, then gguf/build.sh). Nothing else in CI runs build.sh. Unlike the

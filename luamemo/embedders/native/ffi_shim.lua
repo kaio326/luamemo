@@ -38,40 +38,25 @@ function M.shim_path(cfg) return M.override(cfg) or M.default_path() end
 --- Where build.sh put the shim before 0.5.4: next to this module. Named in messages, never loaded.
 function M.legacy_path() return module_dir() .. "/gguf_shim.so" end
 
---- gguf/build.sh of this install → path | nil: beside luamemo/ in a checkout or the plugin,
---- in this version's rock directory in a LuaRocks tree.
-function M.build_script()
-    local dir = module_dir()
-    local root = dir:match("^(.*)[/\\]luamemo[/\\]embedders[/\\]native$")
-        or (dir:match("^luamemo[/\\]embedders[/\\]native$") and ".")
-    if not root then return nil end
-    if util.exists(root .. "/gguf/build.sh") then return root .. "/gguf/build.sh" end
-    local tree, lua_ver = root:match("^(.*)/share/lua/([%d%.]+)$")
-    local p = tree and ("%s/lib/luarocks/rocks-%s/luamemo/%s-1/gguf/build.sh"):format(
-        tree, lua_ver, require("luamemo").VERSION)
-    return (p and util.exists(p)) and p or nil
-end
+--- gguf/build.sh of this install → path | nil, the file and where to get it (prebuilt.shipped).
+function M.build_script() return require("luamemo.native.prebuilt").shipped("gguf/build.sh") end
 
 --- build_script(), or — where it can't be found from here — where to get it. One wording for every message.
 function M.build_hint()
-    return M.build_script() or "gguf/build.sh (from luamemo's source, github.com/kaio326/luamemo)"
+    local path, where = M.build_script()
+    return path or where
 end
 
 --- build_script() as a line to paste into a shell: the path, or a comment that says where to get it.
 function M.build_command()
-    return M.build_script() or "gguf/build.sh   # from luamemo's source, github.com/kaio326/luamemo"
+    return (M.build_script()) or "gguf/build.sh   # from luamemo's source, " .. require("luamemo.native.prebuilt").REPO_URL
 end
 
---- Why luamemo's data directory can't hold the runtime: it depends on the working directory (HOME unset, a
---- relative XDG_DATA_HOME) → text | nil. A project could put its own library there, so nothing is installed
---- into it or loaded from it. The one test (util's, which luamemo.models applies to model folders too):
---- refused_place() (loading) and bundle.available() (installing).
-M.data_dir_refusal = util.data_dir_refusal
-
---- Why the default place is not used → text | nil (data_dir_refusal, when no MEMO_GGUF_SHIM is set: an
---- explicit override is the user's choice and is not judged).
+--- Why the default place is not used → text | nil. A data directory that depends on the working directory
+--- (util.data_dir_refusal) could hold a project's own library, so nothing is loaded from it — nor installed into it
+--- (bundle.available). Not when MEMO_GGUF_SHIM is set: an explicit override is the user's choice and is not judged.
 function M.refused_place(cfg)
-    local why = (not M.override(cfg)) and M.data_dir_refusal()
+    local why = (not M.override(cfg)) and util.data_dir_refusal()
     if not why then return nil end
     return "the GGUF runtime's place is relative to the working directory (" .. why .. ") — fix HOME or "
         .. "XDG_DATA_HOME, or set MEMO_GGUF_SHIM to the absolute path of gguf_shim.so"

@@ -84,9 +84,6 @@ usage: memo eval status [--json] [--data DIR]
                         --heavy-cycles times
 ]=]
 
--- Where the release's assets are (tests point it at a file:// directory).
-M.REPO_URL = require("luamemo.embedders.native.bundle").REPO_URL
-
 -- The kit: what `install --from` copies and eval/release/eval_kit.sh packs — one list.
 M.KIT_FILES = {
     "LICENSE",
@@ -253,25 +250,14 @@ function M.install_release(v, say)
         return nil, ("this luamemo (%s) ships no eval kit checksum — a checkout: memo eval install "
             .. "--from <the checkout>"):format(v)
     end
-    if sh("command -v tar") == "" then return nil, "tar is needed to unpack the eval kit" end
-    local parent = data_home() .. "/eval-kit"
-    mkdir_p(parent)
-    local tmp = parent .. "/." .. entry.asset
-    local url = ("%s/releases/download/v%s/%s"):format(M.REPO_URL, v, entry.asset)
-    say("downloading " .. url)
-    local ok, ferr = fetch.get_release(url, tmp, entry.sha256)
-    if not ok then return nil, ferr end
-    local stage = parent .. "/." .. v .. ".new"
-    remove_tree(stage); mkdir_p(stage)
-    local tok = os.execute(("tar -xzf %s -C %s"):format(shq(tmp), shq(stage)))
-    os.remove(tmp)
-    local top = stage .. "/luamemo-evalkit-" .. v
-    if not util.exec_ok(tok) or not exists(top .. "/eval/metrics.lua") then
-        remove_tree(stage)
-        return nil, "unpacking failed (not an eval kit for " .. v .. ")"
-    end
-    local dir, err = put_kit(top, v, { source = "release", asset = entry.asset, sha256 = entry.sha256:lower() })
-    remove_tree(stage)
+    local prebuilt = require("luamemo.native.prebuilt")
+    local sha256 = entry.sha256:lower()
+    local dir, err = prebuilt.unpacked({ asset = entry.asset, sha256 = sha256, url = prebuilt.url(v, entry.asset),
+        name = "luamemo-evalkit-" .. v }, data_home(), say, function(top)
+        if not exists(top .. "/eval/metrics.lua") then return nil, entry.asset .. " is not an eval kit for " .. v end
+        mkdir_p(data_home() .. "/eval-kit")
+        return put_kit(top, v, { source = "release", asset = entry.asset, sha256 = sha256 })
+    end)
     return dir, err
 end
 
@@ -292,8 +278,8 @@ function M.install_from(checkout, v)
         if not exists(root .. "/" .. f) then missing[#missing + 1] = f end
     end
     if #missing > 0 then return nil, "the checkout lacks " .. table.concat(missing, ", ") end
-    local parent = data_home() .. "/eval-kit"
-    local stage = parent .. "/." .. v .. ".new"
+    util.private_dir(data_home())   -- (when this is the first thing luamemo keeps here)
+    local stage = data_home() .. "/eval-kit/." .. v .. ".new"
     remove_tree(stage)
     for _, f in ipairs(M.KIT_FILES) do
         local dest = stage .. "/" .. f

@@ -121,6 +121,7 @@ build = {
         ["luamemo.cli.index"]                  = "luamemo/cli/index.lua",
         ["luamemo.cli.maintain"]               = "luamemo/cli/maintain.lua",
         ["luamemo.cli.model"]                  = "luamemo/cli/model.lua",
+        ["luamemo.cli.nn"]                     = "luamemo/cli/nn.lua",
         ["luamemo.cli.nudge"]                  = "luamemo/cli/nudge.lua",
         ["luamemo.cli.org"]                    = "luamemo/cli/org.lua",
         ["luamemo.cli.ping"]                   = "luamemo/cli/ping.lua",
@@ -137,7 +138,6 @@ build = {
         ["luamemo.embedders.hash"]             = "luamemo/embedders/hash.lua",
         ["luamemo.embedders.hash_learned"]     = "luamemo/embedders/hash_learned.lua",
         ["luamemo.embedders.native.bundle"]    = "luamemo/embedders/native/bundle.lua",
-        ["luamemo.embedders.native.bundles"]   = "luamemo/embedders/native/bundles.lua",
         ["luamemo.embedders.native.ffi_shim"]  = "luamemo/embedders/native/ffi_shim.lua",
         ["luamemo.embedders.projected"]        = "luamemo/embedders/projected.lua",
         ["luamemo.embedders.static"]           = "luamemo/embedders/static.lua",
@@ -190,6 +190,8 @@ build = {
         ["luamemo.native.floats"]              = "luamemo/native/floats.lua",
         ["luamemo.native.fs"]                  = "luamemo/native/fs.lua",
         ["luamemo.native.loader"]              = "luamemo/native/loader.lua",
+        ["luamemo.native.prebuilt"]            = "luamemo/native/prebuilt.lua",
+        ["luamemo.native.prebuilt_sums"]       = "luamemo/native/prebuilt_sums.lua",
         ["luamemo.native.sodium"]              = "luamemo/native/sodium.lua",
         ["luamemo.native.sqlite"]              = "luamemo/native/sqlite.lua",
         ["luamemo.netguard"]                   = "luamemo/netguard.lua",
@@ -202,6 +204,7 @@ build = {
         ["luamemo.nn.generate"]                = "luamemo/nn/generate.lua",
         ["luamemo.nn.gguf"]                    = "luamemo/nn/gguf.lua",
         ["luamemo.nn.head"]                    = "luamemo/nn/head.lua",
+        ["luamemo.nn.install"]                 = "luamemo/nn/install.lua",
         ["luamemo.nn.kernels"]                 = "luamemo/nn/kernels.lua",
         ["luamemo.nn.kernels_pure"]            = "luamemo/nn/kernels_pure.lua",
         ["luamemo.nn.llama"]                   = "luamemo/nn/llama.lua",
@@ -255,7 +258,9 @@ build = {
     -- mcp/: the server and its usage rules (instructions.md); hooks/: the Claude Code
     -- hooks `memo agent install` wires (brief, sensing, file-memory guard, optional
     -- transcript capture); gguf/: the GGUF shim's source and build.sh (built on demand — a
-    -- built gguf_shim.so is never shipped). Nothing under luamemo/ is copied: a second copy of
-    -- a module beside mcp/ is what 0.5.3's server loaded in place of the installed one.
-    copy_directories = { "examples", "gguf", "hooks", "mcp" },
+    -- built gguf_shim.so is never shipped); nnkern/: the own engine's C kernels, source and
+    -- build.sh (memo nn install: a release's prebuilt ones, else built from these). Nothing
+    -- under luamemo/ is copied: a second copy of a module beside mcp/ is what 0.5.3's server
+    -- loaded in place of the installed one.
+    copy_directories = { "examples", "gguf", "hooks", "mcp", "nnkern" },
 }

@@ -9,9 +9,9 @@
 #
 # CPU only (macOS: + Metal). Linux x86_64 targets x86-64-v3 (AVX2 / FMA / F16C — CPUs
 # since ~2013; memo gguf install checks the CPU first). The release attaches the bundles
-# and ships their checksums in the rock (luamemo/embedders/native/bundles.lua);
+# and ships their checksums in the rock (luamemo/native/prebuilt_sums.lua);
 # `memo gguf install` downloads the one for this machine.
-# Needs: git, cmake, a C/C++ compiler, tar, sha256sum or shasum.
+# Needs: git, cmake, a C/C++ compiler, luajit, tar, sha256sum or shasum.
 set -euo pipefail
 
 VERSION="${1:?usage: gguf_bundle.sh VERSION [OUTDIR]}"
@@ -20,17 +20,11 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 TAG="${LLAMA_TAG:-$(bash "$REPO/eval/release/source_build.sh" --tag)}"
 [[ -n "$TAG" ]] || { echo "gguf_bundle: no M.LLAMA_TAG in luamemo/embedders/native/bundle.lua" >&2; exit 1; }
 
-case "$(uname -s)" in
-    Linux)  os=linux ;;
-    Darwin) os=macos ;;
-    *) echo "gguf_bundle: unsupported system $(uname -s)" >&2; exit 1 ;;
-esac
-case "$(uname -m)" in
-    x86_64|amd64)  arch=x86_64 ;;
-    arm64|aarch64) arch=arm64 ;;
-    *) echo "gguf_bundle: unsupported machine $(uname -m)" >&2; exit 1 ;;
-esac
-NAME="luamemo-gguf-$VERSION-$os-$arch"
+# shellcheck source=eval/release/_pack.sh
+. "$REPO/eval/release/_pack.sh"
+PLATFORM=$(release_platform)
+os="${PLATFORM%%-*}" arch="${PLATFORM#*-}"
+NAME="luamemo-gguf-$VERSION-$PLATFORM"
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/gguf-bundle.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -70,14 +64,8 @@ if [[ -f "$LL/ggml/LICENSE" ]]; then cp "$LL/ggml/LICENSE" "$STAGE/LICENSE.ggml"
 
 # It must load on its own: from the bundle's directory, nothing from the build tree.
 mv "$LL" "$WORK/llama.cpp.moved"
-if command -v luajit >/dev/null 2>&1; then
-    luajit -e "local ffi = require('ffi'); ffi.load('$STAGE/gguf_shim.so')" \
-        || { echo "gguf_bundle: the shim doesn't load from the bundle" >&2; exit 1; }
-    echo "   loads from the bundle"
-fi
+luajit -e "local ffi = require('ffi'); ffi.load('$STAGE/gguf_shim.so')" \
+    || { echo "gguf_bundle: the shim doesn't load from the bundle" >&2; exit 1; }
+echo "   loads from the bundle"
 
-tar -czf "$OUT/$NAME.tar.gz" -C "$WORK" "$NAME"
-if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$OUT/$NAME.tar.gz" | cut -d' ' -f1)
-else sum=$(shasum -a 256 "$OUT/$NAME.tar.gz" | cut -d' ' -f1); fi
-printf '%s  %s\n' "$sum" "$NAME.tar.gz" > "$OUT/$NAME.tar.gz.sha256"
-echo "== $OUT/$NAME.tar.gz ($(du -h "$OUT/$NAME.tar.gz" | cut -f1)) sha256 $sum"
+pack_archive "$OUT" "$WORK" "$NAME"

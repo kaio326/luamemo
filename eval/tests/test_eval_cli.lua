@@ -80,11 +80,11 @@ section("the memo-run-eval skill names what memo eval has", function()
     check("the luamemo agent points to it", agent:find("memo-run-eval", 1, true) ~= nil)
 end)
 
--- `memo` with its own HOME / data dir; MEMO_DB names a file that must never appear.
+-- `memo` with its own HOME / data dir, and no release; MEMO_DB names a file that must never appear.
 local home, proj = tmp .. "/home", tmp .. "/proj"
 os.execute("mkdir -p " .. q(home) .. " " .. q(proj))
 local user_db = tmp .. "/the-users.db"
-local env = H.memo_env(home, proj) .. " MEMO_DB=" .. q(user_db)
+local env = H.memo_env(home, proj) .. " MEMO_DB=" .. q(user_db) .. " " .. H.prebuilt_release(tmp .. "/release.lua")
 local function memo(args) return H.memo_in(env, proj, args) end
 local kit_dir = home .. "/.local/share/luamemo/eval-kit/" .. VERSION
 
@@ -105,6 +105,8 @@ section("status, install --from", function()
         and kit.from == util.real_dir(repo), H.slurp(kit_dir .. "/kit.json"))
     check("the kit's files are the checkout's", H.slurp(kit_dir .. "/eval/metrics.lua") == H.slurp("eval/metrics.lua")
         and H.slurp(kit_dir .. "/eval/datasets.json") == H.slurp("eval/datasets.json"))
+    local mode = H.sh(("ls -ld %s | cut -c1-10"):format(q(home .. "/.local/share/luamemo")))
+    check("the data directory it made is nobody else's to read", mode == "drwx------", mode)
     check("nothing else copied (no tests, no data)", not util.exists(kit_dir .. "/eval/tests/run.lua")
         and not util.is_dir(kit_dir .. "/eval/data"))
     out = memo("eval status --json")
@@ -142,27 +144,30 @@ section("install from a release asset (file://)", function()
     local sum = (H.slurp(rel .. "/" .. asset .. ".sha256") or ""):match("^(%x+)")
     check("… the .sha256 is the archive's", sum == sha(rel .. "/" .. asset))
 
-    local lua_out = tmp .. "/evalkit.lua"
+    local lua_out, ours = tmp .. "/evalkit.lua", H.slurp("luamemo/evalkit.lua")
     out, code = H.sh(("%s eval/release/write_evalkit.lua %s %s %s"):format(q(H.lua_bin()), q(VERSION), q(rel),
         q(lua_out)))
     local entry = code == 0 and dofile(lua_out)
     check("write_evalkit.lua: version, sha256, asset (written where told, not the checkout's)",
         entry and entry.version == VERSION and entry.sha256 == sum and entry.asset == asset
-        and H.slurp("luamemo/evalkit.lua"):find("return {}", 1, true), out)
+        and ours and H.slurp("luamemo/evalkit.lua") == ours, out)
     out, code = H.sh(("%s eval/release/write_evalkit.lua %s %s %s"):format(q(H.lua_bin()), q("9.9.9"), q(rel),
         q(tmp .. "/x.lua")))
     check("write_evalkit.lua: no checksum for that version — exit 1", code == 1, out)
 
     -- In process: the rock's checksum, the release URL at the file:// directory.
     package.loaded["luamemo.evalkit"] = entry
-    local saved = ev.REPO_URL
-    ev.REPO_URL = "file://" .. tmp
+    local prebuilt = require("luamemo.native.prebuilt")
+    local saved = prebuilt.REPO_URL
+    prebuilt.REPO_URL = "file://" .. tmp
+    local function unpacking() return (H.sh(("ls -A %s | grep unpack"):format(q(util.data_dir())))) end
     local dir, why = ev.install_release(VERSION)
     check("install: downloaded, checked, unpacked", dir == ev.kit_dir(VERSION) and util.exists(dir .. "/eval/metrics.lua"),
         tostring(why))
     local kit = ev.kit(VERSION)
     check("… kit.json: source release, the checksum", kit and kit.source == "release" and kit.sha256 == sum)
-    check("… no download or staging directory left", (H.sh("ls -A " .. q(ev.kit_dir(VERSION):match("^(.*)/[^/]+$")))) == VERSION)
+    check("… no download or staging directory left", unpacking() == ""
+        and (H.sh("ls -A " .. q(ev.kit_dir(VERSION):match("^(.*)/[^/]+$")))) == VERSION, unpacking())
 
     package.loaded["luamemo.evalkit"] = { version = VERSION, sha256 = ("0"):rep(64), asset = asset }
     dir, why = ev.install_release(VERSION)
@@ -171,11 +176,19 @@ section("install from a release asset (file://)", function()
         and tostring(why):find("the checksum this release ships; not installed", 1, true), tostring(why))
     check("… the installed kit stays, nothing left behind", ev.kit(VERSION) ~= nil
         and (H.sh("ls -A " .. q(ev.kit_dir(VERSION):match("^(.*)/[^/]+$")))) == VERSION)
+    local empty = tmp .. "/empty/luamemo-evalkit-" .. VERSION
+    write(empty .. "/LICENSE", "text")
+    H.sh(("tar -czf %s -C %s %s"):format(q(rel .. "/other.tar.gz"), q(tmp .. "/empty"), q("luamemo-evalkit-" .. VERSION)))
+    package.loaded["luamemo.evalkit"] = { version = VERSION, sha256 = sha(rel .. "/other.tar.gz"), asset = "other.tar.gz" }
+    dir, why = ev.install_release(VERSION)
+    check("an archive that holds no kit: refused; the installed kit stays, nothing left behind", dir == nil
+        and tostring(why):find("other.tar.gz is not an eval kit for " .. VERSION, 1, true) and ev.kit(VERSION) ~= nil
+        and unpacking() == "", tostring(why))
     package.loaded["luamemo.evalkit"] = { version = "9.9.9", sha256 = sum, asset = asset }
     dir, why = ev.install_release(VERSION)
     check("a checksum for another version is not used", dir == nil and tostring(why):find("ships no eval kit", 1, true),
         tostring(why))
-    ev.REPO_URL = saved
+    prebuilt.REPO_URL = saved
     package.loaded["luamemo.evalkit"] = nil
 end)
 

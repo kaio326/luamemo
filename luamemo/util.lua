@@ -712,6 +712,12 @@ function M.data_dir_refusal()
     return "HOME is not set, or XDG_DATA_HOME is not an absolute path"
 end
 
+--- The same as an installer's refusal (the GGUF runtime, the own engine's kernels, a model) → text | nil: it can install.
+function M.no_place_to_install()
+    local refusal = M.data_dir_refusal()
+    return refusal and "no place to install it: " .. refusal .. " — fix that first"
+end
+
 --- Create a directory and its missing parents; a directory created here is 0700, and
 --- with `own` (luamemo's own: the keyring, the vault key) an existing one is made 0700
 --- too. Otherwise a directory that already exists is left as it is — a database's

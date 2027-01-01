@@ -199,7 +199,9 @@ check("L8 the build line calibrate prints is valid shell where the script can't 
     line ~= nil and syntax == 0 and line:find("   # from luamemo's source", 1, true) ~= nil, step:sub(-300))
 local status_out = in_tree(other, 'require("luamemo.cli.gguf").run({ "status" })')
 check("L8 memo gguf status: where to get gguf/build.sh when it isn't here", status_out:find("build:     not found from here — get gguf/build.sh (from luamemo's source", 1, true) ~= nil, status_out:sub(1, 500))
-local why = in_tree(other, 'local _, why = require("luamemo.embedders.native.bundle").available(); io.write(tostring(why))')
+-- (nothing prebuilt, said here: a release's own tag has its checksums filled in)
+local why = in_tree(other, 'package.loaded["luamemo.native.prebuilt_sums"] = {}; '
+    .. 'local _, why = require("luamemo.embedders.native.bundle").available(); io.write(tostring(why))')
 check("L8 the prebuilt runtime's message carries the same hint", why:find("gguf/build.sh (from luamemo's source", 1, true) ~= nil
     and not why:find("memo gguf status", 1, true), why:sub(1, 300))
 end)
@@ -255,9 +257,9 @@ check("L9 memo gguf status: not installed, nothing loaded from the relative plac
     and not rst:find("doesn't load", 1, true) and not rst:find("state:     loads", 1, true), rst:sub(1, 500))
 check("L9 … and never dlopen'd the library to find out", not was_loaded())
 H.write_file(base .. "/relative_install.lua", ('package.path = %q .. package.path\nlocal b = require("luamemo.embedders.native.bundle")\n'
-    .. 'local plat = b.platform()\nif not plat then io.write("skip") return end\nb.cpu_ok = function() return true end\n'
-    .. 'package.loaded["luamemo.embedders.native.bundles"] = { version = require("luamemo").VERSION,\n'
-    .. '  [plat] = { sha256 = "aa", asset = "luamemo-gguf-x-" .. plat .. ".tar.gz" } }\n'
+    .. 'local plat = require("luamemo.native.prebuilt").platform()\nif not plat then io.write("skip") return end\nb.cpu_ok = function() return true end\n'
+    .. 'package.loaded["luamemo.native.prebuilt_sums"] = { version = require("luamemo").VERSION,\n'
+    .. '  gguf = { [plat] = { sha256 = "aa", asset = "luamemo-gguf-x-" .. plat .. ".tar.gz" } } }\n'
     .. 'local r, why = b.available()\nio.write(tostring(r), "|", tostring(why))\n'):format(lpath))
 local rin = H.sh(("cd %q && %s %q %q"):format(rel, unset, lua, base .. "/relative_install.lua"))
 check("L9 the prebuilt runtime has no place to install into either", rin == "skip" or (rin:find("^nil|") and rin:find("no place to install", 1, true)), rin:sub(1, 300))

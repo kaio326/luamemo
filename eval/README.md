@@ -52,11 +52,13 @@ generative sensor needs `MEMO_GEN_MODEL`). The optional ones:
 | Script | What it does |
 |---|---|
 | `rockspec.lua VERSION [--check \| --print]` | Generates the rockspec (every `luamemo/**/*.lua`), or checks the committed one |
-| `smoke.sh ROCKSPEC \| SRC.ROCK` | Installs the rock into a fresh tree and uses it: modules, `memo`, `memo mcp` |
+| `smoke.sh ROCKSPEC \| SRC.ROCK` | Installs the rock into a fresh tree and uses it: modules, `memo`, `memo mcp`, a tiny language model (`smoke_nn.lua`) without the C kernels and with them |
 | `gguf_bundle.sh VERSION [OUT]` | Builds the prebuilt GGUF runtime for this machine |
-| `write_bundles.lua VERSION DIR` | Writes the runtimes' checksums into `bundles.lua` (the release workflow) |
+| `nnkern_bundle.sh VERSION [OUT]` | Builds the own engine's C kernels for every kind of CPU of this platform, in one archive |
+| `write_bundles.lua VERSION DIR [OUT]` | Writes the checksums of both kinds of archive into `luamemo/native/prebuilt_sums.lua` (the release workflow) |
 | `eval_kit.sh VERSION [OUT]` | Packs the eval kit `memo eval install` downloads (the files `luamemo/cli/eval.lua` lists) |
 | `write_evalkit.lua VERSION DIR [OUT]` | Writes the kit's checksum into `luamemo/evalkit.lua` (the release workflow) |
+| `_pack.sh` | What the three scripts that pack an archive share: the platform's name, the archive and its checksum |
 
 The workflows that use them are in `.github/workflows/`; the steps are in
 [RELEASING.md](../RELEASING.md).

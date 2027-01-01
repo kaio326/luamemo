@@ -23,8 +23,8 @@ libraries that could lose or change data; secrets redacted however deep they lie
 and, from plan Phase 6, the static embedder's model in half precision or
 8 bits, picked by `memo calibrate` for the machine's free memory, and the first parts of an engine of luamemo's own
 that computes what llama.cpp computes; and, from plan Phase 8, that engine writing the summaries with gemma-4-E2B,
-when you choose that model and have built the engine's C kernels in a checkout. The entries marked "(development)" or
-"(tests)", and the eval runners' shared helpers, are development tooling.
+when you choose that model and install it and, with `memo nn install`, the engine's C kernels. The entries marked
+"(development)" or "(tests)", and the eval runners' shared helpers, are development tooling.
 
 - **Fixed (security): a crafted model file or a crafted vector in a database could crash luamemo.** LuaJIT keeps
   the type of each of its values in the spare bits of a NaN ("not a number"). A float read straight from a file or
@@ -332,7 +332,7 @@ when you choose that model and have built the engine's C kernels in a checkout. 
   llama.cpp's reader on 27 real files). `luamemo.nn.bpe` is a GGUF's byte-level BPE tokenizer, id for id llama.cpp's
   (SmolLM2's pre-tokenizer; 3,459 test texts and 8,472 real memories, 0 differ), with `luamemo.nn.bpe_unicode`, the
   Unicode 15.1 table llama.cpp really uses; `wordpiece.from_gguf` reads a BERT GGUF's vocabulary back to Hugging
-  Face's. `luamemo.nn.kernels` computes with `nnkern/nnkern.c` (built by `nnkern/build.sh`; not in the rock yet;
+  Face's. `luamemo.nn.kernels` computes with `nnkern/nnkern.c` (installed by `memo nn install`, below;
   never loaded from a data directory that depends on the working directory, and refused unless it exports every
   function luamemo calls) or its pure-Lua twin `luamemo.nn.kernels_pure`, the two bit for bit the same: F32, F16, BF16, Q8_0, Q5_0, Q4_K and
   Q6_K weights, the norms, RoPE, softmax, SwiGLU and GELU. `luamemo.nn.llama` (the generation path, one token at a
@@ -410,14 +410,31 @@ when you choose that model and have built the engine's C kernels in a checkout. 
 - **Added: luamemo's own engine can write the summaries (plan Phase 8.7).** `MEMO_GEN_MODEL` takes `gemma-4-E2B`, or the
   path of a folder that holds its file, as well as the path of a `.gguf`; what it names picks the engine, for every
   feature that asks a language model: the scheduled summaries, consolidate's merge, the digest's observations and
-  `memo sense --generative`. No GGUF runtime is needed, but the engine's C kernels are, and they are not part of the
-  package yet: `nnkern/build.sh` in a checkout builds them. `memo doctor` says what is missing when the model can't
-  run, for a `.gguf` too (it only pointed to `memo gguf status`, even when the file was not there). The model is asked
-  for a note under 1,500 characters, the prompt is cut to fit by counting its tokens, and an answer that is not a
-  finished title and body is an error, never a summary. On twelve batches of six real notes: twelve finished answers,
-  14.7 % of the concrete facts kept and 4.1 % invented, against 15.7 % and 3.7 % with gemma-4 E4B through llama.cpp,
+  `memo sense --generative`. No GGUF runtime is needed, but the engine's C kernels are: `memo nn install`, below.
+  `memo doctor` says what is missing when the model can't run, for a `.gguf` too (it only pointed to `memo gguf status`,
+  even when the file was not there). The model is asked for a note under 1,500 characters, the prompt is cut
+  to fit by counting its tokens, and an answer that is not a finished title and body is an error, never a summary. On
+  twelve batches of six real notes: twelve finished answers, 14.7 % of the concrete facts kept and 4.1 % invented, against 15.7 % and 3.7 % with gemma-4 E4B through llama.cpp,
   which takes 7.2 GB of memory; 73 more batches gave 73 finished answers. A batch of twenty notes takes 27 seconds on
   two threads of an i5-11400F and about 1 GB, which the MCP server gives back when its answer is done.
+- **Added: `memo nn install` gets the C kernels of luamemo's own engine, with no compiler and no checkout (plan Phase
+  9.3).** Each release holds them ready-built for Linux on x86-64 and arm64 and for Macs with Apple silicon: under 1 MB,
+  checked against the SHA-256 the package ships. The archive has a build for each generation of CPUs, and the fastest
+  one this CPU can run is kept. Where a release has none for the machine, or they don't load there, the same command
+  builds them from the package, which now holds their source: one C file, gcc or clang, about half a minute (`--build`:
+  always). A download that is not the file expected is refused, and nothing is built in its place unasked. `memo nn`
+  says what is installed and whether this machine can use it, and every message about missing kernels names the command.
+  The Linux builds need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9).
+- **Changed: on a CPU with AVX-512 but without its VNNI instructions, `nnkern/build.sh` makes the AVX2 build.** An
+  AVX-512 build without VNNI took three times as long as the AVX2 one to read a prompt with a model of 8-bit weights
+  (1,444 ms against 474 for 300 tokens on SmolLM2-135M; both timed on an i5-11400F, which has VNNI and keeps its AVX-512
+  build), 2.6 times with 4-bit ones. And a warning from a newer compiler than ours no longer stops the build.
+- **Fixed: what `memo gguf install` and `memo eval install` leave on the machine.** When one of them was the first thing
+  luamemo did there, its data directory could be read by the machine's other users; now it is private, as it always was
+  when a database came first (one made before: `chmod 700 ~/.local/share/luamemo`). Files unpacked by root belong to
+  root, no longer to the user number of the machine that packed the release. And a GGUF runtime is put in place, as a
+  whole, only when it loads on this machine: nothing stays of one that doesn't, and one that is in use is never written
+  over.
 - **Changed: a write no longer looks for the language model each time.** With `MEMO_GEN_MODEL` set, every saved memory
   first asked whether that model could run, for the daily summary, and only then whether one was due. Now it is the other
   way round: a write takes 0.4 ms instead of 1.3 (hash embedder, an i5-11400F).

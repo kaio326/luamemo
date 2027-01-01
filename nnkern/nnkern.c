@@ -1940,7 +1940,7 @@ _Static_assert(NN_KV_BLOCK % 64 == 0, "a run of 16 values (the tiles) or 64 (the
  * offsets OFF (16 values never cross a block of V: NN_KV_BLOCK is a multiple of 16): X16_TILE makes a matmul's
  * (x16t_NAME, contiguous) and its lin_NAME, X16_V the tile over V's blocks (x16v_NAME, attention's V·p). Its end reads
  * s only where reduce16x16 filled it (full): filled by a loop in the other branch and read after both, s was "maybe
- * uninitialized" to GCC 13, an error under build.sh's -Werror. */
+ * uninitialized" to GCC 13, an error in our checks (build.sh --cflags adds -Werror). */
 #if defined(NN_NEON)
 #define UNROLL_TILE _Pragma("GCC unroll 4")
 #else

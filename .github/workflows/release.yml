@@ -1,16 +1,18 @@
 # A release, by hand: Actions → Release → Run workflow, with the version (it must be
 # luamemo.VERSION, with its rockspec and its CHANGELOG section already on the branch).
-#   1. the checks, and the whole CI (tests + rock smoke test) on that commit;
+#   1. the checks, and the whole CI (tests + rock smoke test) on that commit, which also packs the own
+#      engine's C kernels for Linux x86_64, Linux arm64 and macOS arm64 (its nnkern-* artifacts);
 #   2. the prebuilt GGUF runtime for Linux x86_64 and macOS arm64 (eval/release/gguf_bundle.sh);
 #      the Linux one is loaded through an installed rock in a read-only job (runtime-smoke);
 #   3. the eval kit (eval/release/eval_kit.sh — the benchmark runners `memo eval install`
-#      downloads); the release commit — the runtimes' checksums in
-#      luamemo/embedders/native/bundles.lua, the kit's in luamemo/evalkit.lua, the
+#      downloads); the release commit — the runtimes' and the kernels' checksums in
+#      luamemo/native/prebuilt_sums.lua, the kit's in luamemo/evalkit.lua, the
 #      CHANGELOG date — which only the tag points to (the branch is left as it is), the
 #      tag v<version>;
-#   4. the source rock packed from that tag, smoke-tested exactly as it will be published;
-#   5. the GitHub Release (rock, rockspec, runtimes, eval kit + checksums, notes from the
-#      CHANGELOG);
+#   4. the source rock packed from that tag, smoke-tested exactly as it will be published,
+#      with the kernels it installs from their archive;
+#   5. the GitHub Release (rock, rockspec, runtimes, kernels, eval kit + checksums, notes from
+#      the CHANGELOG);
 #   6. with "publish", luarocks.org — needs the repository secret LUAROCKS_API_KEY.
 name: Release
 
@@ -121,7 +123,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends luajit luarocks libsqlite3-0 libsodium23 lua-socket jq git lua-dkjson
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131   # v7.0.0 (Node 24)
         with:
-          pattern: gguf-*
+          pattern: "{gguf,nnkern}-*"   # (nnkern-*: the ci job's)
           path: dist
           merge-multiple: true
 
@@ -130,12 +132,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           luajit eval/release/write_bundles.lua "$VERSION" dist
-          # (its own directory: write_bundles reads every dist/*.sha256 as a runtime's)
+          # (its own directory: write_bundles refuses a dist/*.sha256 that is neither a runtime's nor the kernels')
           bash eval/release/eval_kit.sh "$VERSION" kit
           luajit eval/release/write_evalkit.lua "$VERSION" kit
           sed -i "s/^## \[$VERSION\] — unreleased/## [$VERSION] — $(date -u +%Y-%m-%d)/" CHANGELOG.md
-          git add luamemo/embedders/native/bundles.lua luamemo/evalkit.lua CHANGELOG.md
-          git commit -m "release: v$VERSION (prebuilt GGUF runtime and eval kit checksums, CHANGELOG date)"
+          git add luamemo/native/prebuilt_sums.lua luamemo/evalkit.lua CHANGELOG.md
+          git commit -m "release: v$VERSION (prebuilt GGUF runtime, kernels and eval kit checksums, CHANGELOG date)"
           git tag -a "v$VERSION" -m "luamemo $VERSION"
           git push origin "v$VERSION"
 
@@ -145,7 +147,7 @@ jobs:
           ls -l "luamemo-$VERSION-1.src.rock"
 
       - name: Smoke test of that rock
-        run: bash eval/release/smoke.sh "luamemo-$VERSION-1.src.rock"
+        run: SMOKE_NNKERN_BUNDLE="dist/luamemo-nnkern-$VERSION-linux-x86_64.tar.gz" bash eval/release/smoke.sh "luamemo-$VERSION-1.src.rock"
 
       - name: GitHub Release
         run: |

@@ -36,8 +36,7 @@ while IFS= read -r f; do
     n=$((n + 1))
 done < "$WORK/files"
 
-tar -czf "$OUT/$NAME.tar.gz" -C "$WORK" "$NAME"
-if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$OUT/$NAME.tar.gz")
-else sum=$(shasum -a 256 "$OUT/$NAME.tar.gz"); fi
-printf '%s  %s\n' "${sum%% *}" "$NAME.tar.gz" > "$OUT/$NAME.tar.gz.sha256"
-echo "eval_kit: $OUT/$NAME.tar.gz ($n files)"
+# shellcheck source=eval/release/_pack.sh
+. eval/release/_pack.sh
+echo "eval_kit: $n files"
+pack_archive "$OUT" "$WORK" "$NAME"

@@ -1,9 +1,9 @@
 -- luamemo.nn.kernels — the own engine's arithmetic, native or pure Lua, behind one interface (plan Phase 6.6).
--- The native library is nnkern/nnkern.c built by nnkern/build.sh into <data dir>/native/nnkern.so; without it the
--- pure-Lua twin (luamemo.nn.kernels_pure) gives the same results, slower. What the kernels compute is llama.cpp's
--- arithmetic on the same file (D17): see nnkern.c's header; but the kernels of whole numbers (k.codes …) are luamemo's
--- own, for a model llama.cpp has no kernels for. On arm64 the native library may round some sums differently, to be
--- fast there: k.exact.
+-- The native library is nnkern/nnkern.c, put at <data dir>/native/nnkern.so by `memo nn install` (luamemo.nn.install: a
+-- release's prebuilt one, or nnkern/build.sh run here) or by nnkern/build.sh itself; without it the pure-Lua twin
+-- (luamemo.nn.kernels_pure) gives the same results, slower. What the kernels compute is llama.cpp's arithmetic on the
+-- same file (D17): see nnkern.c's header; but the kernels of whole numbers (k.codes …) are luamemo's own, for a model
+-- llama.cpp has no kernels for. On arm64 the native library may round some sums differently, to be fast there: k.exact.
 --
 --   local k, why = kernels.load({ kernels = "auto" | "native" | "pure", path = "/…/nnkern.so" })
 --       auto (the default): the native library when it is there, else the twin. A library that is there but can't be
@@ -11,7 +11,8 @@
 --       not have — kernels.ISA: a library built on another machine, which run here would die of SIGILL) is an error
 --       that names it, in auto and native mode (pure never loads it): a stale build is reported, never silently
 --       replaced by something forty times slower, and never run. The default place is not used when it depends on
---       the working directory (HOME unset, XDG_DATA_HOME relative): auto takes the twin, native says why.
+--       the working directory (HOME unset, XDG_DATA_HOME relative): auto takes the twin, native says why. What is wrong
+--       in the default place comes with the command that puts it right: memo nn install.
 --   kernels.ISA, kernels.ISA_ORDER       nnkern.h's NN_ISA_* by nnkern/build.sh's --isa names, and their order
 --   kernels.symbols()                    every function a native library must export (load checks each one)
 --   k.name, k.path                       "native" (and its path) or "pure"
@@ -392,7 +393,7 @@ function M.symbols()
     return out
 end
 
---- Where nnkern/build.sh puts the library.
+--- Where the library goes: memo nn install and nnkern/build.sh put it there.
 function M.default_path() return util.data_dir() .. "/native/nnkern.so" end
 
 local function count(v) return type(v) == "number" and v >= 0 and v == math.floor(v) and v < 2 ^ 31 end
@@ -593,16 +594,16 @@ local function load_native(path)
         declared = true
     end
     local ok, lib = pcall(ffi.load, path)
-    if not ok then return nil, ("kernels: %s can't be loaded (%s) — rebuild it: nnkern/build.sh"):format(path, tostring(lib)) end
+    if not ok then return nil, ("kernels: %s can't be loaded (%s)"):format(path, tostring(lib)) end
     local got
     ok, got = pcall(function() return lib.nn_abi() end)
     if not ok or got ~= M.ABI then
-        return nil, ("kernels: %s is built for ABI %s, this luamemo needs %d — rebuild it: nnkern/build.sh")
+        return nil, ("kernels: %s is built for ABI %s, this luamemo needs %d")
             :format(path, ok and tostring(got) or "unknown", M.ABI)
     end
     for _, fn in ipairs(M.symbols()) do
         if not pcall(function() return lib[fn] end) then
-            return nil, ("kernels: %s has no %s — rebuild it: nnkern/build.sh"):format(path, fn)
+            return nil, ("kernels: %s has no %s"):format(path, fn)
         end
     end
     -- (nn_abi, nn_isa_built and nn_isa_cpu are compiled for the baseline: nothing else runs before this answer)
@@ -610,7 +611,7 @@ local function load_native(path)
     local missing = M.isa_names(bit.band(built, bit.bnot(cpu)))
     if missing ~= "" then
         return nil, ("kernels: %s is built for instruction sets this CPU does not have (%s): run, it would crash the "
-            .. "process — rebuild it on this machine: nnkern/build.sh"):format(path, missing)
+            .. "process"):format(path, missing)
     end
     local k = wrap(lib, "native", path)
     k.isa_built, k.isa_cpu = M.isa_names(built), M.isa_names(cpu)
@@ -624,20 +625,22 @@ function M.load(opts)
     if mode ~= "auto" and mode ~= "native" and mode ~= "pure" then
         return nil, "kernels: kernels must be auto, native or pure, not " .. tostring(mode)
     end
-    if mode == "pure" then return wrap(require("luamemo.nn.kernels_pure"), "pure") end
+    local function pure() return wrap(require("luamemo.nn.kernels_pure"), "pure") end
+    if mode == "pure" then return pure() end
     -- (the data directory relative to the working directory — HOME unset, XDG_DATA_HOME relative — is never a place
     -- code is loaded from: a library planted there would run inside this process)
     local refusal = not opts.path and util.data_dir_refusal()
     if refusal then
         if mode == "native" then return nil, "kernels: no native library: " .. refusal end
-        return wrap(require("luamemo.nn.kernels_pure"), "pure")
+        return pure()
     end
     local path = opts.path or M.default_path()
-    if not util.exists(path) then
-        if mode == "native" then return nil, ("kernels: no native library at %s — build it: nnkern/build.sh"):format(path) end
-        return wrap(require("luamemo.nn.kernels_pure"), "pure")
-    end
-    return load_native(path)
+    local there = util.exists(path)
+    if not there and mode == "auto" then return pure() end
+    local k, why = nil, "kernels: no native library at " .. path
+    if there then k, why = load_native(path) end
+    if not k and not opts.path then why = why .. " — memo nn install gets the right one" end
+    return k, why
 end
 
 return M
