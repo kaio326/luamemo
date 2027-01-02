@@ -20,6 +20,10 @@
 --   tensor.vector(g, name, n)      → float * to a copy of the tensor's n values | nil, why: a norm's weights or a
 --                                    bias (F32, F16 or BF16), read through their bits; a value that is not a finite
 --                                    number is refused (luamemo.native.floats)
+--   tensor.taps(g, name, taps, width)
+--                                  → float * to a short convolution's weights as kernels.conv reads them, [taps][width]:
+--                                    a copy of an F32 tensor, in which a channel's taps lie side by side | nil, why
+--   tensor.split(x, rows, n, a, b) rows of 2·n floats → their first n into a, their last n into b
 --   tensor.finite(name, p, n)      → p | nil, why: n floats at p, of the tensor `name`, are all finite numbers (their
 --                                    bits read). For a copy, not the file: the bits checked are then the bits used,
 --                                    whatever the file does after
@@ -33,13 +37,18 @@
 --   tensor.loader(g, arch)         → L, what an architecture's load shares: every reading below records only the
 --                                    first refusal (L.err, "<arch>: why") and does nothing after one
 --       L.need(field, key, default, whole, lo)   L.c[field] = tensor.meta(g, "<arch>." .. key, …)
+--       L.layers()                 L.c.n_layer = "<arch>.block_count", refused when the file has fewer tensors: a loop
+--                                    over the layers is then no longer than the file
+--       L.room(bytes)              refuses a file whose sizes ask for that much working memory when it is past what a
+--                                    file of its size may take (M.ROOM, M.ROOM_TIMES)
 --       L.rows(name, optional)     → the row count of a matrix that must hold one row or more (nil: absent and
 --                                    optional)
 --       L.weight(name, d_in, d_out, matmul)      tensor.weight; `matmul`: read by matmuls only, so computed as
 --                                    llama.cpp computes it (kernels.matmul_type: repacked, where it does that)
 --       L.vector(name, n, optional)              tensor.vector (nil: absent and optional)
---       L.all_read()               refuses a file with a tensor that neither L.weight nor L.vector was asked for: a graph
---                                    that leaves a weight out computes another model
+--       L.taps(name, taps, width)  tensor.taps
+--       L.all_read()               refuses a file with a tensor that none of L.weight, L.vector and L.taps was asked for: a
+--                                    graph that leaves a weight out computes another model
 --       L.kernels(opts)            tensor.kernels
 --       L.refuse(why)              the architecture's own refusal → nil, L.err
 
@@ -48,6 +57,13 @@ local floats = require("luamemo.native.floats")
 local kernels = require("luamemo.nn.kernels")
 
 local M = {}
+
+-- The most working memory a file's sizes may ask for: 64 MB, or this many times the file's own size when that is more.
+-- A weight is small when one of its two sides is, whatever the other: a file of a few MB can have heads of a million
+-- values (one of a few KB can name them, when no layer of it is attention), and then every row a graph computes takes
+-- megabytes. What is counted: a decoder's prompt that fills the default context, an encoder's longest text. The real
+-- models tried (135M to 27B, MiniLM) take at most 1.2 times their file; a small encoder with a long context takes more.
+M.ROOM, M.ROOM_TIMES = 64 * 2 ^ 20, 4
 
 pcall(ffi.cdef, "void *calloc(size_t nmemb, size_t size);")
 pcall(ffi.cdef, "void free(void *ptr);")
@@ -90,14 +106,21 @@ end
 
 local function shape(t) return table.concat(t.dims, "x") end
 
-function M.weight(g, name, d_in, d_out)
+-- the file's tensor `name`, of d2 rows of d1 values | nil, why
+local function matrix(g, name, d1, d2)
     local t, err = g:tensor(name)
+    if not t then return nil, err end
+    if #t.dims ~= 2 or t.dims[1] ~= d1 or t.dims[2] ~= d2 then
+        return nil, ("%s is %s, the model's metadata says %sx%s"):format(name, shape(t), tostring(d1), tostring(d2))
+    end
+    return t
+end
+
+function M.weight(g, name, d_in, d_out)
+    local t, err = matrix(g, name, d_in, d_out)
     if not t then return nil, err end
     local kt = M.TYPES[t.type]
     if not kt then return nil, ("%s is %s: the engine computes %s"):format(name, t.type, COMPUTED) end
-    if #t.dims ~= 2 or t.dims[1] ~= d_in or t.dims[2] ~= d_out then
-        return nil, ("%s is %s, the model's metadata says %sx%s"):format(name, shape(t), tostring(d_in), tostring(d_out))
-    end
     local rb, rerr = kernels.row_bytes(kt, d_in)
     if not rb then return nil, name .. ": " .. rerr end
     if rb * d_out ~= t.bytes then   -- (gguf.lua already checked this; a second look costs nothing)
@@ -134,6 +157,25 @@ function M.vector(g, name, n)
         return nil, ("%s is %s: a vector must be F32, F16 or BF16"):format(name, t.type)
     end
     return M.finite(name, out, n)
+end
+
+function M.taps(g, name, taps, width)
+    local t, err = matrix(g, name, taps, width)
+    if not t then return nil, err end
+    if t.type ~= "F32" then return nil, ("%s is %s: a convolution's weights must be F32"):format(name, t.type) end
+    local out = M.floats(taps * width)
+    local from, to = ffi.cast("const uint32_t *", t.ptr), ffi.cast("uint32_t *", out)   -- (bits, never floats)
+    for c = 0, width - 1 do
+        for j = 0, taps - 1 do to[j * width + c] = from[c * taps + j] end
+    end
+    return M.finite(name, out, taps * width)
+end
+
+function M.split(x, rows, n, a, b)
+    for r = 0, rows - 1 do
+        ffi.copy(a + r * n, x + 2 * r * n, 4 * n)
+        ffi.copy(b + r * n, x + (2 * r + 1) * n, 4 * n)
+    end
 end
 
 function M.row(k, w, i, out)
@@ -182,22 +224,37 @@ function M.loader(g, arch)
         if t.dims[2] < 1 then refuse(name .. " has no row"); return end
         return t.dims[2]
     end
-    function L.weight(name, d_in, d_out, matmul)
+    function L.layers()
+        L.need("n_layer", "block_count", nil, true, 1)
+        if L.err then return end
+        local n, has = L.c.n_layer, #g:names()   -- (a layer has a tensor or more)
+        if n > has then refuse(("%s.block_count is %.0f, for a file of %d tensors"):format(arch, n, has)) end
+    end
+    function L.room(bytes)
+        if L.err then return end
+        if bytes > math.max(M.ROOM, M.ROOM_TIMES * g.size) then
+            refuse(("the sizes it gives need %.0f MB of working memory, beyond any model in a file of %.1f MB"):format(
+                bytes / 1e6, g.size / 1e6))
+        end
+    end
+    -- what `read` (M.weight, M.vector, M.taps) makes of the tensor `name`
+    local function ask(read, name, ...)
         if L.err then return end
         asked[name] = true
-        local w, why = M.weight(g, name, d_in, d_out)
-        if not w then refuse(why); return end
-        if matmul then w.type = kernels.matmul_type(w.type, d_out) end
+        local got, why = read(g, name, ...)
+        if not got then refuse(why) end
+        return got
+    end
+    function L.weight(name, d_in, d_out, matmul)
+        local w = ask(M.weight, name, d_in, d_out)
+        if w and matmul then w.type = kernels.matmul_type(w.type, d_out) end
         return w
     end
     function L.vector(name, n, optional)
-        if L.err then return end
         if optional and not g:tensor(name) then return end
-        asked[name] = true
-        local v, why = M.vector(g, name, n)
-        if not v then refuse(why) end
-        return v
+        return ask(M.vector, name, n)
     end
+    function L.taps(name, taps, width) return ask(M.taps, name, taps, width) end
     function L.all_read()
         if L.err then return end
         for _, name in ipairs(g:names()) do

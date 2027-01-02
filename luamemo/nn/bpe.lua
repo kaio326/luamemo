@@ -18,12 +18,15 @@
 --      leaves their order unspecified), split the text into the tokens and the text between them. Types come from the
 --      file's tokenizer.ggml.token_type. (llama.cpp also forces the control type on a few dozen token texts it
 --      recognises — "<|im_end|>", FIM markers, … — when a file types them otherwise, a list that changes between its
---      versions; it is not reproduced here. SmolLM2's files type every one of them as control already: all 49,152
---      tokens' types and pieces were compared with llama.cpp's.)
+--      versions; it is not reproduced here. SmolLM2's and Qwen3.5's files type every one of them as control already —
+--      SmolLM2: all 49,152 tokens' types and pieces were compared with llama.cpp's; Qwen3.5-0.8B: the texts on
+--      llama.cpp's list, 8 of its tokens.)
 --   2. The text is read as UTF-8 the way llama.cpp reads it: each byte that does not start a valid sequence is
 --      U+FFFD (so it reaches the model as the replacement character's bytes); encoded surrogates are accepted.
---   3. The pre-tokenizer named by tokenizer.ggml.pre splits it; only "smollm" is implemented (the one checked
---      against llama.cpp), any other is refused by name. "smollm": each \p{N} code point is a piece of its own
+--   3. The pre-tokenizer named by tokenizer.ggml.pre splits it: those in PRE, each checked against llama.cpp; any
+--      other is refused by name. "qwen35" (Qwen3.5's): one pattern, by llama.cpp's hand-written matcher (contractions
+--      in capitals too, marks as letters, line ends with the punctuation before them). "smollm": each \p{N} code point
+--      is a piece of its own
 --      (llama.cpp's std::regex pass on its collapsed text: an ASCII digit, or a non-ASCII code point of category N),
 --      then GPT-2's pattern ('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+|
 --      ?[^\s\p{L}\p{N}]+|\s+(?!\S)) within each piece, by llama.cpp's hand-written matcher, whose \s is
@@ -42,7 +45,8 @@
 
 local bit = require("bit")
 local common = require("luamemo.nn.bpe_common")
-local utf8 = require("luamemo.util").utf8_char
+local util = require("luamemo.util")
+local utf8 = util.utf8_char
 
 local band, bor = bit.band, bit.bor
 local byte, char, sub = string.byte, string.char, string.sub
@@ -157,37 +161,42 @@ function M._byte_symbols(s)
     return concat(b)
 end
 
--- ── the pre-tokenizer ───────────────────────────────────────────────────────────────────────────────────────────
--- GPT-2's pattern over cps[ini .. fin-1], exactly as unicode_regex_split_custom_gpt2 matches it: beyond the piece's
--- ends a code point is "out of range" (no flags), which is what makes \s+(?!\S) give back a piece's last space.
--- Appends start, stop pairs (stop exclusive) to out.
-local function split_gpt2(cps, ini, fin, out, no)
-    local function F(p) if p >= ini and p < fin then return flags_of(cps[p]) end return 0 end
-    local function C(p) if p >= ini and p < fin then return cps[p] end return -1 end
-    local prev = ini
-    local function add(e)
-        if e > prev then
-            out[no + 1], out[no + 2] = prev, e
-            no = no + 2
+-- ── the pre-tokenizers ──────────────────────────────────────────────────────────────────────────────────────────
+-- What every one of llama.cpp's hand-written matchers reads and writes, over cps[ini .. fin-1] → F(p), the flags of the
+-- code point at p; C(p), the code point; add(e), which ends a piece before e. Beyond the ends a code point is "out of
+-- range" (no flags, −1), which is what makes \s+(?!\S) give back a piece's last space. Pieces are start, stop pairs
+-- (stop exclusive) appended to out.
+local function matcher(cps, ini, fin, out)
+    local prev, no = ini, #out
+    return function(p) if p >= ini and p < fin then return flags_of(cps[p]) end return 0 end,
+        function(p) if p >= ini and p < fin then return cps[p] end return -1 end,
+        function(e)
+            if e > prev then
+                out[no + 1], out[no + 2] = prev, e
+                no = no + 2
+            end
+            prev = e
         end
-        prev = e
-    end
+end
+
+-- 's 't 're 've 'm 'll 'd at pos, C(p) being the code point at p (−1 beyond the ends) → where it ends | nil: none there
+local function contraction(C, pos)
+    if C(pos) ~= 39 then return end
+    local a, b = C(pos + 1), C(pos + 2)
+    if a == 115 or a == 116 or a == 109 or a == 100 then return pos + 2 end
+    if (a == 114 or a == 118) and b == 101 or a == 108 and b == 108 then return pos + 3 end
+end
+
+-- GPT-2's pattern, exactly as unicode_regex_split_custom_gpt2 matches it.
+local function split_gpt2(cps, ini, fin, out)
+    local F, C, add = matcher(cps, ini, fin, out)
     local pos = ini
     while pos < fin do
         local cpt = cps[pos]
-        local done = false
-        if cpt == 39 and pos + 1 < fin then                                        -- 's 't 're 've 'm 'll 'd
-            local nx = C(pos + 1)
-            if nx == 115 or nx == 116 or nx == 109 or nx == 100 then
-                pos = pos + 2; add(pos); done = true
-            elseif pos + 2 < fin then
-                local nn = C(pos + 2)
-                if (nx == 114 and nn == 101) or (nx == 118 and nn == 101) or (nx == 108 and nn == 108) then
-                    pos = pos + 3; add(pos); done = true
-                end
-            end
-        end
-        if not done then
+        local stop = contraction(C, pos)
+        if stop then
+            pos = stop; add(pos)
+        else
             local f2 = (cpt == 32) and F(pos + 1) or F(pos)
             if band(f2, LETTER) ~= 0 then                                          --  ?\p{L}+
                 if cpt == 32 then pos = pos + 1 end
@@ -215,7 +224,6 @@ local function split_gpt2(cps, ini, fin, out, no)
             end
         end
     end
-    return no
 end
 
 -- \p{N} on llama.cpp's collapsed text: an ASCII digit, or a non-ASCII code point of category N. (llama.cpp collapses
@@ -225,32 +233,76 @@ local function is_pn(cp)
     return band(flags_of(cp), NUMBER) ~= 0
 end
 
+-- By the name a file gives its pre-tokenizer: a function of the text's n code points that appends its pieces to out.
 local PRE = {}
 -- smollm: \p{N} isolated (the pieces between kept as pieces), then GPT-2's pattern inside each piece.
 function PRE.smollm(cps, n, out)
-    local no, seg = 0, 1
+    local seg = 1
     for p = 1, n do
         if is_pn(cps[p]) then
-            if p > seg then no = split_gpt2(cps, seg, p, out, no) end
-            no = split_gpt2(cps, p, p + 1, out, no)
+            if p > seg then split_gpt2(cps, seg, p, out) end
+            split_gpt2(cps, p, p + 1, out)
             seg = p + 1
         end
     end
-    if n + 1 > seg then no = split_gpt2(cps, seg, n + 1, out, no) end
-    return no
+    if n + 1 > seg then split_gpt2(cps, seg, n + 1, out) end
 end
-M._pre = function(name, text)          -- the pieces, as strings (tests and the dev check)
-    unicode()
-    local cps, out, pieces = {}, {}, {}
-    local n = decode(text, cps)
-    local no = PRE[name](cps, n, out)
-    for k = 1, no, 2 do
-        local b = {}
-        for p = out[k], out[k + 1] - 1 do b[#b + 1] = utf8(cps[p]) end
-        pieces[#pieces + 1] = concat(b)
+
+-- qwen35 (Qwen3.5's), exactly as unicode_regex_split_custom_qwen35 matches it, M being the accent marks.
+function PRE.qwen35(cps, n, out)
+    local fin = n + 1
+    local F, C, add = matcher(cps, 1, fin, out)
+    -- (llama.cpp lower-cases what follows an apostrophe with Unicode's table: only A–Z become one of these letters)
+    local function lower(p) local cp = C(p); return cp >= 65 and cp <= 90 and cp + 32 or cp end
+    local WORD = LETTER + U.ACCENT_MARK
+    local SPACED = WORD + NUMBER + WHITESPACE
+    local pos = 1
+    while pos < fin do
+        local cpt, f = cps[pos], F(pos)
+        local stop = contraction(lower, pos)                                       -- (where the piece found ends)
+        if not stop and cpt ~= 13 and cpt ~= 10 and band(f, NUMBER) == 0
+            and (band(f, WORD) ~= 0 or band(F(pos + 1), WORD) ~= 0) then           -- [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+            stop = pos + 1
+            while band(F(stop), WORD) ~= 0 do stop = stop + 1 end
+        end
+        if not stop and band(f, NUMBER) ~= 0 then stop = pos + 1 end               -- \p{N}
+        if not stop then                                                           --  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+            local at = cpt == 32 and pos + 1 or pos
+            if band(F(at), SPACED) == 0 then
+                while F(at) ~= 0 and band(F(at), SPACED) == 0 do at = at + 1 end
+                while C(at) == 13 or C(at) == 10 do at = at + 1 end
+                stop = at
+            end
+        end
+        if not stop then
+            local past, line = pos, nil                                            -- (line: past its last \r or \n)
+            while band(F(past), WHITESPACE) ~= 0 do
+                if C(past) == 13 or C(past) == 10 then line = past + 1 end
+                past = past + 1
+            end
+            if line then stop = line                                               -- \s*[\r\n]+
+            elseif past - pos > 1 and past < fin then stop = past - 1              -- \s+(?!\S)
+            else stop = past end                                                   -- \s+
+        end
+        add(stop)
+        pos = stop
     end
-    return pieces
 end
+
+-- The pieces pre-tokenizer `pre` cuts a text into, as strings.
+local function pieces(pre, text)
+    local cps, spans, out = {}, {}, {}
+    local n = decode(text, cps)
+    PRE[pre](cps, n, spans)
+    for k = 1, #spans, 2 do
+        local b = {}
+        for p = spans[k], spans[k + 1] - 1 do b[#b + 1] = utf8(cps[p]) end
+        out[#out + 1] = concat(b)
+    end
+    return out
+end
+M._PRE = PRE                                                                       -- (for the tests: each has llama.cpp's answers)
+function M._pieces(pre, text) unicode(); return pieces(pre, text) end              -- (tests and the dev check)
 
 -- ── BPE merges over one piece ──────────────────────────────────────────────────────────────────────────────────
 local Tok = {}
@@ -296,14 +348,8 @@ end
 
 -- The ids of one raw-text fragment.
 function Tok:_text(text, out, no)
-    local cps, spans = {}, {}
-    local n = decode(text, cps)
-    local ns = PRE[self.pre](cps, n, spans)
     local cache = self._cache
-    for k = 1, ns, 2 do
-        local b = {}
-        for p = spans[k], spans[k + 1] - 1 do b[#b + 1] = utf8(cps[p]) end
-        local piece = concat(b)
+    for _, piece in ipairs(pieces(self.pre, text)) do
         local ids = cache[piece]
         if not ids then
             local syms = {}
@@ -392,7 +438,7 @@ local function load(g)
     end
     local pre = g:get("tokenizer.ggml.pre")
     if type(pre) ~= "string" or not PRE[pre] then
-        return nil, ("pre-tokenizer %s is not supported (supported: smollm)"):format(tostring(pre))
+        return nil, ("pre-tokenizer %s is not supported (supported: %s)"):format(tostring(pre), util.names(PRE))
     end
 
     local file_tokens, types = g:vocabulary()

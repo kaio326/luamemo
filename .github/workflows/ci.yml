@@ -180,7 +180,7 @@ jobs:
           name: nnkern-ubuntu-24.04
           path: dist
       - name: The engine without its C kernels
-        run: luajit eval/tests/run.lua --only nn_install,nn_fixture,nn_kernels,nn_llama,nn_bert
+        run: luajit eval/tests/run.lua --only nn_install,nn_fixture,nn_kernels,nn_delta,nn_llama,nn_bert
       - name: Rock smoke test, the kernels from the archive
         shell: bash
         run: |

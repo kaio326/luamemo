@@ -362,12 +362,7 @@ function M.fetch(kit, names, opts)
     local all, plan, big = datasets(kit), {}, 0
     for _, name in ipairs(names) do
         local ds = all[name]
-        if not ds then
-            local known = {}
-            for k in pairs(all) do known[#known + 1] = k end
-            table.sort(known)
-            return nil, ("no dataset %q (%s)"):format(name, table.concat(known, ", "))
-        end
+        if not ds then return nil, ("no dataset %q (%s)"):format(name, util.names(all)) end
         plan[#plan + 1] = { name = name, ds = ds }
         if not M.present(ds, data) then big = big + total_bytes(ds) end
     end
@@ -1324,12 +1319,7 @@ function M.main(argv)
         local benches = pos
         if #benches == 0 then
             benches = M.TIERS[opts.tier or "quick"]
-            if not benches then
-                local names = {}
-                for t in pairs(M.TIERS) do names[#names + 1] = t end
-                table.sort(names)
-                die("unknown tier " .. tostring(opts.tier) .. " (" .. table.concat(names, ", ") .. ")", 2)
-            end
+            if not benches then die("unknown tier " .. tostring(opts.tier) .. " (" .. util.names(M.TIERS) .. ")", 2) end
         end
         for _, b in ipairs(benches) do
             if not M.BENCHES[b] then die(("unknown benchmark %q — %s"):format(b, table.concat(M.ORDER, ", ")), 2) end

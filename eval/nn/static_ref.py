@@ -4,7 +4,7 @@
 Model2Vec's own vectors (the `model2vec` package in the dev venv) for a JSON Lines file of texts, for
 eval/nn/static_check.lua to compare luamemo.embedders.static against:
 
-  ~/.local/share/luamemo/dev-venv/bin/python -I eval/nn/static_ref.py MODEL_DIR TEXTS.jsonl OUT.jsonl [--max-tokens N]
+  ~/.local/opt/luamemo-dev-venv/bin/python -I eval/nn/static_ref.py MODEL_DIR TEXTS.jsonl OUT.jsonl [--max-tokens N]
 
 TEXTS.jsonl: one {"text": …} per line (an "id" is carried over when there is one) — e.g. eval/fixtures/wordpiece/
 corpus.jsonl. OUT.jsonl: {"i": line number from 1, "id": …, "vector": [...]}. --max-tokens: the cut Model2Vec's

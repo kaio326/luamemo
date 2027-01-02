@@ -10,7 +10,7 @@
  * (NAN-ROWS, NAN-CACHE), and on a fast path a row longer than a step's kernel takes has the batch's bits (LONG-ROW).
  *   arch_check            the kernels (conversions, special values through the row conversions, dequantisations,
  *                         every linear type at 1–40 rows, those with a fast path at 70 rows of 267 outputs (272 repacked)
- *                         and at one row longer than a step's kernel takes, the graph ops, codes.h's whole-number
+ *                         and at one row longer than a step's kernel takes, the graph ops, delta.h's, codes.h's whole-number
  *                         kernels, attention and its scores over each kind of cache (NN_KV_*) of 50, 302 and 600
  *                         positions for 1–24 rows, also with a window, the planted NaNs)
  *   arch_check --all-f16  every float bit pattern through nn_quant_f16 and nn_quant_f16f (their vector paths: F16C,
@@ -291,6 +291,17 @@ static void dequants(void) {
     }
 }
 
+/* an operation on `o` in place, from n bytes of graph_ops' x, with 1 thread (in o1) and with 3 (in o3): its line */
+#define IN_PLACE(name, shape, n, call)                                                                              \
+    do {                                                                                                            \
+        for (int threads = 1; threads <= 3; threads += 2) {                                                         \
+            float *o = threads == 1 ? o1 : o3;                                                                      \
+            memcpy(o, x, (n));                                                                                      \
+            nn_threads(threads);                                                                                    \
+            call;                                                                                                   \
+        }                                                                                                           \
+        line((name), (shape), fnv(o1, (n)), fnv(o3, (n)));                                                          \
+    } while (0)
 static void graph_ops(void) {
     const int rows = 40, n = 576, hd = 64, heads = 9;
     float *x = zalloc((size_t)rows * n * 4), *y = zalloc((size_t)rows * n * 4), *w = zalloc(n * 4), *b = zalloc(n * 4);
@@ -319,11 +330,7 @@ static void graph_ops(void) {
         line("swiglu", pass ? "-128..128" : "every_exponent", fnv(e1, SWEEP * 4), fnv(e3, SWEEP * 4));
     }
     zfree(g); zfree(u); zfree(e1); zfree(e3);
-    memcpy(o1, x, bytes);
-    memcpy(o3, x, bytes);
-    nn_threads(1); nn_add(o1, y, rows * n);
-    nn_threads(3); nn_add(o3, y, rows * n);
-    line("add", "40x576", fnv(o1, bytes), fnv(o3, bytes));
+    IN_PLACE("add", "40x576", bytes, nn_add(o, y, rows * n));
     nn_layer_norm(x, n, 1e-12f, w, b, o1);
     line("layer_norm", "576", fnv(o1, n * 4), fnv(o1, n * 4));
     nn_gelu(x, rows * n, o1);
@@ -336,17 +343,60 @@ static void graph_ops(void) {
     nn_rope_cache(7, rows, 10000.0f, hd, cache);
     line("rope_cache", "40x64", fnv(cache, (size_t)rows * hd * 4), fnv(cache, (size_t)rows * hd * 4));
     const size_t rb = (size_t)rows * heads * hd * 4;
-    memcpy(o1, x, rb);
-    memcpy(o3, x, rb);
-    nn_threads(1); nn_rope_norm(o1, rows, heads, hd, cache);
-    nn_threads(3); nn_rope_norm(o3, rows, heads, hd, cache);
-    line("rope_norm", "40x9x64", fnv(o1, rb), fnv(o3, rb));
-    memcpy(o1, x, rb);
-    memcpy(o3, x, rb);
-    nn_threads(1); nn_fwht(o1, rows, heads * hd, hd);
-    nn_threads(3); nn_fwht(o3, rows, heads * hd, hd);
-    line("fwht", "40x576/64", fnv(o1, rb), fnv(o3, rb));
+    IN_PLACE("rope", "40x9x64", rb, nn_rope(o, rows, heads, hd, hd, 0, cache));
+    /* (three heads' values as one: its first 64 of 192 turn) */
+    IN_PLACE("rope_halves", "40x3x64of192", rb, nn_rope(o, rows, heads / 3, hd * 3, hd, 1, cache));
+    IN_PLACE("fwht", "40x576/64", rb, nn_fwht(o, rows, heads * hd, hd));
     zfree(x); zfree(y); zfree(w); zfree(b); zfree(o1); zfree(o3); zfree(s); zfree(cache);
+}
+
+/* delta.h: a gated delta net's operations (and silu), the head sizes with and without a rest past the last 64 values,
+ * the state too. libm's expf and logf answer alike on the platforms compared here (glibc). */
+static void delta_cases(void) {
+    static const struct { int rows, heads, kheads, n; } SH[] = {
+        { 1, 16, 16, 128 }, { 40, 4, 2, 128 }, { 17, 3, 1, 99 }, { 20, 6, 3, 16 }, { 9, 2, 2, 7 },
+    };
+    char shape[64];
+    for (size_t si = 0; si < sizeof SH / sizeof SH[0]; si++) {
+        const int rows = SH[si].rows, heads = SH[si].heads, kh = SH[si].kheads, n = SH[si].n, w = (2 * kh + heads) * n;
+        enum { TAPS = 4 };
+        const size_t nx = (size_t)rows * w, ns = (size_t)heads * n * n, no = (size_t)rows * heads * n, ng = (size_t)rows * heads;
+        float *in = zalloc(((size_t)rows + TAPS - 1) * w * 4), *tap = zalloc((size_t)TAPS * w * 4);
+        float *alpha = zalloc(ng * 4), *beta = zalloc(ng * 4), *dt = zalloc(heads * 4), *a = zalloc(heads * 4), *S0 = zalloc(ns * 4);
+        for (size_t i = 0; i < ((size_t)rows + TAPS - 1) * w; i++) in[i] = frand();
+        for (size_t i = 0; i < (size_t)TAPS * w; i++) tap[i] = frand() * 0.5f;
+        for (size_t i = 0; i < ng; i++) { alpha[i] = frand() * 9; beta[i] = frand(); }
+        for (int h = 0; h < heads; h++) { dt[h] = frand(); a[h] = -small_scale(); }
+        for (size_t i = 0; i < ns; i++) S0[i] = frand();
+        float *x[2], *g[2], *b[2], *S[2], *o[2], *c[2];
+        for (int t = 0; t < 2; t++) {
+            x[t] = zalloc(nx * 4); c[t] = zalloc(nx * 4); g[t] = zalloc(ng * 4); b[t] = zalloc(ng * 4); S[t] = zalloc(ns * 4); o[t] = zalloc(no * 4);
+            memcpy(g[t], alpha, ng * 4); memcpy(b[t], beta, ng * 4); memcpy(S[t], S0, ns * 4);
+            nn_threads(t ? 3 : 1);
+            nn_conv(in, rows, w, tap, TAPS, c[t]);
+            nn_silu(c[t], rows, w, x[t]);
+            nn_delta_gates(g[t], b[t], rows, heads, dt, a);
+        }
+        snprintf(shape, sizeof shape, "n%d_%d/%dx%d", rows, heads, kh, n);
+        line("conv", shape, fnv(c[0], nx * 4), fnv(c[1], nx * 4));
+        line("silu", shape, fnv(x[0], nx * 4), fnv(x[1], nx * 4));
+        line("delta_gates", "g", fnv(g[0], ng * 4), fnv(g[1], ng * 4));
+        line("delta_gates", "b", fnv(b[0], ng * 4), fnv(b[1], ng * 4));
+        for (int t = 0; t < 2; t++) {
+            const struct nn_delta args = { S[t], x[t], g[t], b[t], o[t], rows, heads, kh, n, 1e-6f };
+            nn_threads(t ? 3 : 1);
+            nn_delta(&args);
+        }
+        line("delta", shape, fnv(o[0], no * 4), fnv(o[1], no * 4));
+        line("delta", "unit", fnv(x[0], nx * 4), fnv(x[1], nx * 4));
+        /* (the state by value: a NaN in it may be any NaN. No input here makes one, and the check says so) */
+        for (size_t i = 0; i < ns; i++) if (S[0][i] != S[0][i]) { printf("NAN-STATE %s\n", shape); bad = 1; break; }
+        line("delta", "state", fnv(S[0], ns * 4), fnv(S[1], ns * 4));
+        for (int t = 0; t < 2; t++) { nn_threads(t ? 3 : 1); nn_gate(o[t], in, (int)no); }
+        line("gate", shape, fnv(o[0], no * 4), fnv(o[1], no * 4));
+        for (int t = 0; t < 2; t++) { zfree(x[t]); zfree(c[t]); zfree(g[t]); zfree(b[t]); zfree(S[t]); zfree(o[t]); }
+        zfree(in); zfree(tap); zfree(alpha); zfree(beta); zfree(dt); zfree(a); zfree(S0);
+    }
 }
 
 /* codes.h: whole-number matmuls and what makes their inputs. The same bits everywhere, the fast path has none of it. */
@@ -700,6 +750,7 @@ int main(int argc, char **argv) {
     dequants();
     linear_cases();
     graph_ops();
+    delta_cases();
     codes_cases();
     attention_cases();
     linear_nan_cases();

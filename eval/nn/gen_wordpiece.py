@@ -2,7 +2,7 @@
 """eval/nn/gen_wordpiece.py — development only, never shipped (plan Phase 5.2).
 
 Generates, from Hugging Face's own tokenizer (the `tokenizers` package in the dev venv,
-~/.local/share/luamemo/dev-venv), what luamemo's pure-Lua WordPiece (luamemo/nn/wordpiece.lua) needs to give the
+~/.local/opt/luamemo-dev-venv), what luamemo's pure-Lua WordPiece (luamemo/nn/wordpiece.lua) needs to give the
 same tokens id for id:
 
   luamemo/nn/bert_unicode.lua      what BertNormalizer(clean_text, handle_chinese_chars, lowercase) does to each code
@@ -20,9 +20,9 @@ same tokens id for id:
                                    model's own tokenizer.json — its normalizer, pre-tokenizer, special tokens and
                                    100-character limit — with this vocabulary in place of the model's.
 
-  ~/.local/share/luamemo/dev-venv/bin/python -I eval/nn/gen_wordpiece.py TOKENIZER.json
+  ~/.local/opt/luamemo-dev-venv/bin/python -I eval/nn/gen_wordpiece.py TOKENIZER.json
       (all-MiniLM-L6-v2's tokenizer.json: BERT's uncased WordPiece configuration)
-  ~/.local/share/luamemo/dev-venv/bin/python -I eval/nn/gen_wordpiece.py TOKENIZER.json --check-only
+  ~/.local/opt/luamemo-dev-venv/bin/python -I eval/nn/gen_wordpiece.py TOKENIZER.json --check-only
       renders all three in memory and compares them with the committed files; writes nothing
 """
 import json

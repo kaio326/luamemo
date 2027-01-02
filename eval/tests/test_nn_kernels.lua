@@ -135,14 +135,14 @@ section("the native library: built by nnkern/build.sh, loaded, nothing linked it
         -- pthread_atfork is __register_atfork)
         local allowed = { memset = true, memcpy = true, memmove = true, __cxa_finalize = true, __gmon_start__ = true,
                           __stack_chk_fail = true, __stack_chk_guard = true,
-                          expf = true, cosf = true, sinf = true, powf = true, tanhf = true, fmaf = true,
+                          expf = true, logf = true, cosf = true, sinf = true, powf = true, tanhf = true, fmaf = true,
                           clock_gettime = true, sigfillset = true, dladdr = true, dlopen = true,
                           -- (getauxval: arm64's CPU check, isa.h; __getauxval: libgcc's own, for its atomics there)
                           __register_atfork = true, getauxval = true, __getauxval = true }
         for name in out:gmatch("U%s+([%w_]+)") do
             if not (allowed[name] or name:match("^_ITM_") or name:match("^pthread_")) then extra[#extra + 1] = name end
         end
-        check("its only library symbols are libm's expf / cosf / sinf / powf / tanhf (fmaf), memset / memcpy / "
+        check("its only library symbols are libm's expf / logf / cosf / sinf / powf / tanhf (fmaf), memset / memcpy / "
             .. "memmove, the thread pool's (pthreads, clock_gettime, sigfillset, dladdr, dlopen), arm64's getauxval "
             .. "and the C runtime's own", #extra == 0, table.concat(extra, " "))
     end
@@ -493,8 +493,11 @@ section("argument checks: what no pointer carries", function()
         err(K.rope_cache, 0, 1, 10000, 3, out) ~= "" and err(K.rope_cache, 0, 1, 10000, 0, out) ~= ""
             and err(K.rope_cache, 0, 1, 0, 4, out) ~= "" and err(K.rope_cache, -1, 1, 10000, 4, out) ~= ""
             and err(K.rope_cache, 2 ^ 31 - 2, 2, 10000, 4, out) ~= "" and err(K.rope_cache, 0, -1, 10000, 4, out) ~= "")
-    check("rope_norm: an odd head size, a negative row count", err(K.rope_norm, x, 1, 1, 3, out) ~= ""
-        and err(K.rope_norm, x, -1, 1, 4, out) ~= "")
+    check("rope: an odd or zero number of values to turn, more than a head has, a negative row count, halves no boolean",
+        err(K.rope, x, 1, 1, 4, 3, false, out) ~= "" and err(K.rope, x, 1, 1, 4, 0, false, out) ~= ""
+            and err(K.rope, x, 1, 1, 4, 6, false, out) ~= "" and err(K.rope, x, -1, 1, 4, 4, false, out) ~= ""
+            and err(K.rope, x, 1, 1, 4, 4, 1, out):find("halves", 1, true) ~= nil
+            and err(K.rope, x, 0, 1, 5, 4, true, out) == "")
     check("softmax: no scores, a padded length below the count, a NaN scale", err(K.softmax, x, 0, 4, 1) ~= ""
         and err(K.softmax, x, 5, 4, 1) ~= "" and err(K.softmax, x, 2, 4, 0 / 0) ~= "")
     check("swiglu: a nil pointer, a fractional row count", err(K.swiglu, x, nil, 1, 4, out) ~= ""
@@ -1003,7 +1006,7 @@ section("threads: the same bits with 1, 2, 3, 4 and 8 threads; workers started o
     end
     check("swiglu of 1,024, 1,541 and 4,099 values and of 5, 37 and 3 rows: the same bits with 2, 3, 4 and 8 threads",
         sdiff == 0, sdiff)
-    -- the row operations (the conversions, rms_norm, rope_norm, the residual add) run their rows in runs over the
+    -- the row operations (the conversions, rms_norm, rope, the residual add) run their rows in runs over the
     -- pool from 16,384 values: 37 rows of 768 (28,416 values) are split, every row computed once, the same bits; the
     -- outputs start as 0xff bytes, so a row no run computed shows
     local R, W = 37, 768
@@ -1027,9 +1030,11 @@ section("threads: the same bits with 1, 2, 3, 4 and 8 threads; workers started o
     local heads, hd = 12, 64                                 -- (heads · hd = 768)
     local cache = floats(R * hd)
     N.rope_cache(100, R, 10000, hd, cache)
-    same_after(function(o)
-        ffi.copy(o, x, 4 * R * W); N.rope_norm(ffi.cast("float *", o), R, heads, hd, cache)
-    end, 4 * R * W)
+    for _, halves in ipairs({ false, true }) do
+        same_after(function(o)
+            ffi.copy(o, x, 4 * R * W); N.rope(ffi.cast("float *", o), R, heads, hd, hd, halves, cache)
+        end, 4 * R * W)
+    end
     for _, n in ipairs({ 64, 256 }) do
         same_after(function(o) ffi.copy(o, x, 4 * R * W); N.fwht(ffi.cast("float *", o), R, W, n) end, 4 * R * W)
     end
@@ -1040,7 +1045,7 @@ section("threads: the same bits with 1, 2, 3, 4 and 8 threads; workers started o
     same_after(function(o)
         ffi.copy(o, x, 4 * R * W); N.gelu(ffi.cast("float *", o), R * W, ffi.cast("float *", o))
     end, 4 * R * W)
-    check("37 rows of 768: q8_0, q8_k, f16f, bf16f, rms_norm, rope_norm, fwht, add and gelu (also in place) the same bits with "
+    check("37 rows of 768: q8_0, q8_k, f16f, bf16f, rms_norm, rope, fwht, add and gelu (also in place) the same bits with "
         .. "2, 3, 4 and 8 threads", rdiff == 0, rdiff)
     N.threads(4)
     check("from 8 threads to 4: the workers stopped, the next ones started by the next job", (N.threads_state()) == 0)
@@ -1589,15 +1594,24 @@ section("operations worked out by hand", function()
         for i = 4, 11 do v[i] = i end
         qt[0], qt[1], qt[2], qt[3] = 0, 1, 0, 1
         qt[4], qt[5], qt[6], qt[7] = 1, 0, 1, 0
-        k.rope_norm(v, 1, 1, 4, qt)
-        check(who .. ": rope_norm by a quarter turn", v[0] == 2 and v[1] == 1.5 and v[2] == -8 and v[3] == 0.25,
+        k.rope(v, 1, 1, 4, 4, false, qt)
+        check(who .. ": rope by a quarter turn, neighbours", v[0] == 2 and v[1] == 1.5 and v[2] == -8 and v[3] == 0.25,
             ("%g %g %g %g"):format(v[0], v[1], v[2], v[3]))
         v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] = 1.5, -2, 0.25, 8, 1.5, -2, 0.25, 8
-        k.rope_norm(v, 2, 2, 4, qt)   -- (row 0: heads 0 and 1 a quarter turn; row 1: both the identity)
+        k.rope(v, 2, 2, 4, 4, false, qt)   -- (row 0: heads 0 and 1 a quarter turn; row 1: both the identity)
         local same = true
         for i = 8, 11 do same = same and v[i] == i end
-        check(who .. ": rope_norm of 2 rows of 2 heads: each row its own angles", v[0] == 2 and v[1] == 1.5
+        check(who .. ": rope of 2 rows of 2 heads: each row its own angles", v[0] == 2 and v[1] == 1.5
             and v[4] == 2 and v[5] == 1.5 and v[7] == 0.25 and same, ("%g %g %g %g"):format(v[4], v[5], v[8], v[11]))
+        -- the same turn of the first 4 of a head's 6 values, 2 heads: neighbours (0, 1), (2, 3), or halves (0, 2), (1, 3)
+        for _, c6 in ipairs({ { false, "-2 1 -4 3 5 6 -20 10 -40 30 50 60" }, { true, "-3 -4 1 2 5 6 -30 -40 10 20 50 60" } }) do
+            for i = 0, 5 do v[i] = i + 1; v[6 + i] = 10 * (i + 1) end
+            k.rope(v, 1, 2, 6, 4, c6[1], qt)
+            local got = {}
+            for i = 0, 11 do got[i + 1] = v[i] end
+            check(("%s: rope of the first 4 of 6 values, halves %s: the rest stay"):format(who, tostring(c6[1])),
+                table.concat(got, " ") == c6[2], table.concat(got, " "))
+        end
         -- fwht by hand, n 4 (over √4 = 2): (a+b+c+d, a−b+c−d, a+b−c−d, a−b−c+d) / 2, each run of a row on its own;
         -- n 1 changes nothing
         local fw = floats(16)
@@ -1757,24 +1771,31 @@ section("operations: the twin and the library agree bit for bit", function()
         runs = runs + 1
     end
     check(("rms_norm: %d calls of 1–4 rows of 1–1600 values"):format(runs), differ == 0, differ)
-    -- RoPE: the cache at many positions, bases and sizes, 1–3 rows; the rotation of several heads
+    -- RoPE: the cache at many positions, bases and sizes, 1–3 rows; the rotation of several heads, of all their values
+    -- or the first of them, either kind of pairs, both builds
     differ, runs = 0, 0
     for it = 1, 80 do
         local nd, rows = 2 * (1 + irand(64)), 1 + it % 3
         local pos, fb = irand(9000), ({ 10000, 100000, 500000, 1e6 })[1 + it % 4]
         local ca, cb = floats(rows * nd), floats(rows * nd)
         K.rope_cache(pos, rows, fb, nd, ca); N.rope_cache(pos, rows, fb, nd, cb)
-        local heads = 1 + irand(4)
-        local nv = rows * heads * nd
-        local va, vb = floats(nv), floats(nv)
+        if not same_floats(ca, cb, rows * nd) then differ = differ + 1 end
+        local heads, hd, halves = 1 + irand(4), nd + (it % 8 < 4 and 1 + irand(70) or 0), it % 2 == 0
+        local nv = rows * heads * hd
+        local va, was = floats(nv), floats(nv)
         fill(va, nv, "normal")
-        ffi.copy(vb, va, 4 * nv)
-        K.rope_norm(va, rows, heads, nd, ca); N.rope_norm(vb, rows, heads, nd, ca)
-        if not (same_floats(ca, cb, rows * nd) and same_floats(va, vb, nv)) then differ = differ + 1 end
+        ffi.copy(was, va, 4 * nv)
+        K.rope(va, rows, heads, hd, nd, halves, ca)
+        for _, lib in ipairs(LIBS) do
+            local vb = floats(nv)
+            ffi.copy(vb, was, 4 * nv)
+            lib[2].rope(vb, rows, heads, hd, nd, halves, ca)
+            if not same_floats(va, vb, nv) then differ = differ + 1 end
+        end
         runs = runs + 1
     end
-    check(("rope_cache and rope_norm: %d positions up to 9000, 1–3 rows, 4 bases, 2–128 dims, 1–4 heads"):format(runs),
-        differ == 0, differ)
+    check(("rope_cache and rope: %d positions up to 9000, 1–3 rows, 4 bases, 2–128 dims, 1–4 heads, both builds")
+        :format(runs), differ == 0, differ)
     -- fwht: every n 1–512, 1–3 rows of 1–3 runs, values of every shape, a NaN with a payload and infinity
     differ, runs = 0, 0
     for it = 0, 119 do
@@ -2261,7 +2282,9 @@ section("NaN payloads from a file never reach Lua as a wrong type", function()
             ffi.cast("uint32_t *", xr)[4] = p
             k.rms_norm(xr, 1, 32, 1e-5, wr, yr); seen(yr[0]); seen(yr[4])
             k.swiglu(xr, wr, 1, 32, yr); seen(yr[4]); seen(yr[20])
-            k.rope_norm(xr, 1, 1, 32, wr); seen(xr[4]); seen(xr[5])
+            k.rope(xr, 1, 1, 32, 32, false, wr); seen(xr[4]); seen(xr[5])
+            ffi.cast("uint32_t *", xr)[4] = p
+            k.rope(xr, 1, 1, 32, 32, true, wr); seen(xr[4]); seen(xr[20])
             ffi.cast("uint32_t *", xr)[4] = p
             ffi.copy(yr, xr, 4 * 32)
             k.add(yr, wr, 32); seen(yr[4]); seen(yr[5])

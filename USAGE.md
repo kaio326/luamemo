@@ -101,8 +101,11 @@ the write, `MEMO_MAINTENANCE_BACKGROUND=false`), and then does three things:
     system turn, and the empty thinking block a thinking model's template opens a plain
     answer with (Qwen3.5); for a model whose template names another format, set
     `MEMO_GEN_MARKUP`. With `MEMO_GEN_BACKEND=nn` the file runs on luamemo's own engine
-    instead, which needs only the C kernels (`memo nn install`) and for now can run one
-    family, SmolLM2; any other file is refused with the reason.
+    instead, which needs only the C kernels (`memo nn install`) and for now can run two
+    families, SmolLM2 and Qwen3.5; any other file is refused with the reason. Of Qwen3.5
+    it runs the models that are no mixture of experts, in a file without the layers that
+    predict further tokens: llama.cpp's converter leaves them out with
+    `convert_hf_to_gguf.py --no-mtp`.
 
   `memo doctor` shows the model, the engine that runs it, its format, and what is missing
   when it can't run.

@@ -11,11 +11,13 @@
 -- of n_embd 256 (plan 7.10: every type llama.cpp computes in blocks of 256, in every place; one per head type
 -- llama.cpp repacks elsewhere) over 24 steps and prompts of 24 and 6 tokens, and Llamas with heads of 32, 64, 128 and
 -- 192 values on a cache with K in Q8_0 (plan 7.11: q and k rotated first where llama.cpp does), and one whose heads'
--- size is the file's own, no share of the embedding (plan 20.1). Here the engine runs the files with the pure-Lua kernels and, when a C compiler is there, with the C library
--- (nnkern/build.sh), and is checked against those pins:
+-- size is the file's own, no share of the embedding (plan 20.1), and a small model of each other family the decoder
+-- computes (plan 20.2: Qwen3.5), in steps, prompts and a prompt of two chunks. Here the engine runs the files with the
+-- pure-Lua kernels and, when a C compiler is there, with the C library (nnkern/build.sh), and is checked against those
+-- pins:
 --   * where this machine's libm answers the graph's calls as the pinning machine's did (the libm fingerprint,
 --     nn_fixture.libm_fingerprint, is the same: x86-64 Linux, glibc): every value bit for bit, as llama.cpp gave it;
---   * elsewhere (macOS: another libm, so cosf, sinf, expf or tanhf may round an argument otherwise): every step's
+--   * elsewhere (macOS: another libm, so cosf, sinf, expf, logf or tanhf may round an argument otherwise): every step's
 --     logits within a cosine of 0.99999 with the same top token, every embedding within 0.99999 — and said so;
 --   * the pure path and the C library computing exactly equal each other bit for bit on every platform;
 --   * the C library as it ships runs everything too: held to the same pins in the same way, except where it has a fast
@@ -62,12 +64,7 @@ end
 -- the pins
 local pins = { gguf = {}, llama = { f16 = {}, f32 = {} }, batch = { f16 = {}, f32 = {} }, bert = {},
                long = { step = { f16 = {}, f32 = {} }, batch = { f16 = {}, f32 = {} } }, long_sha = { step = {}, batch = {} },
-               quants = {},     -- quants[model name][run name][row]
-               kq = {}, kq_sha = {} }   -- kq["<pin>-<run>"][row], kq_sha["<pin>-<run>"]
-for _, qm in ipairs(F.QUANTS) do
-    pins.quants[qm.name] = {}
-    for _, r in ipairs(F.QUANT_RUNS) do pins.quants[qm.name][r.name] = {} end
-end
+               run = {}, run_sha = {} }   -- run["<pin>-<run>"][row], run_sha["<pin>-<run>"]: F.PINNED's
 for line in io.lines("eval/fixtures/nn/expected.txt") do
     local w = {}
     for x in line:gmatch("%S+") do w[#w + 1] = x end
@@ -80,14 +77,10 @@ for line in io.lines("eval/fixtures/nn/expected.txt") do
     elseif w[1] == "llama-long" then pins.long.step[w[2]][tonumber(w[3])] = { unpack(w, 4) }
     elseif w[1] == "llama-long-batch" then pins.long.batch[w[2]][tonumber(w[3])] = { unpack(w, 4) }
     elseif w[1] == "bert" then pins.bert[tonumber(w[2])] = { unpack(w, 3) }
-    elseif w[1]:match("^kq%w+%-%w+%-sha$") then pins.kq_sha[w[1]:sub(1, -5)] = w[2]
-    elseif w[1]:match("^kq%w+%-%w+$") then
-        pins.kq[w[1]] = pins.kq[w[1]] or {}
-        pins.kq[w[1]][tonumber(w[2])] = { unpack(w, 3) }
-    elseif w[1]:match("^quants%w*%-%w+$") then
-        local name, run = w[1]:match("^(quants%w*)%-(%w+)$")
-        run = pins.quants[name] and pins.quants[name][run]
-        if run then run[tonumber(w[2])] = { unpack(w, 3) } end
+    elseif w[1]:match("^%w+%-%w+%-sha$") then pins.run_sha[w[1]:sub(1, -5)] = w[2]
+    elseif w[1]:match("^%w+%-%w+$") then
+        pins.run[w[1]] = pins.run[w[1]] or {}
+        pins.run[w[1]][tonumber(w[2])] = { unpack(w, 3) }
     end
 end
 
@@ -126,19 +119,11 @@ end
 section("the fixture: the same bytes as when the pins were made", function()
     check("the Llama file's SHA-256 is the pinned one", H.sha256_file(paths.llama) == pins.gguf.llama, H.sha256_file(paths.llama))
     check("the BERT file's SHA-256 is the pinned one", H.sha256_file(paths.bert) == pins.gguf.bert, H.sha256_file(paths.bert))
-    for _, qm in ipairs(F.QUANTS) do
-        local path = paths[qm.name]
-        check(("the quantised Llama %q's SHA-256 is the pinned one"):format(qm.name),
-            H.sha256_file(path) == pins.gguf[qm.name], H.sha256_file(path))
-        local q_ok = true
-        for _, r in ipairs(F.QUANT_RUNS) do
-            if #pins.quants[qm.name][r.name] ~= r.n then q_ok = false end
+    for _, list in ipairs({ F.QUANTS, F.KQ, F.FAMILIES }) do
+        for _, qm in ipairs(list) do
+            check(("the model %q's SHA-256 is the pinned one"):format(qm.name),
+                H.sha256_file(paths[qm.name]) == pins.gguf[qm.name], H.sha256_file(paths[qm.name]))
         end
-        check(("pins for every row of %q's runs"):format(qm.name), q_ok)
-    end
-    for _, qm in ipairs(F.KQ) do
-        check(("the Llama %q's SHA-256 is the pinned one"):format(qm.name),
-            H.sha256_file(paths[qm.name]) == pins.gguf[qm.name], H.sha256_file(paths[qm.name]))
     end
     check("pins for every step, prompt row and text", #pins.llama.f16 == #F.LLAMA_TOKENS
         and #pins.llama.f32 == #F.LLAMA_TOKENS and #pins.batch.f16 == #F.LLAMA_TOKENS
@@ -247,38 +232,36 @@ section("the BERT: llama.cpp's embedding of texts of 1 to 300 tokens (V's blocks
     end
 end)
 
-section("the quantised Llamas (n_embd 256, every K-quant type): llama.cpp's logits, steps and prompts", function()
+-- every run of `list` (one of F.PINNED) on each kernel set
+local function pinned_runs(list)
     for _, k in ipairs(KS) do
-        for _, qm in ipairs(F.QUANTS) do
-            for _, r in ipairs(F.QUANT_RUNS) do
-                local rows = run_rows(k, qm.name .. "-" .. r.name, paths[qm.name], "f16", 64,
-                    { unpack(F.QUANT_TOKENS, 1, r.n) }, r.mode)
-                check(("%s kernels, %s %s: %d %s as llama.cpp computed them"):format(k[1], qm.name, r.name, r.n,
-                    r.mode == "step" and "steps" or "rows of one prompt"),
-                    against(k, rows, pins.quants[qm.name][r.name], r.n, true))
-            end
-        end
-    end
-end)
-
-section("K in Q8_0 (plan 7.11), heads of 64, 32, 128 and 192 values, and F16 where the logits show attention's last "
-    .. "bits: llama.cpp's logits, steps and prompts", function()
-    for _, k in ipairs(KS) do
-        for _, kr in ipairs(F.KQ_RUNS) do
+        for _, kr in ipairs(list) do
             for _, r in ipairs(kr.runs) do
                 local name = kr.pin .. "-" .. r.name
                 local rows, sha = run_rows(k, name, paths[kr.model], kr.kv or "q8_0", kr.ctx,
                     { unpack(kr.tokens, 1, r.n) }, r.mode)
                 local n_want = kr.rows and #kr.rows or r.n
                 check(("%s kernels, %s: %d pinned rows of %d as llama.cpp computed them"):format(k[1], name, n_want, r.n),
-                    against(k, rows, pins.kq[name] or {}, n_want, true))
+                    against(k, rows, pins.run[name] or {}, n_want, true))
                 if exact and not k.fast then
                     check(("%s kernels, %s: every row's bits (SHA-256) as llama.cpp's"):format(k[1], name),
-                        sha == pins.kq_sha[name], sha)
+                        sha == pins.run_sha[name], sha)
                 end
             end
         end
     end
+end
+section("the quantised Llamas (n_embd 256, every K-quant type): llama.cpp's logits, steps and prompts",
+    function() pinned_runs(F.QUANTISED_RUNS) end)
+section("K in Q8_0 (plan 7.11), heads of 64, 32, 128 and 192 values, and F16 where the logits show attention's last "
+    .. "bits: llama.cpp's logits, steps and prompts", function() pinned_runs(F.KQ_RUNS) end)
+-- Every family nn/llama.lua describes, or its graph is checked by nothing that llama.cpp said
+section("the decoder's other families: llama.cpp's logits, steps and prompts", function()
+    pinned_runs(F.FAMILY_RUNS)
+    local ran, unpinned = { llama = true }, {}
+    for _, kr in ipairs(F.FAMILY_RUNS) do ran[kr.model] = true end
+    for name in pairs(llama.FAMILIES) do if not ran[name] then unpinned[#unpinned + 1] = name end end
+    check("no family without llama.cpp's answers pinned", #unpinned == 0, table.concat(unpinned, " "))
 end)
 
 section("the pure path and the C library: the same bits, on every platform", function()
@@ -288,9 +271,11 @@ section("the pure path and the C library: the same bits, on every platform", fun
         n = n + 1
         if runs.native[key] ~= sha then differ[#differ + 1] = key end
     end
-    -- (both Llama runs and the long ones each as steps and as a prompt, the BERT, the quantised Llamas', K in Q8_0's)
-    local want = 2 * #F.LLAMA_RUNS + 2 * #F.LLAMA_LONG.runs + 1 + #F.QUANTS * #F.QUANT_RUNS
-    for _, kr in ipairs(F.KQ_RUNS) do want = want + #kr.runs end
+    -- (both Llama runs and the long ones each as steps and as a prompt, the BERT, the lists')
+    local want = 2 * #F.LLAMA_RUNS + 2 * #F.LLAMA_LONG.runs + 1
+    for _, list in ipairs(F.PINNED) do
+        for _, kr in ipairs(list) do want = want + #kr.runs end
+    end
     check(("every logit and every embedding value of the %d runs: equal bits"):format(want), n == want and #differ == 0,
         n .. " runs; differ: " .. table.concat(differ, ", "))
 end)

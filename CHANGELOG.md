@@ -437,15 +437,23 @@ when you choose that model and install it and, with `memo nn install`, the engin
   two threads of an i5-11400F and about 1 GB, which the MCP server gives back when its answer is done.
 - **Added: `MEMO_GEN_BACKEND` says which engine runs a `.gguf` language model (plan Phase 9.1).** `llama` is the GGUF
   runtime (llama.cpp), and so is `auto`, the default: nothing changes until you set it. `nn` is luamemo's own engine, for
-  every feature that asks the language model; for now it can run one family, SmolLM2. A file it can't run is refused with
-  what in the file is in the way (a weight the engine would have to leave out is one such thing), and the other engine is
-  never used in its place. Models that luamemo lists, and folders, run on its own engine whatever the setting says. `memo doctor` has a new line, `engine:`. A mistyped
+  every feature that asks the language model; for now it can run two families, SmolLM2 and Qwen3.5. A file it can't run
+  is refused with what in the file is in the way (a weight the engine would have to leave out is one such thing), and the
+  other engine is never used in its place. Models that luamemo lists, and folders, run on its own engine whatever the setting says. `memo doctor` has a new line, `engine:`. A mistyped
   `MEMO_GEN_BACKEND` or `MEMO_GEN_MARKUP` stops a `.gguf` language model, and the warning says so.
 - **Changed (development): one decoder for the families of `.gguf` language models (plan Phase 20.1).**
   `luamemo.nn.llama` describes a family by what its files leave unsaid and reads the rest from the file, the heads' size
-  too where it is no share of the embedding (checked bit for bit against llama.cpp). No new family yet: the same
-  answers, speed and memory as before. The engine's BERT encoder now refuses a file with a weight it does not compute, in
-  any layer.
+  too where it is no share of the embedding (checked bit for bit against llama.cpp). The engine's BERT encoder now
+  refuses a file with a weight it does not compute, in any layer.
+- **Added: Qwen3.5 `.gguf` files on luamemo's own engine (plan Phase 20.2).** With `MEMO_GEN_BACKEND=nn`, the text part of
+  these models runs as in llama.cpp, bit for bit on x86-64 with its flash attention off: most of their layers carry a
+  state from token to token in place of a cache of every token. A file with layers that predict further tokens
+  (`nextn_predict_layers`; llama.cpp's `convert_hf_to_gguf.py --no-mtp` leaves them out) or the mixture-of-experts variant
+  is refused by name. So is, at once and whatever its family, a file whose sizes ask for far more working memory than a
+  model in a file that small needs. Measured on an i5-11400F with the 0.8B in
+  Q4_K_M, at 1, 2 and 4 threads: a long prompt 1.24 to 1.32 times as fast as llama.cpp, generation 1.07 to 1.15 times, in
+  540 to 620 MB of memory against 840 to 880. The 2B in Q4_K_M: a long prompt 1.11 to 1.17 times as fast, generation 1.02
+  to 1.13 times, in 1,250 to 1,350 MB against 1,880 to 1,940; a prompt of 18 tokens takes it about 6 % longer at 2 threads.
 - **Fixed: a prompt longer than the language model's context ended the whole process.** llama.cpp aborts the program
   that gives it one: the MCP server, or `memo maintain` in the middle of its work. It took a long turn, or twenty notes in
   Chinese or full of symbols, which hold more tokens than luamemo estimated. The GGUF runtime now counts a prompt's tokens

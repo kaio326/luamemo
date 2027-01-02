@@ -99,6 +99,14 @@ function M.trim(s)
     return s:sub(from, to)
 end
 
+--- t's keys, sorted, for a message that says what there is ("f16, f32, q8_0").
+function M.names(t)
+    local out = {}
+    for name in pairs(t) do out[#out + 1] = name end
+    table.sort(out)
+    return table.concat(out, ", ")
+end
+
 --- "1 file", "2 files".
 function M.count_text(n, what) return ("%d %s%s"):format(n, what, n == 1 and "" or "s") end
 

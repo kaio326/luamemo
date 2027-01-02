@@ -5,7 +5,7 @@
  * the generic code beside it), no allocation. Lua decides (luamemo/nn/), this computes; every function has a pure-Lua
  * twin in luamemo/nn/kernels_pure.lua with the same arguments, and luamemo/nn/kernels.lua picks one. Bounds are the
  * caller's duty: kernels.lua checks types, counts and block multiples; the buffers' sizes are luamemo/nn/tensor.lua's and the
- * graph's. The only library calls are libm's expf, cosf, sinf, powf and tanhf (llama.cpp calls the same, for the same
+ * graph's. The only library calls are libm's expf, logf, cosf, sinf, powf and tanhf (llama.cpp calls the same, for the same
  * values; GCC there joins cosf and sinf into sincosf, which glibc answers identically: every float below 2^20
  * compared — build.sh keeps them two calls, as the twin makes them, because macOS's joined __sincosf_stret need not
  * round as cosf and sinf do), whatever memset / memcpy / memmove / fmaf the compiler emits for a loop or a fused multiply-add the
@@ -2743,16 +2743,19 @@ void nn_dequant_iq4_xs(const void *src, int n, float *out) {
 /* RMS_NORM then MUL by the weight, rows of n: each x·x a float, summed in a double; mean = (float)(sum / n);
  * scale = 1/sqrtf(mean + eps); out = (x·scale)·w. Rows over the pool (rows_par). */
 struct rms { const float *x, *w; float *out; int n; float eps; };
+static inline float rms_scale(const float *x, int n, float eps) {
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) sum += (double)(x[i] * x[i]);
+    const float mean = (float)(sum / n);
+    return 1.0f / sqrtf(mean + eps);
+}
 static void rms_rows(const void *ctx, int r0, int r1) {
     const struct rms *a = (const struct rms *)ctx;
     const int n = a->n;
     for (int r = r0; r < r1; r++) {
         const float *x = a->x + (size_t)r * n, *w = a->w;
         float *out = a->out + (size_t)r * n;
-        double sum = 0.0;
-        for (int i = 0; i < n; i++) sum += (double)(x[i] * x[i]);
-        const float mean = (float)(sum / n);
-        const float scale = 1.0f / sqrtf(mean + a->eps);
+        const float scale = rms_scale(x, n, a->eps);
         for (int i = 0; i < n; i++) out[i] = canon((x[i] * scale) * w[i]);
     }
 }
@@ -2776,27 +2779,38 @@ void nn_rope_cache(int pos, int rows, float freq_base, int n_dims, float *cache)
     }
 }
 
-/* ROPE NORM (adjacent pairs) in place on rows of heads × hd values, row r with cache row r (hd floats): x0' = x0·cos
- * − x1·sin, x1' = x0·sin + x1·cos as GCC compiled ggml's rotate_pairs — the first product of each fused with the
- * second rounded. Rows over the pool (rows_par). */
-struct rope { float *x; const float *cache; int heads, hd; };
-static void rope_rows(const void *ctx, int r0, int r1) {
-    const struct rope *a = (const struct rope *)ctx;
-    const int hd = a->hd;
+/* ROPE in place on rows of heads × hd values, row r with cache row r (n_dims floats), the pairs as nnkern.h says:
+ * x0' = x0·cos − x1·sin, x1' = x0·sin + x1·cos as GCC compiled ggml's rotate_pairs for either kind of pairs — the first
+ * product of each fused with the second rounded. Rows over the pool (rows_par). */
+struct rope { float *x; const float *cache; int heads, hd, n_dims; };
+static inline __attribute__((always_inline)) void rope_pair(float *p0, float *p1, const float *cs) {
+    const float x0 = *p0, x1 = *p1, c = cs[0], s = cs[1];
+    *p0 = canon(FMA(x0, c, -(x1 * s)));
+    *p1 = canon(FMA(x0, s, x1 * c));
+}
+/* halves is a constant at each call, so each kind is a function of its own. Only the halves are told apart by restrict:
+ * neighbours reached through two such pointers are no longer seen to lie side by side, and took 2 to 14 % longer */
+static inline __attribute__((always_inline)) void rope_turn(const struct rope *a, int r0, int r1, const int halves) {
+    const int hd = a->hd, np = a->n_dims / 2;
     for (int r = r0; r < r1; r++) {
-        const float *cache = a->cache + (size_t)r * hd;
+        const float *cache = a->cache + (size_t)r * a->n_dims;
         float *x = a->x + (size_t)r * a->heads * hd;
-        for (int h = 0; h < a->heads; h++, x += hd)
-            for (int i = 0; i < hd / 2; i++) {
-                const float x0 = x[2 * i], x1 = x[2 * i + 1], c = cache[2 * i], s = cache[2 * i + 1];
-                x[2 * i] = canon(FMA(x0, c, -(x1 * s)));
-                x[2 * i + 1] = canon(FMA(x0, s, x1 * c));
+        for (int h = 0; h < a->heads; h++, x += hd) {
+            if (halves) {
+                float *restrict first = x, *restrict second = x + np;
+                const float *restrict cs = cache;
+                for (int i = 0; i < np; i++) rope_pair(first + i, second + i, cs + 2 * i);
+            } else {
+                for (int i = 0; i < np; i++) rope_pair(x + 2 * i, x + 2 * i + 1, cache + 2 * i);
             }
+        }
     }
 }
-void nn_rope_norm(float *x, int rows, int heads, int hd, const float *cache) {
-    const struct rope a = { x, cache, heads, hd };
-    rows_par(rope_rows, &a, rows, heads * hd);
+static void rope_rows(const void *ctx, int r0, int r1) { rope_turn((const struct rope *)ctx, r0, r1, 0); }
+static void rope_rows_halves(const void *ctx, int r0, int r1) { rope_turn((const struct rope *)ctx, r0, r1, 1); }
+void nn_rope(float *x, int rows, int heads, int hd, int n_dims, int halves, const float *cache) {
+    const struct rope a = { x, cache, heads, hd, n_dims };
+    rows_par(halves ? rope_rows_halves : rope_rows, &a, rows, heads * n_dims);
 }
 
 /* FWHT in place (plan 7.11): each run of n values (n a power of 2) of rows of width values times the n × n Hadamard
@@ -2936,17 +2950,31 @@ static inline v8f canon8(v8f v) {
  * Over the pool (rows_par_min) from SWIGLU_MIN values: one row in runs of whole sixteens (the last one to n, with the
  * rest), rows whole rows each. Every value goes the way it goes on one thread. */
 struct swiglu { const float *g, *u; float *out; int n; };
-static void swiglu_range(const float *g, const float *u, float *out, int i, int n) {
+/* values i … n − 1: silu(g)·u, or silu(g) where u is NULL */
+static inline __attribute__((always_inline)) void gated_silu(const float *g, const float *u, float *out, int i, int n) {
     for (; i + 15 < n; i += 16)
         for (int h = 0; h < 16; h += 8) {
-            v8f gv, uv;
+            v8f gv;
             __builtin_memcpy(&gv, g + i + h, 32);
-            __builtin_memcpy(&uv, u + i + h, 32);
             const v8f zero = { 0 }, one = { 1, 1, 1, 1, 1, 1, 1, 1 };
-            const v8f r = canon8(gv / (one + v_expf8(zero - gv)) * uv);
+            v8f r = gv / (one + v_expf8(zero - gv));
+            if (u) {
+                v8f uv;
+                __builtin_memcpy(&uv, u + i + h, 32);
+                r = r * uv;
+            }
+            r = canon8(r);
             __builtin_memcpy(out + i + h, &r, 32);
         }
-    for (; i < n; i++) out[i] = canon(g[i] / (1.0f + expf(-g[i])) * u[i]);
+    for (; i < n; i++) {
+        const float r = g[i] / (1.0f + expf(-g[i]));
+        out[i] = canon(u ? r * u[i] : r);
+    }
+}
+/* (both calls written out: in each the compiler knows whether there is a u, so neither loop asks for every value) */
+static void swiglu_range(const float *g, const float *u, float *out, int i, int n) {
+    if (u) gated_silu(g, u, out, i, n);
+    else gated_silu(g, NULL, out, i, n);
 }
 static void swiglu_runs(const void *ctx, int r0, int r1) {   /* (one row's runs of 16) */
     const struct swiglu *a = (const struct swiglu *)ctx;
@@ -2956,7 +2984,7 @@ static void swiglu_rows(const void *ctx, int r0, int r1) {
     const struct swiglu *a = (const struct swiglu *)ctx;
     for (int r = r0; r < r1; r++) {
         const size_t o = (size_t)r * a->n;
-        swiglu_range(a->g + o, a->u + o, a->out + o, 0, a->n);
+        swiglu_range(a->g + o, a->u ? a->u + o : NULL, a->out + o, 0, a->n);
     }
 }
 #ifndef SWIGLU_MIN
@@ -2967,6 +2995,8 @@ void nn_swiglu(const float *g, const float *u, int rows, int n, float *out) {
     if (rows == 1 && n >= 16) rows_par_min(swiglu_runs, &a, n / 16, 16, SWIGLU_MIN);
     else rows_par_min(swiglu_rows, &a, rows, n, SWIGLU_MIN);
 }
+/* SILU (ggml_vec_silu_f32): out = silu(x), swiglu without the product; out may be x */
+void nn_silu(const float *x, int rows, int n, float *out) { nn_swiglu(x, NULL, rows, n, out); }
 
 /* SOFT_MAX_EXT for one row of attention scores, in place (ggml_compute_forward_soft_max_f32): s·scale, the max, then
  * exp(s − max) — 16 at a time by v_expf, each 16 reduced (reduce16) and added to a double, the rest by libm's expf
@@ -3470,6 +3500,9 @@ void nn_gelu(const float *x, int n, float *out) {
     const struct gelu_args a = { x, out };
     rows_par(gelu_range, &a, n, 1);
 }
+
+/* ── a gated delta net: the layers of Qwen3.5 that are not attention (plan 20.2) ─────────────────────────────────── */
+#include "delta.h"
 
 /* ── matmuls on whole numbers: 8-bit input codes, 2-, 4- and 8-bit weights (plan 8.7b) ─────────────────────────────── */
 #include "codes.h"

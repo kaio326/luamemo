@@ -20,10 +20,8 @@ local NT = require("eval.nn.nn_test")
 local f32 = require("luamemo.native.floats").f32
 
 local base = H.project("nn_codes")
-local NAT = NT.native(base)
+local NAT, SETS, every = NT.sets(base)
 local K = NAT.K
-local LIBS = { { "the twin", K } }
-if NAT.built then LIBS[2], LIBS[3] = { "native", NAT.N }, { "portable", NT.portable(base) } end
 
 local rnd, normal, irand = NT.random(20261229)
 local FENCE = NT.fenced()
@@ -32,16 +30,6 @@ local function codes(n) return FENCE.alloc(n, "int8_t *") end
 local function ints(n) return FENCE.alloc(4 * n, "int32_t *") end
 local function bytes_at_fence(b) local p = FENCE.alloc(ffi.sizeof(b), "uint8_t *"); ffi.copy(p, b, ffi.sizeof(b)); return p end
 section = FENCE.section(section)
--- fn(kernels, label) for the twin and each build, a build at 1 and at 3 threads
-local function every(fn)
-    for _, l in ipairs(LIBS) do
-        for _, threads in ipairs(l[2] == K and { 1 } or { 1, 3 }) do
-            l[2].threads(threads)
-            fn(l[2], ("%s, %d thread(s)"):format(l[1], threads))
-        end
-        l[2].threads(1)
-    end
-end
 local function same_list(p, want)
     for i = 1, #want do if tonumber(p[i - 1]) ~= want[i] then return false, i - 1 end end
     return true
@@ -303,8 +291,8 @@ end)
 
 section("codes_linear: the longest row there may be, at the largest sums", function()
     -- (the twin takes seconds for it, and its doubles cannot overflow: the C library against the answer known by hand)
-    for i = 2, #LIBS do
-        local k, label, bad = LIBS[i][2], LIBS[i][1], {}
+    for i = 2, #SETS do
+        local k, label, bad = SETS[i][2], SETS[i][1], {}
         for _, bits in ipairs({ 2, 4, 8 }) do
             local d_in, half = kernels.CODE_MAX_IN, 2 ^ (bits - 1)
             local size = kernels.code_tile(bits, d_in, 16)

@@ -3,8 +3,9 @@
 --
 -- 1. The Unicode table is llama.cpp's (spot checks; the full comparison, 0 of 1,114,112 code points different, is a
 --    dev check against libllama, in plan.md). 2. Conformance: eval/fixtures/bpe/ holds llama.cpp's own answers
---    (eval/nn/gen_bpe_fixture.lua) for eval/nn/bpe_corpus.lua's 3,469 texts on a vocabulary of our own: its ids
---    without and with special tokens, and its pre-tokenizer pieces. 3. Each rule on small vocabularies worked out by
+--    (eval/nn/gen_bpe_fixture.lua) on a vocabulary of our own, a file for each pre-tokenizer of bpe_corpus.PRE (smollm:
+--    3,469 texts; qwen35: those and its own rules', 4,137): its ids without and with special tokens, and its
+--    pre-tokenizer pieces. A pre-tokenizer bpe.lua reads and that list has not, fails. 3. Each rule on small vocabularies worked out by
 --    hand. 4. Broken files give nil and a reason. (SmolLM2's own files, 3,459 texts and 8,472 real memories, are a
 --    dev check in plan.md: CI has no model.)
 --
@@ -69,37 +70,58 @@ section("the Unicode table is llama.cpp's (Unicode 15.1)", function()
           and U.WHITE_SPACE[25] == 0x3000, #U.WHITE_SPACE)
 end)
 
-section("conformance: llama.cpp's own answers on 3,469 texts", function()
+section("conformance: llama.cpp's own answers on 3,469 texts, and more for each pre-tokenizer's own rules", function()
     local v = assert(json.decode(assert(util.read_file("eval/fixtures/bpe/vocab.json"))))
-    local g = open_spec(corpus.vocab_gguf(v))
-    local tok = assert(bpe.from_gguf(g))
-    local texts, exp = corpus.texts("."), pins.read("eval/fixtures/bpe/expected.txt")
-    check("one answer per text", #exp == #texts, ("%d answers, %d texts"):format(#exp, #texts))
-    local bad = { {}, {}, {} }
-    for i, t in ipairs(texts) do
-        local e0, e1, ep = (exp[i] or ""):match("^(%x+) (%x+) (%x+)$")
-        local p = {}
-        for k, piece in ipairs(bpe._pre("smollm", t)) do     -- (as llama.cpp prints them)
-            p[k] = util.to_hex(bpe._byte_symbols(piece))
+    local pinned = {}
+    for _, pre in ipairs(corpus.PRE) do
+        pinned[pre.name] = true
+        v.pre = pre.name
+        local tok = assert(bpe.from_gguf((open_spec(corpus.vocab_gguf(v)))))
+        local texts, exp = corpus.pre_texts(".", pre), pins.read("eval/fixtures/bpe/" .. pre.file)
+        check(pre.name .. ": one answer per text", #exp == #texts, ("%d answers, %d texts"):format(#exp, #texts))
+        local bad = { {}, {}, {} }
+        for i, t in ipairs(texts) do
+            local e0, e1, ep = (exp[i] or ""):match("^(%x+) (%x+) (%x+)$")
+            local p = {}
+            for k, piece in ipairs(bpe._pieces(pre.name, t)) do  -- (as llama.cpp prints them)
+                p[k] = util.to_hex(bpe._byte_symbols(piece))
+            end
+            if pins.h16(ids(tok, t, { add_special = false, parse_special = false })) ~= e0 then bad[1][#bad[1] + 1] = i end
+            if pins.h16(ids(tok, t, { add_special = true, parse_special = true })) ~= e1 then bad[2][#bad[2] + 1] = i end
+            if pins.h16(table.concat(p, " ")) ~= ep then bad[3][#bad[3] + 1] = i end
         end
-        if pins.h16(ids(tok, t, { add_special = false, parse_special = false })) ~= e0 then bad[1][#bad[1] + 1] = i end
-        if pins.h16(ids(tok, t, { add_special = true, parse_special = true })) ~= e1 then bad[2][#bad[2] + 1] = i end
-        if pins.h16(table.concat(p, " ")) ~= ep then bad[3][#bad[3] + 1] = i end
+        check(pre.name .. ": ids, no special tokens: all equal llama.cpp's", #bad[1] == 0, pins.texts(bad[1]))
+        check(pre.name .. ": ids, BOS/EOS and special tokens: all equal llama.cpp's", #bad[2] == 0, pins.texts(bad[2]))
+        check(pre.name .. ": pre-tokenizer pieces: all equal llama.cpp's", #bad[3] == 0, pins.texts(bad[3]))
     end
-    check("ids, no special tokens: all equal llama.cpp's", #bad[1] == 0, pins.texts(bad[1]))
-    check("ids, BOS/EOS and special tokens: all equal llama.cpp's", #bad[2] == 0, pins.texts(bad[2]))
-    check("pre-tokenizer pieces: all equal llama.cpp's", #bad[3] == 0, pins.texts(bad[3]))
+    check("every pre-tokenizer bpe.lua reads has llama.cpp's answers here", util.names(pinned) == util.names(bpe._PRE),
+          util.names(bpe._PRE))
 end)
 
-section("the pre-tokenizer, rule by rule", function()
-    local function pre(t) return table.concat(bpe._pre("smollm", t), "|") end
+section("qwen35's pre-tokenizer, rule by rule", function()
+    local function pre(t) return table.concat(bpe._pieces("qwen35", t), "|") end
+    local cases = {
+        { "a contraction in capitals is one", "IT'S we'Re", "IT|'S| we|'Re" },
+        { "a mark belongs to the word, also one that begins it", "a\204\129b \204\129c", "a\204\129b| \204\129c" },
+        { "any character but a line end or a number goes with the word after it", ".x\tx\nx1x", ".x|\tx|\n|x|1|x" },
+        { "each digit is a piece, the space before it another", "x 12", "x| |1|2" },
+        { "punctuation takes the line ends after it", "a!?\r\n\nb", "a|!?\r\n\n|b" },
+        { "white space up to its last line end is one piece", "a \n \n  b", "a| \n \n| | b" },
+        { "a run with no line end gives back its last space", "a   b", "a|  | b" },
+        { "a run at the end is kept whole", "x  ", "x|  " },
+    }
+    for _, c in ipairs(cases) do check(c[1], pre(c[2]) == c[3], pre(c[2])) end
+end)
+
+section("smollm's pre-tokenizer, rule by rule", function()
+    local function pre(t) return table.concat(bpe._pieces("smollm", t), "|") end
     check("letters, a space before them", pre("hi there") == "hi| there")
     check("\\s+(?!\\S): a run gives back its last space", pre("a   b") == "a|  | b")
     check("a run at the end is kept whole", pre("x  ") == "x|  ")
     check("non-space whitespace is not the optional prefix", pre("a\tb") == "a|\t|b")
     check("contractions", pre("it's we're I'll") == "it|'s| we|'re| I|'ll")
     check("an uppercase contraction is not one", pre("IT'S") == "IT|'|S", pre("IT'S"))
-    check("each digit is its own piece (smollm)", pre("a12b") == "a|1|2|b")
+    check("each digit is its own piece", pre("a12b") == "a|1|2|b")
     check("a space before a digit stays with the text before", pre("x 1") == "x| |1")
     check("punctuation runs, a space before them", pre("a !!?b") == "a| !!?|b")
     check("a non-ASCII number is a piece of its own", pre("x\194\178y") == "x|\194\178|y")

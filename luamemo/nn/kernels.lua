@@ -47,8 +47,10 @@
 --   k.rope_cache(pos, rows, freq_base, n_dims, cache)
 --                                        row r (positions pos + r), n_dims floats: cache[2i], cache[2i+1] = cos, sin of
 --                                        that position's angle i (n_dims / 2 pairs)
---   k.rope_norm(x, rows, heads, hd, cache)  RoPE NORM (adjacent pairs) in place on rows of heads × hd floats, row r
---                                        with cache row r
+--   k.rope(x, rows, heads, hd, n_dims, halves, cache)
+--                                        RoPE in place on rows of heads × hd floats, row r with cache row r: the first
+--                                        n_dims values of a head turn, the rest stay; the pairs are neighbours, or with
+--                                        halves true values i and i + n_dims / 2 (llama.cpp's NORM and NEOX)
 --   k.fwht(x, rows, width, n)            in place on rows of width floats: each run of n (a power of 2 dividing width)
 --                                        times the n × n Hadamard matrix over √n (kernels.kv_rot says when)
 --   k.softmax(s, n, npad, scale)         attention's softmax in place on n scores, of a row llama.cpp makes npad long
@@ -88,6 +90,23 @@
 --   k.layer_norm(x, n, eps, w, b, out)   BERT's layer norm of n floats, times w, plus b (b may be nil; out may be x)
 --   k.gelu(x, n, out)                    GELU as llama.cpp's table gives it (out may be x)
 --   k.scale(x, n, s)                     x = x·s
+--   k.silu(x, rows, n, out)              silu(x) on rows of n (out may be x)
+--   k.gate(x, g, n)                      x = x·sigmoid(g)
+--   A gated delta net (plan 20.2, Qwen3.5's layers without attention; nnkern/delta.h):
+--   k.conv(x, rows, width, w, taps, out) a short convolution along the rows, each of the width channels on its own: row
+--                                        r, channel c of out = Σ_j x[r + j][c] · w[j][c], j < taps. x holds taps − 1
+--                                        rows more than rows: the ones before the first. w: [taps][width]
+--   k.delta_gates(g, b, rows, heads, dt, a)
+--                                        in place on rows of heads floats: g = exp(softplus(g + dt)·a), how much of a
+--                                        head's state a token leaves; b = sigmoid(b), how much of its correction it
+--                                        writes (dt, a: heads floats)
+--   k.delta(S, x, g, b, rows, heads, kheads, n, eps, out)
+--                                        the tokens' rows, one after the other, through the heads' states S, [heads][n]
+--                                        [n] floats (all 0 at the start; no number of it may be read in Lua: a NaN
+--                                        there is any NaN). x: rows of kheads q, kheads k, heads v of n floats; q and k
+--                                        are scaled to length 1 in place (eps: the model's norms'), and head h takes the
+--                                        q and k of h mod kheads. g, b as k.delta_gates leaves them; out: rows of
+--                                        heads·n floats. The rows in one call or in several: the same bits
 --   A model whose matmuls work on whole numbers (plan 8.7b, luamemo.nn.gemma4): rows of 8-bit codes, each with the
 --   sum of its codes (int8_t *q, int32_t *sum). Whole sums, so the same bits on every build, arm64's fast path too.
 --   k.codes(x, rows, n, inv, q, sum)     rows of n floats → codes: x·inv rounded half to even, clipped to −128 … 127
@@ -138,7 +157,7 @@ local util = require("luamemo.util")
 
 local M = {}
 
-M.ABI = 17
+M.ABI = 18
 -- the instruction sets a build may need (nnkern.h's NN_ISA_*, by build.sh's --isa names): a library needing one that
 -- nn_isa_cpu() lacks is refused (x86-64's v2 … avxvnni; arm64's dotprod, fp16, i8mm)
 M.ISA = { v2 = 0x01, v3 = 0x02, v4 = 0x04, vnni512 = 0x08, avxvnni = 0x10, dotprod = 0x20, fp16 = 0x40, i8mm = 0x80 }
@@ -169,13 +188,6 @@ M.KV = {
     f16  = { id = 1, k = "f16", v = "f16" },
     q8_0 = { id = 2, k = "q8_0", v = "f16" },
 }
---- t's keys, sorted, for a message that says what there is (M.KV's kinds, a graph's families)
-function M.names(t)
-    local out = {}
-    for name in pairs(t) do out[#out + 1] = name end
-    table.sort(out)
-    return table.concat(out, ", ")
-end
 
 -- Every type the kernels know, the one list: type → { values per block, bytes per block, linear = a weight type
 -- (nn_linear_<type>), vec = the type its input is converted to (nil: F32 as is), quant = an input type (nn_quant_<type>),
@@ -261,7 +273,7 @@ end
 --- heads of hd values → K's, V's | nil, why (a kind there is not; heads that are no whole blocks of K's type)
 function M.kv_bytes(kv, ctx, nkv, hd)
     local t = M.KV[kv]
-    if not t then return nil, ("kernels: no cache of kind %s (%s)"):format(tostring(kv), M.names(M.KV)) end
+    if not t then return nil, ("kernels: no cache of kind %s (%s)"):format(tostring(kv), util.names(M.KV)) end
     local kh, why = M.row_bytes(t.k, hd)
     if not kh then return nil, why end
     local heads = math.ceil(ctx / M.KV_BLOCK) * M.KV_BLOCK * nkv
@@ -290,6 +302,15 @@ M.CODES_FIELDS = [[
     float f;
 ]]
 local codes_args = ffi.typeof("struct {" .. M.CODES_FIELDS .. "}")
+-- nn_delta's (nnkern.h's struct nn_delta)
+M.DELTA_FIELDS = [[
+    float *S, *x;
+    const float *g, *b;
+    float *out;
+    int rows, heads, kheads, n;
+    float eps;
+]]
+local delta_args = ffi.typeof("struct {" .. M.DELTA_FIELDS .. "}")
 
 -- (Σ of d_in products of an unsigned 8-bit weight and a code fits 32 bits up to CODE_MAX_IN; 256·high + low of
 -- nn_codes16's rows with 2-bit weights up to CODE_MAX_WIDE)
@@ -347,7 +368,7 @@ local CDEF = [[
     void nn_linear_iq4_xst(const void *xq, int rows, int d_in, const void *W, int d_out, const float *bias, float *out);
     void nn_rms_norm(const float *x, int rows, int n, float eps, const float *w, float *out);
     void nn_rope_cache(int pos, int rows, float freq_base, int n_dims, float *cache);
-    void nn_rope_norm(float *x, int rows, int heads, int hd, const float *cache);
+    void nn_rope(float *x, int rows, int heads, int hd, int n_dims, int halves, const float *cache);
     void nn_fwht(float *x, int rows, int width, int n);
     void nn_softmax(float *s, int n, int npad, float scale);
     void nn_swiglu(const float *g, const float *u, int rows, int n, float *out);
@@ -357,6 +378,11 @@ local CDEF = [[
     void nn_layer_norm(const float *x, int n, float eps, const float *w, const float *b, float *out);
     void nn_gelu(const float *x, int n, float *out);
     void nn_scale(float *x, int n, float s);
+    void nn_silu(const float *x, int rows, int n, float *out);
+    void nn_gate(float *x, const float *g, int n);
+    void nn_conv(const float *in, int rows, int width, const float *w, int taps, float *out);
+    void nn_delta_gates(float *g, float *b, int rows, int heads, const float *dt, const float *a);
+    void nn_delta(const void *args);
     int  nn_codes(const float *x, int rows, int n, float inv, int8_t *q, int32_t *sum);
     int  nn_codes_gate(const int8_t *g, const int8_t *u, const float *T, int rows, int n, int8_t *q, int32_t *sum);
     int  nn_codes_gatef(const int8_t *g, const float *y, const float *T, int rows, int n, int8_t *q, int32_t *sum);
@@ -403,7 +429,8 @@ local function finite(v) return type(v) == "number" and v == v and v ~= math.hug
 -- The checked interface over a table of nn_* functions (the library's namespace or the twin).
 local function wrap(fns, name, path)
     local k = { name = name, path = path }
-    local at, ct = attn_args(), codes_args()   -- (k.attention's and k.codes_linear's, filled at every call)
+    -- (k.attention's, k.codes_linear's and k.delta's, filled at every call)
+    local at, ct, da = attn_args(), codes_args(), delta_args()
     function k.quant(vt, x, rows, n, out)
         if not (TYPE[vt] and TYPE[vt].quant) then error("kernels.quant: no conversion to " .. tostring(vt), 2) end
         local _, why = M.row_bytes(vt, n)
@@ -437,11 +464,13 @@ local function wrap(fns, name, path)
         end
         fns.nn_rope_cache(pos, rows, freq_base, n_dims, cache)
     end
-    function k.rope_norm(x, rows, heads, hd, cache)
-        if not count(rows) or not count(heads) or not positive(hd) or hd % 2 ~= 0 or x == nil or cache == nil then
-            error("kernels.rope_norm: bad count or pointer", 2)
+    function k.rope(x, rows, heads, hd, n_dims, halves, cache)
+        if type(halves) ~= "boolean" then error("kernels.rope: halves is true or false, not " .. tostring(halves), 2) end
+        if not count(rows) or not count(heads) or not positive(hd) or not positive(n_dims) or n_dims % 2 ~= 0
+            or n_dims > hd or x == nil or cache == nil then
+            error("kernels.rope: bad count or pointer", 2)
         end
-        fns.nn_rope_norm(x, rows, heads, hd, cache)
+        fns.nn_rope(x, rows, heads, hd, n_dims, halves and 1 or 0, cache)
     end
     function k.fwht(x, rows, width, n)
         if not (count(rows) and count(width) and positive(n)) or bit.band(n, n - 1) ~= 0 or width % n ~= 0
@@ -468,7 +497,7 @@ local function wrap(fns, name, path)
     end
     function k.attention(kv, causal, Q, n, nh, group, hd, Kc, Vc, ctx, npos, npad, scale, S, kq, kp, A, window)
         local t = M.KV[kv]
-        if not t then error(("kernels.attention: no cache of kind %s (%s)"):format(tostring(kv), M.names(M.KV)), 2) end
+        if not t then error(("kernels.attention: no cache of kind %s (%s)"):format(tostring(kv), util.names(M.KV)), 2) end
         if type(causal) ~= "boolean" then error("kernels.attention: causal is true or false, not " .. tostring(causal), 2) end
         if not (positive(n) and positive(nh) and positive(group) and nh % group == 0 and positive(hd)
                 and positive(npos) and npos >= n and count(npad) and npad >= npos and positive(ctx) and npad <= ctx
@@ -491,7 +520,7 @@ local function wrap(fns, name, path)
     end
     function k.store_v(kv, x, rows, width, Vc, pos, ctx)
         local t = M.KV[kv]
-        if not t then error(("kernels.store_v: no cache of kind %s (%s)"):format(tostring(kv), M.names(M.KV)), 2) end
+        if not t then error(("kernels.store_v: no cache of kind %s (%s)"):format(tostring(kv), util.names(M.KV)), 2) end
         if not (count(rows) and count(width) and count(pos) and positive(ctx) and pos + rows <= ctx
                 and ctx < 2 ^ 31 and width * ctx < 2 ^ 53) or x == nil or Vc == nil then
             error("kernels.store_v: bad count, position or pointer", 2)
@@ -511,6 +540,37 @@ local function wrap(fns, name, path)
     function k.scale(x, n, s)
         if not count(n) or not finite(s) or x == nil then error("kernels.scale: bad count, scale or pointer", 2) end
         fns.nn_scale(x, n, s)
+    end
+    function k.silu(x, rows, n, out)
+        if not (count(rows) and count(n)) or x == nil or out == nil then error("kernels.silu: bad count or pointer", 2) end
+        fns.nn_silu(x, rows, n, out)
+    end
+    function k.gate(x, g, n)
+        if not count(n) or x == nil or g == nil then error("kernels.gate: bad count or pointer", 2) end
+        fns.nn_gate(x, g, n)
+    end
+    function k.conv(x, rows, width, w, taps, out)
+        if not (count(rows) and count(width) and positive(taps) and rows + taps < 2 ^ 31)
+            or x == nil or w == nil or out == nil then
+            error("kernels.conv: bad count or pointer", 2)
+        end
+        fns.nn_conv(x, rows, width, w, taps, out)
+    end
+    function k.delta_gates(g, b, rows, heads, dt, a)
+        if not (count(rows) and positive(heads) and 3 * heads < 2 ^ 31) or g == nil or b == nil or dt == nil or a == nil then
+            error("kernels.delta_gates: bad count or pointer", 2)
+        end
+        fns.nn_delta_gates(g, b, rows, heads, dt, a)
+    end
+    function k.delta(S, x, g, b, rows, heads, kheads, n, eps, out)
+        if not (count(rows) and positive(heads) and positive(kheads) and heads % kheads == 0 and positive(n)
+                and (2 * kheads + heads) * n < 2 ^ 31 and finite(eps) and eps >= 0)
+            or S == nil or x == nil or g == nil or b == nil or out == nil then
+            error("kernels.delta: bad count, epsilon or pointer", 2)
+        end
+        da.S, da.x, da.g, da.b, da.out = S, x, g, b, out
+        da.rows, da.heads, da.kheads, da.n, da.eps = rows, heads, kheads, n, eps
+        fns.nn_delta(da)
     end
     function k.codes(x, rows, n, inv, q, sum)
         if not (count(rows) and positive(n) and finite(inv)) or x == nil or q == nil or sum == nil then

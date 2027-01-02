@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-#define NN_ABI 17   /* (17: nn_codes …, nn_scale, nn_attn's window) */
+#define NN_ABI 18   /* (18: nn_rope for nn_rope_norm, nn_silu, nn_gate, nn_conv, nn_delta_gates, nn_delta) */
 
 /* No function here takes more than eight integer and pointer arguments, nor more than eight floats: on arm64 all of
  * them travel in registers. Further ones go on the stack, which Apple's arm64 packs by size where Linux's gives each 8
@@ -106,10 +106,14 @@ void nn_dequant_iq4_xs(const void *src, int n, float *out);
 /* the graph's other operations (ABI 7: rows, for a prompt's batch) */
 void nn_rms_norm(const float *x, int rows, int n, float eps, const float *w, float *out);
 void nn_rope_cache(int pos, int rows, float freq_base, int n_dims, float *cache);
-void nn_rope_norm(float *x, int rows, int heads, int hd, const float *cache);
+/* in place on rows of heads heads of hd values, row r with cache row r: a head's first n_dims values turn in pairs,
+ * neighbours (2i, 2i + 1) with halves = 0 (llama.cpp's NORM), (i, i + n_dims / 2) with halves ≠ 0 (its NEOX; its IMROPE
+ * for text), the rest stay (ABI 18) */
+void nn_rope(float *x, int rows, int heads, int hd, int n_dims, int halves, const float *cache);
 /* rows of width floats, each run of n (a power of 2 dividing width) times the n × n Hadamard matrix / √n (ABI 14) */
 void nn_fwht(float *x, int rows, int width, int n);
 void nn_swiglu(const float *g, const float *u, int rows, int n, float *out);
+void nn_silu(const float *x, int rows, int n, float *out);
 void nn_add(float *x, const float *y, int n);
 void nn_softmax(float *s, int n, int npad, float scale);
 /* The cache (since ABI 10): Kc position by position, [positions][nh / group][hd] (llama.cpp's without flash
@@ -143,6 +147,26 @@ void nn_store_v(int kv, const float *x, int rows, int width, void *Vc, int pos);
 void nn_layer_norm(const float *x, int n, float eps, const float *w, const float *b, float *out);
 void nn_gelu(const float *x, int n, float *out);
 void nn_scale(float *x, int n, float s);
+
+/* A gated delta net (since ABI 18; nnkern/delta.h says what each computes). */
+/* x = x · sigmoid(g), n values */
+void nn_gate(float *x, const float *g, int n);
+/* out[r][c] = Σ_j in[r + j][c] · w[j][c], j < taps: rows rows of width channels; in holds taps − 1 rows more, the ones
+ * before the first */
+void nn_conv(const float *in, int rows, int width, const float *w, int taps, float *out);
+/* rows of heads values, in place: g = exp(softplus(g + dt) · a), b = sigmoid(b) */
+void nn_delta_gates(float *g, float *b, int rows, int heads, const float *dt, const float *a);
+/* S: the state, [heads][n][n], read and written. x: rows of kheads q, kheads k and heads v, each of n values; q and k are
+ * scaled to length 1 in place (eps: the norm's); head h reads q and k h mod kheads. g, b: nn_delta_gates' rows. out: rows
+ * of heads · n. */
+struct nn_delta {
+    float *S, *x;
+    const float *g, *b;
+    float *out;
+    int rows, heads, kheads, n;
+    float eps;
+};
+void nn_delta(const struct nn_delta *args);
 
 /* A model whose matmuls work on whole numbers (since ABI 17; nnkern/codes.h has the layout of the weights): inputs are
  * rows of 8-bit codes, each row with the sum of its codes, weights 2-, 4- or 8-bit codes with one scale a row. */

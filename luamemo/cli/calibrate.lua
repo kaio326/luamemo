@@ -444,10 +444,7 @@ end
 
 -- The names in a headers setting, sorted, as text | nil (none).
 local function header_names(headers)
-    local names = {}
-    for name in pairs(headers or {}) do names[#names + 1] = name end
-    table.sort(names)
-    return names[1] and table.concat(names, ", ")
+    return headers and next(headers) and util.names(headers) or nil
 end
 
 --- `memo calibrate --reranker URL`: the user's own rerank server, asked and timed on this machine (probe.rerank_ready)

@@ -2,7 +2,8 @@
 --
 --   * the setting picks the engine for a .gguf and for nothing else, and a value that is none of its own is refused
 --   * with `nn` a .gguf goes the whole way on luamemo's own engine, nothing stubbed: the file (the fixture's tiny Llama
---     with a vocabulary and a chat template), its format, its stop tokens, the answer the engine gives for those ids
+--     with a vocabulary and a chat template), its format, its stop tokens, the answer the engine gives for those ids;
+--     so does a Qwen3.5's (plan 20.2), and one question leaves nothing behind for the next
 --   * every feature that asks the language model follows the setting, each to one engine only
 --   * a file the engine can't run is refused with what in it is in the way, and closed; the other engine is never used in
 --     its place
@@ -137,6 +138,29 @@ section("a .gguf on the own engine, the whole way", function()
     H.unsetenv("MEMO_GEN_MARKUP")
 end)
 
+-- another family's file: its pre-tokenizer, its template's empty thinking block, its graph, and the states a question
+-- leaves behind, which no position can take back as a cache's does
+section("a Qwen3.5 .gguf on the own engine, the whole way", function()
+    local path = base .. "/qwen35.gguf"
+    H.write_file(path, require("eval.nn.gguf_write").bytes(fixture.chat_qwen35_spec()))
+    local c = cfg({ gen_model = path })
+    check("nothing in its way", llm.problem(c) == nil and llm.available(c) == true, llm.problem(c))
+    local prompt = llm.prompt("say HI, it's 12", c)
+    check("the prompt: its turns, no system turn, and the answer opened past an empty thinking block", prompt ==
+        "<|im_start|>user\nsay HI, it's 12<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", prompt)
+    local g = assert(gguf_file.open(path))
+    local m = assert(require("luamemo.nn.llama").load(g, { kernels = NAT.N }))
+    local tok = assert(require("luamemo.nn.bpe").from_gguf(g))
+    check("the model is one of delta nets", m.arch == "qwen35" and m.constants.delta[0] == true)
+    local by_hand = assert(generate.run(m, tok, prompt, { stops = { [0] = true, [2] = true }, max_tokens = 40 }))
+    g:close()
+    local text = llm.chat("say HI, it's 12", c, { max_tokens = 40 })
+    check("the answer is the engine's for that prompt", #by_hand.ids > 0 and text == by_hand.text, text)
+    local other = llm.chat("a longer question, of other words", c, { max_tokens = 40 })
+    check("another question has another answer", other ~= nil and other ~= text, other)
+    check("… and the first, asked again after it, its own", llm.chat("say HI, it's 12", c, { max_tokens = 40 }) == text)
+end)
+
 section("every feature follows the setting", function()
     local MEMS = { { title = "port", body = "the port is 8081" }, { title = "host", body = "the old host" } }
     local turns = { { role = "user", text = "no, we use tabs here" } }
@@ -240,7 +264,7 @@ section("a prompt that does not fit", function()
     local spec = fixture.chat_llama_spec({ ["general.architecture"] = { "string", "toy" }, ["llama.context_length"] = { "u32", 300 } })
     for _, e in ipairs(spec.kv) do e[1] = e[1]:gsub("^llama%.", "toy.") end
     H.write_file(base .. "/toy.gguf", require("eval.nn.gguf_write").bytes(spec))
-    H.with(require("luamemo.nn.llama").FAMILIES, "toy", { ffn_norm = "ffn_norm" }, function()
+    H.with(require("luamemo.nn.llama").FAMILIES, "toy", { ffn_norm = "ffn_norm", rope = "norm" }, function()
         out, why = llm.chat(long, cfg({ gen_model = base .. "/toy.gguf", gen_n_ctx = 100000 }))
         check("what another family's model was trained with is read under that family's name", out == nil
             and tostring(why):find("the context holds 300, all this model takes", 1, true), why)

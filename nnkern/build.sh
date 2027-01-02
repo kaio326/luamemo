@@ -18,7 +18,7 @@
 #   ./build.sh --where      print where the library goes, and exit
 #   CC=clang ./build.sh     another compiler (GCC 9+ or Clang: the code uses their builtins)
 #
-# Needs nothing but a C compiler and the system's libm (expf, cosf, sinf, powf, tanhf: llama.cpp calls the same): no
+# Needs nothing but a C compiler and the system's libm (expf, logf, cosf, sinf, powf, tanhf: llama.cpp calls the same): no
 # llama.cpp. Linux and macOS. The output is named nnkern.so on macOS too.
 #
 # Output: $XDG_DATA_HOME/luamemo/native/nnkern.so (default ~/.local/share/luamemo/native), where luamemo looks
@@ -154,7 +154,7 @@ if [ -z "$OUT" ]; then
 fi
 # (mv would put the library INTO a folder of that name, and "built" would be said)
 [ ! -d "$OUT" ] || { echo "build.sh: $OUT is a folder: no library can take its place" >&2; exit 1; }
-# On Linux no symbol may be left undefined. The only library symbols it may use are libm's expf, cosf, sinf, powf,
+# On Linux no symbol may be left undefined. The only library symbols it may use are libm's expf, logf, cosf, sinf, powf,
 # tanhf (fmaf, when the CPU has no fused multiply-add), the memset / memcpy / memmove a compiler emits for loops it
 # recognises, the C runtime's stack check (__stack_chk_fail, on arm64 __stack_chk_guard too, where the compiler
 # protects the stack by default, as Ubuntu's does), arm64's getauxval (isa.h's CPU check; libgcc's __getauxval) and

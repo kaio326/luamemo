@@ -3,7 +3,7 @@
 --   * a model luamemo lists, or a folder that holds one (model.safetensors, in luamemo.nn.gemma4's format): Gemma 4 E2B,
 --     as `memo model install gemma-4-E2B` puts it in place
 --   * a .gguf, with MEMO_GEN_BACKEND=nn: what luamemo.nn.llama computes and luamemo.nn.bpe reads, today the SmolLM2
---     models. Any other is refused with what in the file the engine does not do. (Else a .gguf is
+--     and Qwen3.5 models. Any other is refused with what in the file the engine does not do. (Else a .gguf is
 --     luamemo.sensing.generate's, over llama.cpp.)
 -- fields and threads are only here.
 --

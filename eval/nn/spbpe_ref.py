@@ -4,7 +4,7 @@
 Hugging Face's own token ids (the `tokenizers` package in the dev venv) for a file of texts, for
 eval/nn/gen_spbpe_fixture.lua and for checks of luamemo.nn.spbpe against a model's real tokenizer.json:
 
-  ~/.local/share/luamemo/dev-venv/bin/python -I eval/nn/spbpe_ref.py TOKENIZER.json TEXTS text|read
+  ~/.local/opt/luamemo-dev-venv/bin/python -I eval/nn/spbpe_ref.py TOKENIZER.json TEXTS text|read
 
 TEXTS: UTF-8 texts separated by NUL bytes. text: a special token written in a text is text like any other; read: it is
 that token. One line per text on stdout: its ids, separated by spaces, nothing added before or after. With no TEXTS and

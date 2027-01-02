@@ -13,9 +13,12 @@
 --   F.QUANTS                       the quantised Llamas ({ name, seed, tok, types }): "quants", "quants2" …
 --                                    "quants4"
 --   F.KQ, F.kq_spec(q), F.KQ_RUNS  the Llamas for a Q8_0 K cache ({ name, seed, hd, d, shift }), and the runs with one
---   F.write(dir)                   → { llama = path, bert = path, and a path for each of F.QUANTS and F.KQ by its name }
---                                    (dir must exist)
---   F.QUANT_TOKENS, F.QUANT_RUNS   the quantised Llamas' tokens and runs ({ name, mode step | batch, n tokens })
+--   F.FAMILIES, F.FAMILY_RUNS      the decoder's other families ({ name, spec() }), and their runs (as F.KQ_RUNS)
+--   F.write(dir)                   → { llama = path, bert = path, and a path for each of F.QUANTS, F.KQ and F.FAMILIES
+--                                    by its name } (dir must exist)
+--   F.QUANT_TOKENS, F.QUANT_RUNS   the quantised Llamas' tokens and runs ({ name, mode step | batch, n tokens });
+--   F.QUANTISED_RUNS               the same as F.KQ_RUNS says its runs
+--   F.PINNED                       the three lists of runs in that form: F.QUANTISED_RUNS, F.KQ_RUNS, F.FAMILY_RUNS
 --   F.LLAMA_TOKENS                 the token ids the Llama runs, one step each
 --   F.LLAMA_RUNS                   { kv, ctx } of each run: the KV cache's type and the context
 --   F.LLAMA_LONG                   { ctx, runs (kv types), tokens, rows }: the run across V's blocks and the
@@ -27,13 +30,15 @@
 --                                  <|endoftext|>, <|im_start|> and <|im_end|>, its eos) and a ChatML template with a
 --                                  default turn, trained for F.CHAT_CTX positions: a language model luamemo can prompt,
 --                                  and llama.cpp loads too. more: { [key] = { type, value }, or false to leave it out }
+--   F.chat_qwen35_spec([more])     → the same for the qwen35 model, whose template opens the answer with an empty <think>
+--                                  block, as the real ones' do
 --   F.libm_fingerprint()           → hex: SHA-256 of what this machine's libm answers, called directly (never through
 --                                  the kernels under test), for the calls the fixture's graphs make: powf, cosf and
 --                                  sinf at RoPE's exact angles and on a dense grid, expf (an exp's tail over a
---                                  length that is no multiple of 16; no graph here has one left) and tanhf (GELU's
---                                  table) on dense grids. Equal fingerprints: the same libm answers, so bit-for-bit
---                                  agreement with the pins can be asked for; another C library (macOS) or another
---                                  version that rounds one of them otherwise gives another fingerprint.
+--                                  length that is no multiple of 16; a sigmoid), logf (a delta net's softplus) and
+--                                  tanhf (GELU's table) on dense grids. Equal fingerprints: the same libm answers,
+--                                  so bit-for-bit agreement with the pins can be asked for; another C library (macOS)
+--                                  or another version that rounds one of them otherwise gives another fingerprint.
 --
 -- The models (each type the engine computes appears, in the matmul arithmetic of a single row — the step path):
 --   Llama  2 layers, n_embd 32, 4 heads, 2 KV heads (head size 8), n_ff 256, vocab 64, context 64; F32 norms;
@@ -111,27 +116,33 @@ local D, HEADS, KV_HEADS, FF, VOCAB, CTX = 32, 4, 2, 256, 64, 64
 local BERT_CTX = 300   -- (past one block of V's 256 positions: kernels.KV_BLOCK)
 M.VOCAB = VOCAB
 
--- A Llama of 2 layers: o.seed, o.d (n_embd), o.vocab, o.types[layer] (q, k, v, o, gate, up, down), o.tok
--- (token_embd's type), o.out (output.weight's type; nil: tied to token_embd), o.shift (each weight's exponent: tok, q,
--- k, v, o, gate, up, down, out), o.heads and o.kv_heads (default 4 on 2), o.hd (the heads' size, written as the file's
--- own; nil: d / heads). The draws in one order (NT.decoder_layout's), so a spec's bytes depend on nothing else.
-local function llama_build(o)
+-- A model of one of luamemo.nn.llama's families: shape (what NT.decoder_layout takes, but for what every model here has
+-- in common), o.seed, o.types[layer] (each weight's type by its `what`; "f32" when not named), o.tok (token_embd's
+-- type), o.out (output.weight's type; nil: tied to token_embd), o.shift (each weight's exponent, by its `what`). The
+-- draws in one order (NT.decoder_layout's), so a spec's bytes depend on nothing else.
+local function build(shape, o)
     local g = stream(o.seed)
-    local kv, layout = NT.decoder_layout({ d = o.d, n_layer = 2, n_ff = FF, n_head = o.heads or HEADS,
-        n_head_kv = o.kv_heads or KV_HEADS, hd = o.hd, vocab = o.vocab, ctx_train = CTX, eps = 1e-5, base = 10000, out = o.out })
-    kv[#kv + 1] = { "llama.vocab_size", "u32", o.vocab }
+    shape.n_ff, shape.ctx_train, shape.eps, shape.base, shape.out = FF, CTX, 1e-5, 10000, o.out
+    local kv, layout = NT.decoder_layout(shape)
+    kv[#kv + 1] = { (shape.arch or "llama") .. ".vocab_size", "u32", shape.vocab }
     kv[#kv + 1] = { "tokenizer.ggml.model", "string", "none" }
     local tensors = {}
     for i, t in ipairs(layout) do
         if t.d_out then
-            local wt = t.layer and o.types[t.layer][t.what] or o[t.what]   -- (tok and out are of no layer)
+            local wt = (t.layer and o.types[t.layer] or o)[t.what] or "f32"   -- (tok and out are of no layer)
             tensors[i] = { name = t.name, dims = { t.d_in, t.d_out }, type = TYPE_ID[wt],
                 data = weight(g, wt, t.d_in, t.d_out, o.shift[t.what]) }
         else
-            tensors[i] = { name = t.name, dims = { t.d_in }, type = 0, data = vector(g, t.d_in, 1) }   -- (norms: no biases here)
+            tensors[i] = { name = t.name, dims = { t.d_in }, type = 0, data = vector(g, t.d_in, t.around) }
         end
     end
     return { kv = kv, tensors = tensors }
+end
+-- a Llama of 2 layers: build's o, and o.d (n_embd), o.vocab, o.heads and o.kv_heads (default 4 on 2), o.hd (the heads'
+-- size, written as the file's own; nil: d / heads)
+local function llama_build(o)
+    return build({ d = o.d, n_layer = 2, n_head = o.heads or HEADS, n_head_kv = o.kv_heads or KV_HEADS, hd = o.hd,
+        vocab = o.vocab }, o)
 end
 
 function M.llama_spec()
@@ -199,6 +210,30 @@ function M.kq_spec(q)
                   [1] = { q = "q8_0", k = "q8_0", v = "f16", o = "f16", gate = "bf16", up = "q8_0", down = "f16" } } })
 end
 
+-- The other families luamemo.nn.llama computes, one small model each: { name, spec([chat]) }. chat: not the pinned model
+-- but one to ask, with a head of its own, whose attention and delta nets add 16 times as much to x (the feed-forwards as
+-- before). The pinned one writes the last token of the prompt again and again whatever it was asked: good for its
+-- logits, useless to tell two questions apart.
+--   qwen35 (plan 20.2)  a gated delta net, attention, a delta net again; the delta nets' 4 heads of 128 values (the real
+--          models' size) on 2 of q and k, so that which head reads which q shows (the real ones: 16 on 16); attention 2
+--          heads on 1 of 64 values, the first 32 turned by RoPE; n_embd 32, tied Q8_0. A K-quant needs rows of 256
+--          values: the delta nets' output (512) and ffn_down (256) have them here too, the weights that read x (32)
+--          can't, where a real Q4_K_M file has qkv in Q5_K and z in Q4_K (those kernels: the quantised Llamas)
+M.FAMILIES = {
+    { name = "qwen35", spec = function(chat)
+        return build(NT.qwen35({ d = D, n_layer = 3, n_head = 2, n_head_kv = 1, hd = 64, n_rot = 32,
+            sections = { 6, 5, 5, 0 }, vocab = VOCAB, delta = { taps = 4, size = 128, heads = 4, kheads = 2, interval = 2 } }),
+            { seed = 20270102, tok = "q8_0", out = chat and "q8_0",
+              shift = { tok = 7, out = 7, q = 9, k = 9, v = 10, o = chat and 6 or 10, gate = 9, up = 10, down = 11, qkv = 9,
+                        z = 9, taps = 7, alpha = 9, beta = 9 },
+              types = { [0] = { qkv = "q5_0", z = "q8_0", alpha = "q8_0", beta = "q8_0", o = "q4_k", gate = "q8_0",
+                                up = "q5_0", down = "q6_k" },
+                        [1] = { q = "q8_0", k = "f16", v = "q5_0", o = "q8_0", gate = "f16", up = "q8_0", down = "q4_k" },
+                        [2] = { qkv = "f16", z = "bf16", alpha = "f16", o = "q6_k", gate = "q5_0", up = "f16",
+                                down = "q5_k" } } })
+    end },
+}
+
 function M.bert_spec()
     local g = stream(20261213)
     local kv = {
@@ -265,10 +300,17 @@ for i = 1, 24 do M.QUANT_TOKENS[i] = (i * 41 + 3) % M.QUANT_VOCAB end
 M.QUANT_RUNS = { { name = "step", mode = "step", n = 24 }, { name = "batch", mode = "batch", n = 24 },
                  { name = "batch6", mode = "batch", n = 6 } }
 
--- The runs with K in Q8_0 (KV "q8_0", or an entry's kv), each { pin = its lines' name, model, its vocab (nil: VOCAB),
--- kv, ctx, tokens, runs = as QUANT_RUNS, rows = the rows pinned in full (nil: every row) next to every row's
--- SHA-256 }: the quantised Llama's three runs; the head size 32 over the long run's 520 tokens in its context of 600
--- (K·q across the padded lengths 256, 512, 768, V's blocks, the prompt's chunks); 128 and 192 over 8 tokens
+-- PINNED: the lists of runs pinned in one form, each run { pin = its lines' name, model, its vocab (nil: VOCAB), kv
+-- (nil: "q8_0"), ctx, tokens, runs = as QUANT_RUNS, rows = the rows pinned in full (nil: every row) next to every row's
+-- SHA-256 }. Each of the three has a name of its own too; first the quantised Llamas'.
+M.QUANTISED_RUNS = {}
+for i, q in ipairs(M.QUANTS) do
+    M.QUANTISED_RUNS[i] = { pin = q.name, model = q.name, vocab = M.QUANT_VOCAB, kv = "f16", ctx = 64, tokens = M.QUANT_TOKENS,
+                            runs = M.QUANT_RUNS }
+end
+
+-- The runs with K in Q8_0 (or an entry's kv): the quantised Llama's three runs; the head size 32 over the long run's 520
+-- tokens in its context of 600 (K·q across the padded lengths 256, 512, 768, V's blocks, the prompt's chunks); 128 and 192 over 8 tokens
 local first8 = { unpack(M.LLAMA_TOKENS, 1, 8) }
 local eight = { { name = "step", mode = "step", n = 8 }, { name = "batch", mode = "batch", n = 8 } }
 M.KQ_RUNS = {
@@ -286,6 +328,16 @@ M.KQ_RUNS = {
     { pin = "kqwide", model = "kqwide", ctx = 64, tokens = first8, runs = eight },
     { pin = "kqwidef16", model = "kqwide", kv = "f16", ctx = 64, tokens = first8, runs = eight },
 }
+-- The other families' runs, in the same form: steps and prompts with K in F16 and in Q8_0, and a prompt in two chunks
+-- of 512 rows in a context of 600 (a delta net's state and its convolution's rows go from one to the next)
+local first24 = { unpack(M.LLAMA_TOKENS, 1, 24) }
+M.FAMILY_RUNS = {
+    { pin = "qwen35", model = "qwen35", kv = "f16", ctx = 64, tokens = first24, runs = M.QUANT_RUNS },
+    { pin = "qwen35q8", model = "qwen35", ctx = 64, tokens = first24, runs = M.QUANT_RUNS },
+    { pin = "qwen35long", model = "qwen35", kv = "f16", ctx = M.LLAMA_LONG.ctx, tokens = M.LLAMA_LONG.tokens,
+      rows = M.LLAMA_LONG.rows, runs = { { name = "batch", mode = "batch", n = 520 } } },
+}
+M.PINNED = { M.QUANTISED_RUNS, M.KQ_RUNS, M.FAMILY_RUNS }
 
 -- one token (row by row), 7 (below the tiled matmul's 8 rows), 8, 21 (two softmax groups and a tail), 64; 256 (V's
 -- first block full), 257 (one position into the next) and 300 (the whole context)
@@ -301,6 +353,7 @@ function M.write(dir)
     local specs = { { "llama", M.llama_spec() }, { "bert", M.bert_spec() } }
     for _, q in ipairs(M.QUANTS) do specs[#specs + 1] = { q.name, M.quant_spec(q) } end
     for _, q in ipairs(M.KQ) do specs[#specs + 1] = { q.name, M.kq_spec(q) } end
+    for _, f in ipairs(M.FAMILIES) do specs[#specs + 1] = { f.name, f.spec() } end
     for _, s in ipairs(specs) do
         local path = dir .. "/fixture_" .. s[1] .. ".gguf"
         local f = assert(io.open(path, "wb"))
@@ -314,7 +367,7 @@ end
 -- (libm itself, called here directly — never through the kernels, whose code is what the test checks: a kernel
 -- changed by mistake must fail the bit-for-bit check, not change the fingerprint and move the test to the tolerance)
 for _, decl in ipairs({ "float expf(float);", "float cosf(float);", "float sinf(float);", "float powf(float, float);",
-                        "float tanhf(float);" }) do
+                        "float tanhf(float);", "float logf(float);" }) do
     pcall(ffi.cdef, decl)
 end
 
@@ -350,6 +403,8 @@ function M.libm_fingerprint()
     grid(C.cosf, 0, 2 ^ -14); grid(C.sinf, 0, 2 ^ -14)
     -- the libm tail of an exp (a softmax's expf of score − max ≤ 0): −128 … 0
     grid(C.expf, -128, 2 ^ -13)
+    -- a delta net's gates (sigmoid's expf of any sign, softplus's logf of 1 + e^v): 0 … 32, and 1 … 9
+    grid(C.expf, 0, 2 ^ -15); grid(C.logf, 1, 2 ^ -17)
     -- GELU's table (tanhf of √(2/π)·f·(1 + 0.044715·f²) for every half f; past ±10 tanhf is ±1): −16 … 16
     grid(C.tanhf, -16, 2 ^ -15)
     local util = require("luamemo.util")
@@ -362,27 +417,36 @@ function M.rows_sha(rows)
 end
 
 M.CHAT_CTX = 2048
-function M.chat_llama_spec(more)
+-- `spec`, a model of `arch`, made a language model: the vocabulary (markers: its control tokens past ChatML's three;
+-- pre: its pre-tokenizer) and the chat template, and what `more` says otherwise
+local function chat_spec(spec, arch, markers, pre, template, more)
     local corpus = require("eval.nn.bpe_corpus")
-    local tokens, types = corpus.byte_vocab({ "<|endoftext|>", "<|im_start|>", "<|im_end|>" },
+    local tokens, types = corpus.byte_vocab({ "<|endoftext|>", "<|im_start|>", "<|im_end|>", unpack(markers) },
         "abcdefghijklmnopqrstuvwxyzACEILNORSTU0123456789 \n.,:{}\"'-[]", VOCAB)
     assert(#tokens == VOCAB)
-    local set = { ["llama.context_length"] = { "u32", M.CHAT_CTX }, ["tokenizer.chat_template"] = { "string",
-        "{% if messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nyou help<|im_end|>\n' }}{% endif %}"
-        .. "{% for m in messages %}{{'<|im_start|>' + m['role'] + '\n' + m['content'] + '<|im_end|>' + '\n'}}{% endfor %}" } }
+    local set = { [arch .. ".context_length"] = { "u32", M.CHAT_CTX }, ["tokenizer.chat_template"] = { "string", template },
+                  ["general.architecture"] = { "string", arch } }
     for k, v in pairs(more or {}) do set[k] = v end
-    local spec = M.llama_spec()
     local kv, at = {}, {}
     local function put(key, entry)
         at[key] = at[key] or #kv + 1
         kv[at[key]] = entry
     end
     for _, e in ipairs(spec.kv) do put(e[1], e) end
-    for _, e in ipairs(corpus.vocab_gguf({ tokens = tokens, token_type = types, eos_token_id = 2 }).kv) do put(e[1], e) end
+    for _, e in ipairs(corpus.vocab_gguf({ tokens = tokens, token_type = types, eos_token_id = 2, pre = pre }).kv) do put(e[1], e) end
     for k, v in pairs(set) do put(k, v and { k, v[1], v[2] } or false) end
     spec.kv = {}
     for _, e in ipairs(kv) do if e then spec.kv[#spec.kv + 1] = e end end
     return spec
+end
+local TURNS = "{% for m in messages %}{{'<|im_start|>' + m['role'] + '\n' + m['content'] + '<|im_end|>' + '\n'}}{% endfor %}"
+function M.chat_llama_spec(more)
+    return chat_spec(M.llama_spec(), "llama", {}, "smollm",
+        "{% if messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nyou help<|im_end|>\n' }}{% endif %}" .. TURNS, more)
+end
+function M.chat_qwen35_spec(more)
+    return chat_spec(M.FAMILIES[1].spec(true), "qwen35", { "<think>", "</think>" }, "qwen35", TURNS
+        .. "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{{ '<think>\n\n</think>\n\n' }}{% endif %}", more)
 end
 
 return M

@@ -21,13 +21,12 @@
 --     llama-long[-batch] f16|f32 ROW HEX…  the rows of nn_fixture.LLAMA_LONG.rows in full
 --     bert TEXT HEX…                 the embedding of each of nn_fixture.BERT_TEXTS (llama_ref embed-ids --fa off:
 --                                    llama.cpp's embedding with flash attention off, as G-ENG compares it), bits
---     quants…-step|batch|batch6 ROW HEX…  each quantised Llama of nn_fixture.QUANTS (plan 7.10) on
---                                    nn_fixture.QUANT_RUNS: 24 steps, the 24 tokens as one prompt, the first 6 as
---                                    one (KV f16, ctx 64), bits
---     kq…-RUN-sha SHA-256, kq…-RUN ROW HEX…  nn_fixture.KQ_RUNS (plan 7.11): K in Q8_0 (--kv q8_0), heads of 64, 32,
---                                    128 and 192 values: every row's bits in one hash, and the pinned rows in full
---                                    (kq192f16, plan 7.12: K in F16, a prompt of 127 in a context of 127; kqwide and
---                                    kqwidef16, plan 20.1: heads of 64 over an embedding of 96, K in Q8_0 and in F16)
+--     PIN-RUN-sha SHA-256, PIN-RUN ROW HEX…  the runs of nn_fixture.PINNED: every row's bits in one hash, and the
+--                                    pinned rows in full. quants… (plan 7.10): each quantised Llama, 24 steps, the 24
+--                                    tokens as one prompt, the first 6 as one; kq… (plan 7.11): K in Q8_0 (--kv q8_0),
+--                                    heads of 64, 32, 128 and 192 values (kq192f16, plan 7.12: K in F16, a prompt of 127
+--                                    in a context of 127; kqwide and kqwidef16, plan 20.1: heads of 64 over an embedding
+--                                    of 96, K in Q8_0 and in F16); qwen35… (plan 20.2): the decoder's other families
 --
 -- llama_ref is the dev build over libllama, eval/nn/llama_ref.c (eval/nn/llama_ref.sh builds it); it is named here,
 -- never searched for. The pins were made with llama.cpp b11829's x86-64 build (AVX-512), the build the engine
@@ -101,7 +100,7 @@ local out = {
     "gguf llama " .. sha(paths.llama),
     "gguf bert " .. sha(paths.bert),
 }
-for _, list in ipairs({ F.QUANTS, F.KQ }) do
+for _, list in ipairs({ F.QUANTS, F.KQ, F.FAMILIES }) do
     for _, qm in ipairs(list) do out[#out + 1] = ("gguf %s %s"):format(qm.name, sha(paths[qm.name])) end
 end
 out[#out + 1] = "libm " .. F.libm_fingerprint()
@@ -124,19 +123,15 @@ run(("%s embed-ids %s %s %s --fa off"):format(q(ref), q(paths.bert), q(texts), q
 local rows, cols = lref(o)
 if #rows ~= #F.BERT_TEXTS or cols ~= 32 then fail("llama_ref gave " .. #rows .. " embeddings of " .. cols) end
 for t, line in ipairs(rows) do out[#out + 1] = ("bert %d %s"):format(t, line) end
-for _, qm in ipairs(F.QUANTS) do
-    for _, r in ipairs(F.QUANT_RUNS) do
-        local rows = logits(paths[qm.name], F.QUANT_TOKENS, r.n, F.QUANT_VOCAB, r.mode, "f16", 64)
-        for s, line in ipairs(rows) do out[#out + 1] = ("%s-%s %d %s"):format(qm.name, r.name, s, line) end
-    end
-end
-for _, kr in ipairs(F.KQ_RUNS) do
-    for _, r in ipairs(kr.runs) do
-        local rows = logits(paths[kr.model], kr.tokens, r.n, kr.vocab or F.VOCAB, r.mode, kr.kv or "q8_0", kr.ctx)
-        local name, pinned = kr.pin .. "-" .. r.name, kr.rows
-        out[#out + 1] = ("%s-sha %s"):format(name, F.rows_sha(rows))
-        if not pinned then pinned = {}; for s = 1, r.n do pinned[s] = s end end
-        for _, s in ipairs(pinned) do out[#out + 1] = ("%s %d %s"):format(name, s, rows[s]) end
+for _, list in ipairs(F.PINNED) do
+    for _, kr in ipairs(list) do
+        for _, r in ipairs(kr.runs) do
+            local rows = logits(paths[kr.model], kr.tokens, r.n, kr.vocab or F.VOCAB, r.mode, kr.kv or "q8_0", kr.ctx)
+            local name, pinned = kr.pin .. "-" .. r.name, kr.rows
+            out[#out + 1] = ("%s-sha %s"):format(name, F.rows_sha(rows))
+            if not pinned then pinned = {}; for s = 1, r.n do pinned[s] = s end end
+            for _, s in ipairs(pinned) do out[#out + 1] = ("%s %d %s"):format(name, s, rows[s]) end
+        end
     end
 end
 os.execute("rm -rf " .. q(tmp))

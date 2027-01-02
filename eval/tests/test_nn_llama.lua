@@ -1,4 +1,4 @@
--- eval/tests/test_nn_llama.lua — luamemo.nn.llama, the own engine's Llama graph (plan Phases 6.7, 7.4), on GGUF files
+-- eval/tests/test_nn_llama.lua — luamemo.nn.llama, the own engine's decoder (plan Phases 6.7, 7.4, 20), on GGUF files
 -- written here (H.gguf): small models of random weights whose every number is known.
 --
 -- What is checked, and against what:
@@ -24,6 +24,9 @@
 --   * what the engine does not compute is refused by name: another architecture, rope scaling, experts, a tensor the
 --     graph does not read, a rope dimension that is not the head size, a weight type it has no kernel for, a wrong
 --     shape, a norm that holds a NaN; bad options and tokens outside the vocabulary are errors.
+--   * a Qwen3.5 (plan 20.2), in all of the above: gated delta nets beside attention, q and k normed, a gate on the
+--     heads' outputs, RoPE on part of a head — a reference without any one of them is far from the engine; which layers
+--     are which; a reset and a cut prompt start its states from nothing
 --   * the heads' size is the file's own where it gives one; another family (plan 20.1) is read under its own keys and
 --     its description's names
 --   * no kernel writes past a buffer of the model's, whatever sizes the file gives (NT.fenced)
@@ -89,20 +92,21 @@ local function make_weight(wt, d_in, d_out, sigma)
 end
 
 -- A model of the graph's families: o is NT.decoder_layout's and NT.model's (kv_extra, tensors_extra, drop, kv_set), with
--- the weights' types: o.types[layer][q, k, v, o, gate, up, down], o.tok, o.out ("f32" when not named; no o.out: a tied
--- head). → path, ref (the values the reference computes with)
+-- the weights' types: o.types[layer][q, k, v, o, gate, up, down; a delta layer's qkv, z, alpha, beta, o], o.tok, o.out
+-- ("f32" when not named; no o.out: a tied head). → path, ref (the values the reference computes with)
 local function write_model(name, o)
     local kv, layout, hd = NT.decoder_layout(o)
     local B = NT.model(kv, o, make_weight, normal)
     local s_in = 1 / math.sqrt(o.d)
     local sigma = { tok = 1, q = 2 * s_in, k = 2 * s_in, v = s_in, o = s_in, gate = 2 * s_in, up = s_in,
-                    down = 1 / math.sqrt(o.n_ff), out = 2 * s_in }
+                    down = 1 / math.sqrt(o.n_ff), out = 2 * s_in,
+                    qkv = 2 * s_in, z = 2 * s_in, taps = 0.6, alpha = 2 * s_in, beta = 2 * s_in }
     for _, t in ipairs(layout) do
         if t.d_out then
             local types = t.layer and (o.types or {})[t.layer] or o   -- (tok and out are of no layer)
             B.weight(t.name, types[t.what] or "f32", t.d_in, t.d_out, sigma[t.what])
         else
-            B.vector(t.name, t.d_in, t.what == "norm" and 1 or 0)
+            B.vector(t.name, t.d_in, t.around)
         end
     end
     local path = base .. "/" .. name .. ".gguf"
@@ -152,8 +156,10 @@ end
 -- is left between it and the engine is float32 and the order of additions. how.kv "q8_0": as f16, but each head's q and
 -- k are first multiplied by the Hadamard matrix (from its definition) when the head size is a multiple of 64, then K is
 -- stored, and q converted, as Q8_0. how.pairing: "adjacent" (GGUF's permuted
--- q / k: RoPE NORM) or "halves" (NEOX); how.base / how.scale / how.eps: the constants to use (default: the file's,
--- or llama.cpp's defaults).
+-- q / k: RoPE NORM) or "halves" (NEOX) (default: halves for a file with rope.dimension_sections); how.base / how.scale /
+-- how.eps / how.n_rot: the constants to use (default: the file's, or llama.cpp's defaults). how.without: a set of what
+-- to leave out of a Qwen3.5: qk_norm, out_gate, and of its delta layers conv (the tokens before this one), state (the
+-- same), correction (S k).
 local function f16r(v) return pure.f16_to_f32(pure.f32_to_f16(f32(v))) end
 local function as_is(v) return v end
 -- v's heads of hd values, each times H / √hd, H[i][j] = (−1)^(bits set in i AND j) (hd a power of 2)
@@ -172,17 +178,90 @@ local function hadamard(v, hd)
     end
     return out
 end
-local function reference(ref, how)
-    how = how or {}
+local function sigmoid(v) return 1 / (1 + math.exp(-v)) end
+-- The two kinds of layer, each from its normed input h to what it adds to x. R: what reference(), below, gives them: o,
+-- hd, how, without, eps, its mat, norm and rope, the weights W and V, and st, what the tokens before left.
+-- a gated delta net from its definition (Qwen3.5's layers without attention); p: the tensors' prefix
+local function ref_delta(R, l, p, h)
+    local D, mat, without = R.o.delta, R.mat, R.without
+    local n, heads = D.size, D.heads
+    local rows, taps = R.st.rows[l], R.W[p .. "ssm_conv1d.weight"].v
+    rows[#rows + 1] = mat(p .. "attn_qkv.weight", h)
+    local y = {}   -- (each channel's last D.taps values times its taps, the oldest first, then silu)
+    for c = 1, (2 * D.kheads + heads) * n do
+        local s = 0
+        for j = without.conv and D.taps - 1 or 0, D.taps - 1 do
+            local row = rows[#rows - (D.taps - 1) + j]
+            if row then s = s + row[c] * taps[(c - 1) * D.taps + j + 1] end
+        end
+        y[c] = s * sigmoid(s)
+    end
+    local z, g, b = mat(p .. "attn_gate.weight", h), mat(p .. "ssm_alpha.weight", h), mat(p .. "ssm_beta.weight", h)
+    local dt, a = R.V[p .. "ssm_dt.bias"], R.V[p .. "ssm_a"]
+    for i = 1, heads do
+        g[i], b[i] = math.exp(math.log(1 + math.exp(g[i] + dt[i])) * a[i]), sigmoid(b[i])
+    end
+    local A = NT.delta_step(D, y, without.state and {} or R.st.S[l], g, b, R.eps, without.correction)
+    A = R.norm(A, p .. "ssm_norm.weight")
+    for i = 1, heads * n do A[i] = A[i] * z[i] * sigmoid(z[i]) end
+    return mat(p .. "ssm_out.weight", A)
+end
+-- attention over the tokens so far, this one (at position pos) the last
+local function ref_attention(R, l, p, h, pos)
+    local o, hd, how, mat, norm, st = R.o, R.hd, R.how, R.mat, R.norm, R.st
     local q8 = how.kv == "q8_0"
     local r16 = (how.kv == "f16" or q8) and f16r or as_is   -- (V's values and the probabilities)
     local rk = how.kv == "f16" and f16r or as_is             -- (K's and q's; q8: whole rows, below)
+    local scale = how.scale or (o.scale and f32(o.scale) or 1 / math.sqrt(hd))
+    local Q = mat(p .. "attn_q.weight", h, p .. "attn_q.bias")
+    local Kc = mat(p .. "attn_k.weight", h, p .. "attn_k.bias")
+    local Vc = mat(p .. "attn_v.weight", h, p .. "attn_v.bias")
+    local gate
+    if o.out_gate then   -- (each head's q, then its gate)
+        local both = Q
+        Q, gate = {}, {}
+        for hh = 0, o.n_head - 1 do
+            for j = 1, hd do
+                Q[hh * hd + j], gate[hh * hd + j] = both[2 * hh * hd + j], both[(2 * hh + 1) * hd + j]
+            end
+        end
+    end
+    if o.qk_norm and not R.without.qk_norm then
+        Q, Kc = norm(Q, p .. "attn_q_norm.weight"), norm(Kc, p .. "attn_k_norm.weight")
+    end
+    R.rope(Q, o.n_head, pos); R.rope(Kc, o.n_head_kv, pos)
+    if q8 then
+        if hd % 64 == 0 and not how.unrotated then Q, Kc = hadamard(Q, hd), hadamard(Kc, hd) end
+        Q, Kc = rounded(Q, "q8_0"), rounded(Kc, "q8_0")
+    end
+    for i = 1, o.n_head_kv * hd do Kc[i], Vc[i] = rk(Kc[i]), r16(Vc[i]) end
+    st.K[l][pos], st.V[l][pos] = Kc, Vc
+    local A = {}
+    for hh = 0, o.n_head - 1 do
+        local kvh = math.floor(hh / (o.n_head / o.n_head_kv))
+        local s, mx = {}, -math.huge
+        for t = 0, pos do
+            local d = 0
+            for j = 1, hd do d = d + rk(Q[hh * hd + j]) * st.K[l][t][kvh * hd + j] end
+            if how.scores and l == 0 then how.scores[#how.scores + 1] = d end
+            s[t] = d * scale
+            if s[t] > mx then mx = s[t] end
+        end
+        local sum = 0
+        for t = 0, pos do s[t] = math.exp(s[t] - mx); sum = sum + s[t] end
+        for j = 1, hd do
+            local a = 0
+            for t = 0, pos do a = a + r16(s[t] / sum) * st.V[l][t][kvh * hd + j] end
+            A[hh * hd + j] = gate and not R.without.out_gate and a * sigmoid(gate[hh * hd + j]) or a
+        end
+    end
+    return mat(p .. "attn_output.weight", A, p .. "attn_output.bias")
+end
+local function reference(ref, how)
+    how = how or {}
     local o, hd = ref.o, ref.hd
     local eps = how.eps or f32(o.eps)
     local fbase = how.base or (o.base and f32(o.base) or 10000)
-    local scale = how.scale or (o.scale and f32(o.scale) or 1 / math.sqrt(hd))
-    local group = o.n_head / o.n_head_kv
-    local nkv = o.n_head_kv * hd
     local W, V = ref.W, ref.V
     local function mat(name, x, bias)
         local w = W[name]
@@ -195,29 +274,35 @@ local function reference(ref, how)
         end
         return out
     end
-    local function norm(x, wname)
-        local ss = 0
-        for i = 1, #x do ss = ss + x[i] * x[i] end
-        local r = 1 / math.sqrt(ss / #x + eps)
+    local function norm(x, wname)   -- (each run of as many values as the weight has, by itself: the whole x, or a head)
         local out, w = {}, V[wname]
-        for i = 1, #x do out[i] = x[i] * r * w[i] end
+        for from = 0, #x - 1, #w do
+            local ss = 0
+            for i = 1, #w do ss = ss + x[from + i] * x[from + i] end
+            local r = 1 / math.sqrt(ss / #w + eps)
+            for i = 1, #w do out[from + i] = x[from + i] * r * w[i] end
+        end
         return out
     end
+    local n_rot = how.n_rot or o.n_rot or hd
+    local pairing = how.pairing or (o.sections and "halves" or "adjacent")
     local function rope(v, heads, pos)
         for h = 0, heads - 1 do
-            for i = 0, hd / 2 - 1 do
-                local theta = pos * fbase ^ (-2 * i / hd)
+            for i = 0, n_rot / 2 - 1 do
+                local theta = pos * fbase ^ (-2 * i / n_rot)
                 local c, s = math.cos(theta), math.sin(theta)
                 local a, b
-                if how.pairing == "halves" then a, b = h * hd + i + 1, h * hd + i + hd / 2 + 1
+                if pairing == "halves" then a, b = h * hd + i + 1, h * hd + i + n_rot / 2 + 1
                 else a, b = h * hd + 2 * i + 1, h * hd + 2 * i + 2 end
                 local x0, x1 = v[a], v[b]
                 v[a], v[b] = x0 * c - x1 * s, x0 * s + x1 * c
             end
         end
     end
-    local st = { pos = 0, K = {}, V = {} }
-    for l = 0, o.n_layer - 1 do st.K[l], st.V[l] = {}, {} end
+    local st = { pos = 0, K = {}, V = {}, rows = {}, S = {} }   -- (rows, S: a delta layer's last rows and states)
+    for l = 0, o.n_layer - 1 do st.K[l], st.V[l], st.rows[l], st.S[l] = {}, {}, {}, {} end
+    local R = { o = o, hd = hd, how = how, without = how.without or {}, eps = eps, mat = mat, norm = norm, rope = rope,
+                W = W, V = V, st = st }
     function st.step(token)
         local pos = st.pos
         local tw = W["token_embd.weight"]
@@ -226,36 +311,7 @@ local function reference(ref, how)
         for l = 0, o.n_layer - 1 do
             local p = "blk." .. l .. "."
             local h = norm(x, p .. "attn_norm.weight")
-            local Q = mat(p .. "attn_q.weight", h, p .. "attn_q.bias")
-            local Kc = mat(p .. "attn_k.weight", h, p .. "attn_k.bias")
-            local Vc = mat(p .. "attn_v.weight", h, p .. "attn_v.bias")
-            rope(Q, o.n_head, pos); rope(Kc, o.n_head_kv, pos)
-            if q8 then
-                if hd % 64 == 0 and not how.unrotated then Q, Kc = hadamard(Q, hd), hadamard(Kc, hd) end
-                Q, Kc = rounded(Q, "q8_0"), rounded(Kc, "q8_0")
-            end
-            for i = 1, nkv do Kc[i], Vc[i] = rk(Kc[i]), r16(Vc[i]) end
-            st.K[l][pos], st.V[l][pos] = Kc, Vc
-            local A = {}
-            for hh = 0, o.n_head - 1 do
-                local kvh = math.floor(hh / group)
-                local s, mx = {}, -math.huge
-                for t = 0, pos do
-                    local d = 0
-                    for j = 1, hd do d = d + rk(Q[hh * hd + j]) * st.K[l][t][kvh * hd + j] end
-                    if how.scores and l == 0 then how.scores[#how.scores + 1] = d end
-                    s[t] = d * scale
-                    if s[t] > mx then mx = s[t] end
-                end
-                local sum = 0
-                for t = 0, pos do s[t] = math.exp(s[t] - mx); sum = sum + s[t] end
-                for j = 1, hd do
-                    local a = 0
-                    for t = 0, pos do a = a + r16(s[t] / sum) * st.V[l][t][kvh * hd + j] end
-                    A[hh * hd + j] = a
-                end
-            end
-            local Ov = mat(p .. "attn_output.weight", A, p .. "attn_output.bias")
+            local Ov = W[p .. "attn_qkv.weight"] and ref_delta(R, l, p, h) or ref_attention(R, l, p, h, pos)
             for i = 1, o.d do x[i] = x[i] + Ov[i] end
             h = norm(x, p .. (o.ffn_norm or "ffn_norm") .. ".weight")
             local G = mat(p .. "ffn_gate.weight", h, p .. "ffn_gate.bias")
@@ -309,10 +365,21 @@ local C_OPTS = { d = 32, n_layer = 2, n_ff = 32, n_head = 3, n_head_kv = 1, hd =
                  eps = 1e-3, base = 50, bias = true,
                  types = { [0] = { q = "q8_0", o = "f16" }, [1] = { q = "f16", k = "q8_0", o = "q8_0" } } }
 local C_path, C_ref = write_model("c_heads", C_OPTS)
+-- D: a Qwen3.5 (plan 20.2): a gated delta net, attention, a delta net again, whose 4 heads of 68 values (a whole run of
+-- 64 in the kernel, and a rest) on 2 pairs of q and k are wider than the attention's 2 of 64 on 1, the feed-forward and
+-- the embedding; RoPE on the first 16 values of a head; a tied head
+local D_OPTS = NT.qwen35({ d = 32, n_layer = 3, n_ff = 48, n_head = 2, n_head_kv = 1, hd = 64, n_rot = 16,
+                           sections = { 3, 3, 2, 0 }, vocab = 19, ctx_train = 64, eps = 1e-3, base = 50,
+                           delta = { taps = 4, size = 68, heads = 4, kheads = 2, interval = 2 },
+                           types = { [0] = { qkv = "q8_0", z = "f16", alpha = "q8_0", o = "f16" },
+                                     [1] = { q = "q8_0", k = "f16", o = "q8_0" },
+                                     [2] = { qkv = "f16", z = "q8_0", beta = "q8_0", o = "bf16", down = "f16" } } })
+local D_path, D_ref = write_model("d_qwen35", D_OPTS)
 -- the kinds of cache each model runs with: A's heads of 8 values fit no Q8_0 block, B's of 64 do (rotated), C's too
--- (not rotated)
-local KINDS = { A = { "f32", "f16" }, B = { "f32", "f16", "q8_0" }, C = { "f32", "f16", "q8_0" } }
-local A_TOKENS = { 3, 0, 18, 3, 7, 11 }   -- (C's too: the same vocabulary)
+-- (not rotated), D's as B's
+local KINDS = { A = { "f32", "f16" }, B = { "f32", "f16", "q8_0" }, C = { "f32", "f16", "q8_0" },
+                D = { "f32", "f16", "q8_0" } }
+local A_TOKENS = { 3, 0, 18, 3, 7, 11 }   -- (C's and D's too: the same vocabulary)
 local B_TOKENS = { 5, 23, 0, 5, 12 }
 
 -- Every buffer of the engine ends where memory with no access begins: a write past one ends the process there. First, so
@@ -323,7 +390,7 @@ io.write("(a crash here: a kernel was handed a buffer too short)\n"); io.flush()
 section("whatever sizes a file gives: no write past a buffer", function()
     local FENCE, ids = NT.fenced(), {}
     for i = 1, 20 do ids[i] = i % 19 end
-    for _, model in ipairs({ { "A", A_path }, { "B", B_path }, { "C", C_path } }) do
+    for _, model in ipairs({ { "A", A_path }, { "B", B_path }, { "C", C_path }, { "D", D_path } }) do
         for _, kv in ipairs(KINDS[model[1]]) do
             for _, k in ipairs({ K, N }) do
                 local m = H.with(kernels, "ATTN_SLOTS", 1, FENCE.tensors, function()
@@ -428,12 +495,26 @@ section("the logits agree with the float64 reference, and the reference can tell
         check(("the engine is far from a reference with %s (worst %.6f)"):format(wrong[1], w), w > -1 and w < 0.9999)
     end
     for _, case in ipairs({ { "B (every type, the reference's activations rounded as llama.cpp's)", B_path, B_ref, B_TOKENS, 24 },
-                            { "C (heads of the file's own size)", C_path, C_ref, A_TOKENS, 19 } }) do
+                            { "C (heads of the file's own size)", C_path, C_ref, A_TOKENS, 19 },
+                            { "D (Qwen3.5: delta nets and attention)", D_path, D_ref, A_TOKENS, 19 } }) do
         for _, kv in ipairs(KINDS[case[1]:sub(1, 1)]) do
             local _, got = run(assert(open_model(case[2], { kernels = K, kv = kv })), case[4])
             local w = worst_cosine(got, ref_run(case[3], case[4], { kv = kv }), case[5])
             check(("%s, KV %s: every step's cosine ≥ 0.99999 (worst %.9f)"):format(case[1], kv, w), w >= 0.99999)
         end
+    end
+    local _, dvals = run(assert(open_model(D_path, { kernels = K, kv = "f32" })), A_TOKENS)
+    for _, wrong in ipairs({
+        { "q and k not normed", { without = { qk_norm = true } } },
+        { "no gate on the heads' outputs", { without = { out_gate = true } } },
+        { "RoPE on the whole head", { n_rot = 64 } },
+        { "RoPE on adjacent pairs", { pairing = "adjacent" } },
+        { "a convolution that sees this token only", { without = { conv = true } } },
+        { "no state kept from token to token", { without = { state = true } } },
+        { "no correction by what the state holds", { without = { correction = true } } },
+    }) do
+        local w = worst_cosine(dvals, ref_run(D_ref, A_TOKENS, wrong[2]), 19)
+        check(("D is far from a reference with %s (worst %.6f)"):format(wrong[1], w), w > -1 and w < 0.9999)
     end
     -- the rotation (llama.cpp's default for a quantised K): the scores of a step rounded after it, not before. Rotated
     -- or not, q·k is nearly the same, so the logits tell little: the scores themselves are compared, each distance
@@ -460,7 +541,8 @@ end)
 
 section("the twin and the C library: the same logits, bit for bit", function()
     if not N then io.write("[SKIP] no native library: " .. (NAT.have_cc and NAT.out or "no C compiler") .. "\n") return end
-    for _, case in ipairs({ { "A", A_path, A_TOKENS }, { "B", B_path, B_TOKENS }, { "C", C_path, A_TOKENS } }) do
+    for _, case in ipairs({ { "A", A_path, A_TOKENS }, { "B", B_path, B_TOKENS }, { "C", C_path, A_TOKENS },
+                            { "D", D_path, A_TOKENS } }) do
         for _, kv in ipairs(KINDS[case[1]]) do
             local mp = assert(open_model(case[2], { kernels = K, kv = kv }))
             local mn = assert(open_model(case[2], { kernels = N, kv = kv }))
@@ -539,7 +621,8 @@ section("a prompt: llama.cpp's batch path (rows at once), against the reference,
     -- after the prompt with an F16 cache — hence 0.9999, five times that distance from 1)
     for _, case in ipairs({ { "A", A_path, A_ref, A_PROMPT, 19, { f32 = 0.9999999, f16 = 0.999999 } },
                             { "B", B_path, B_ref, B_PROMPT, 24, { f32 = 0.9999, f16 = 0.9999, q8_0 = 0.9999 } },
-                            { "C", C_path, C_ref, A_PROMPT, 19, { f32 = 0.9999, f16 = 0.9999, q8_0 = 0.9999 } } }) do
+                            { "C", C_path, C_ref, A_PROMPT, 19, { f32 = 0.9999, f16 = 0.9999, q8_0 = 0.9999 } },
+                            { "D", D_path, D_ref, A_PROMPT, 19, { f32 = 0.9999, f16 = 0.9999, q8_0 = 0.9999 }, 0.9999 } }) do
         for _, kv in ipairs(KINDS[case[1]]) do
             local ref = ref_run(case[3], case[4], { kv = kv })
             local m = assert(open_model(case[2], { kernels = K, kv = kv }))
@@ -547,12 +630,14 @@ section("a prompt: llama.cpp's batch path (rows at once), against the reference,
             local w = worst_cosine(vals, ref, case[5])
             check(("%s, KV %s: a prompt of %d, every row's cosine ≥ %s (worst %.9f)"):format(case[1], kv, #case[4],
                 case[6][kv], w), w >= case[6][kv])
-            -- the same tokens one at a time: another order of the same sums, so close but not the same bits
+            -- the same tokens one at a time: another order of the same sums, so close but not the same bits (D is asked
+            -- for less, its row's seventh: a last bit that turns a half of its F16 cache the other way is 1e-5 already)
+            local least = case[7] or 0.99999
             local _, sv = run(assert(open_model(case[2], { kernels = K, kv = kv })), case[4])
             for r = 1, #sv do sv[r] = NT.floats_of(sv[r], case[5]) end
             local ws = worst_cosine(vals, sv, case[5])
-            check(("%s, KV %s: every row against the same tokens as steps, cosine ≥ 0.99999 (worst %.9f)"):format(
-                case[1], kv, ws), ws >= 0.99999)
+            check(("%s, KV %s: every row against the same tokens as steps, cosine ≥ %s (worst %.9f)"):format(
+                case[1], kv, least, ws), ws >= least)
             check(("%s, KV %s: the position after the prompt is its length"):format(case[1], kv), m.pos == #case[4])
             -- "last": llama.cpp's out_ids (the last layer's FFN, the norm and the head on the last row alone)
             local ml = assert(open_model(case[2], { kernels = K, kv = kv }))
@@ -588,7 +673,8 @@ section("a prompt: llama.cpp's batch path (rows at once), against the reference,
     -- would reach the tiled Q4_K batch, 5 the row dots, 1 the step), so one graph of 11 is caught by the bits too.
     local saved = llama.UBATCH
     llama.UBATCH = 5
-    for _, case in ipairs({ { "A", A_path, A_PROMPT, "5, 5, 2" }, { "B", B_path, B_PROMPT, "5, 5, 1" } }) do
+    for _, case in ipairs({ { "A", A_path, A_PROMPT, "5, 5, 2" }, { "B", B_path, B_PROMPT, "5, 5, 1" },
+                            { "D", D_path, A_PROMPT, "5, 5, 2" } }) do
         local ids = case[3]
         for _, kv in ipairs(KINDS[case[1]]) do
             for _, want in ipairs({ "all", "last" }) do
@@ -618,7 +704,7 @@ section("a prompt: llama.cpp's batch path (rows at once), against the reference,
     -- tiled Q4_K / Q6_K batch, 2–7 rows the row dots, F16 / BF16 the tinyBLAS batch)
     if not N then io.write("[SKIP] no native library for the prompt's twin check\n") return end
     for _, case in ipairs({ { "A", A_path, A_PROMPT }, { "B", B_path, B_PROMPT }, { "B, 6 rows", B_path, { 1, 2, 3, 4, 5, 6 } },
-                            { "C", C_path, A_PROMPT } }) do
+                            { "C", C_path, A_PROMPT }, { "D", D_path, A_PROMPT } }) do
         for _, kv in ipairs(KINDS[case[1]:sub(1, 1)]) do
             for _, want in ipairs({ "all", "last" }) do
                 local bp = run_prompt(assert(open_model(case[2], { kernels = K, kv = kv })), case[3], want)
@@ -653,7 +739,8 @@ section("the library as it ships: a prompt and the steps after it, near the exac
     local long = {}
     for s = 1, 300 do long[s] = (s * 7) % 19 end
     local differ = 0
-    for _, case in ipairs({ { "A", A_path, A_PROMPT, 19 }, { "B", B_path, B_PROMPT, 24 }, { "A, 300 tokens", A_path, long, 19 } }) do
+    for _, case in ipairs({ { "A", A_path, A_PROMPT, 19 }, { "B", B_path, B_PROMPT, 24 }, { "A, 300 tokens", A_path, long, 19 },
+                            { "D", D_path, A_PROMPT, 19 } }) do
         for _, kv in ipairs(KINDS[case[1]:sub(1, 1)]) do
             local function go(k)   -- the rows of the prompt, then of 3 steps: bits, floats
                 local m = assert(open_model(case[2], { kernels = k, kv = kv, ctx = #case[3] + 3 }))
@@ -682,7 +769,7 @@ section("the library as it ships: a prompt and the steps after it, near the exac
             end
         end
     end
-    if NAT.fast then check("the fast path was taken: other bits than the exact ones in every run", differ == 2 * #KINDS.A + #KINDS.B, differ) end
+    if NAT.fast then check("the fast path was taken: other bits than the exact ones in every run", differ == 2 * #KINDS.A + #KINDS.B + #KINDS.D, differ) end
 end)
 
 -- plan 7.12: ctx is a limit, never part of the arithmetic (llama.cpp rounds its own up to 256 positions). A context of
@@ -885,6 +972,54 @@ section("a prompt's buffers: growing prompts do not leave a set behind each", fu
     check("the row buffers never grow past one UBATCH", m.cap == llama.UBATCH, tostring(m.cap))
 end)
 
+-- What L.room is asked is what the model then takes: a buffer, a layer or a state left out of the sum is a size that a
+-- file may claim freely. Chunks of 128 tokens in a cache of 256: the rows are a chunk's, the cache is the whole context's.
+section("the working memory that is checked at load is the memory a full context takes", function()
+    local tensor = require("luamemo.nn.tensor")
+    -- a model, and what its load asked L.room for
+    local function loaded(path, opts)
+        local loader, asked = tensor.loader, nil
+        local m = assert(H.with(tensor, "loader", function(...)
+            local L = loader(...)
+            local room = L.room
+            function L.room(bytes) asked = bytes; return room(bytes) end
+            return L
+        end, open_model, path, opts))
+        return m, asked
+    end
+    H.with(llama, "UBATCH", 128, function()
+        for _, case in ipairs({ { "A", A_path }, { "C", C_path }, { "D", D_path }, { "D, K in 8 bits", D_path, "q8_0" } }) do
+            local m, asked = loaded(case[2], { kernels = K, kv = case[3] })
+            local took = 0
+            local function counted(name, size, fn)
+                local real = tensor[name]
+                return H.with(tensor, name, function(n) took = took + size * n; return real(n) end, fn)
+            end
+            m.cap = 0
+            counted("floats", 4, function() counted("bytes", 1, function() counted("mapped", 1, function()
+                m:_rows(128)
+                m:_cache()
+            end) end) end)
+            check(case[1] .. ": byte for byte", asked ~= nil and asked == took, ("%s asked, %d taken"):format(asked, took))
+        end
+    end)
+    -- a context longer than the default is the caller's wish: it refuses no file
+    local long = write_model("a_long", variant(A_OPTS, { ctx_train = 65536 }))
+    local function asks(ctx) return select(2, loaded(long, { kernels = K, ctx = ctx })) end
+    local default = asks(4096)
+    check("the cache counts up to the default context of 4,096 positions, and no further", asks(2048) < default
+        and asks(65536) == default, default)
+    -- the limit itself: 64 MB, or four times a larger file
+    for _, case in ipairs({ { 1, 2 ^ 26 }, { 2 ^ 24, 2 ^ 26 }, { 2 ^ 24 + 1, 2 ^ 26 + 4 }, { 2 ^ 30, 2 ^ 32 } }) do
+        local L = tensor.loader({ size = case[1] }, "x")
+        L.room(case[2])
+        local fits = L.err == nil
+        L.room(case[2] + 1)
+        check(("a file of %.0f bytes may take %.0f and no more"):format(case[1], case[2]), fits and L.err ~= nil
+            and L.err:find("x: the sizes it gives need", 1, true), L.err)
+    end
+end)
+
 section("tokens and options: errors, not guesses", function()
     local m = assert(open_model(A_path, { kernels = K }))
     for _, t in ipairs({ -1, 19, 1.5, "3", 0 / 0 }) do
@@ -948,6 +1083,16 @@ section("what the engine does not compute is refused by name", function()
         { "a rope base of 0", with({ base = 0 }), "rope.freq_base is not positive" },
         { "no layers", with({ kv_set = { ["llama.block_count"] = { "llama.block_count", "u32", 0 } } }),
             "llama.block_count is 0, less than 1" },
+        -- (refused before anything walks the layers claimed: a Qwen3.5's list of which are delta nets is as long as they are)
+        { "more layers than the file has tensors",
+            with({ kv_set = { ["llama.block_count"] = { "llama.block_count", "u32", 4294967295 } } }),
+            "llama.block_count is 4294967295, for a file of 11 tensors" },
+        -- (whatever the weights' own shapes: q of 1 value in and a million out is a file of a few MB)
+        { "heads beyond any model's", with({ hd = 16, kv_set = {
+            ["llama.attention.key_length"] = { "llama.attention.key_length", "u32", 2 ^ 20 },
+            ["llama.attention.value_length"] = { "llama.attention.value_length", "u32", 2 ^ 20 },
+            ["llama.rope.dimension_count"] = { "llama.rope.dimension_count", "u32", 2 ^ 20 } } }),
+            "MB of working memory, beyond any model in a file of 0.0 MB" },
         { "a size that is no number",
             with({ kv_set = { ["llama.embedding_length"] = { "llama.embedding_length", "string", "32" } } }),
             "llama.embedding_length is not a number" },
@@ -1103,6 +1248,15 @@ section("luamemo.nn.tensor directly: vectors of each type, the refusals, buffers
     local none, first = L.refuse("something later")
     check("loader.refuse: the first refusal is the one given", none == nil and first == "llama: v.f32 is 4, not a matrix"
         and L.err == first, first)
+    -- a convolution's weights: a channel's taps side by side in the file (2 channels of 4), a tap's channels in the copy
+    local turned, twhy = tensor.taps(assert(H.gguf_open({ tensors = { { name = "w", dims = { 4, 2 },
+        type = 0, data = ffi.string(ffi.new("float[8]", { 1, 2, 3, 4, 5, 6, 7, 8 }), 32) } } })), "w", 4, 2)
+    check("tensor.taps: [width][taps] in the file, [taps][width] for the kernel", turned
+        and table.concat(NT.floats_of(turned, 8), " ") == "1 5 2 6 3 7 4 8", twhy)
+    local both, left, right = ffi.new("float[8]", { 1, 2, 3, 4, 5, 6, 7, 8 }), ffi.new("float[4]"), ffi.new("float[4]")
+    tensor.split(both, 2, 2, left, right)
+    check("tensor.split: each row's first half, and its second", table.concat(NT.floats_of(left, 4), " ") == "1 2 5 6"
+        and table.concat(NT.floats_of(right, 4), " ") == "3 4 7 8")
     for _, n in ipairs({ 0, 1.5, -1 }) do
         check(("tensor.floats(%s) is an error"):format(n), not pcall(tensor.floats, n))
         local ok, err = pcall(tensor.mapped, n)
@@ -1129,8 +1283,171 @@ section("C's trace: each stage its own width", function()
         .. "Kcur_rope:32 kqv_out:96 attn_out:32", got)
 end)
 
+section("D, a Qwen3.5: its constants, which layers are delta nets, its memory, its trace", function()
+    local function opened(name, t, opts)
+        return open_model((write_model("qwen_" .. name, variant(D_OPTS, t))), opts or { kernels = K })
+    end
+    local m = assert(open_model(D_path, { kernels = K, ctx = 2048 }))
+    local c = m.constants
+    check("the delta nets' sizes: 4 taps, 4 heads on 2 of 68 values, a row of q, k and v 544", c.d_taps == 4
+        and c.d_heads == 4 and c.d_kheads == 2 and c.d_size == 68 and c.d_inner == 272 and c.d_width == 544)
+    check("RoPE on the file's 16 values of a head of 64", c.n_rot == 16 and c.hd == 64)
+    local function kinds(model)
+        local t = {}
+        for i = 0, model.c.n_layer - 1 do t[#t + 1] = model.L[i].delta and "delta" or "attention" end
+        return table.concat(t, " ")
+    end
+    check("full_attention_interval 2: every second layer is attention", kinds(m) == "delta attention delta", kinds(m))
+    -- (other layers than D's: every weight F32, as D's types go with its own layers)
+    local function delta(t) return { delta = variant(D_OPTS.delta, t), types = {} } end
+    local five = delta({ interval = false }); five.n_layer = 5
+    local m4 = assert(opened("interval", five))
+    check("no interval in the file: 4, llama.cpp's default", kinds(m4) == "delta delta delta attention delta", kinds(m4))
+    -- (the list in the file outranks the interval, as in llama.cpp, which reads true and false and writes 1 and 0)
+    local listed = delta({ layers = { false, true, true } })
+    local ml = assert(opened("layers", listed))
+    check("attention.recurrent_layers says which, over the interval", kinds(ml) == "attention delta delta", kinds(ml))
+    listed.kv_set = { ["qwen35.attention.recurrent_layers"] = { "qwen35.attention.recurrent_layers", "array", "u32", { 0, 1, 1 } } }
+    ml = assert(opened("layers_u32", listed))
+    check("… as 1 and 0 too", kinds(ml) == "attention delta delta", kinds(ml))
+
+    local seen = {}
+    m.trace = function(stage, layer, _, rows, width, head)
+        if layer and layer < 2 and (head or 0) == 0 then
+            seen[layer] = (seen[layer] or "") .. stage .. ":" .. (head and "" or rows .. "x") .. width .. " "
+        end
+    end
+    m:prompt({ 1, 2 })
+    check("a delta net's layer has states and no cache, an attention's a cache and no state", m.states[0] ~= nil
+        and m.held[2] ~= nil and m.kc[0] == nil and m.vc[2] == nil and m.kc[1] ~= nil and m.states[1] == nil)
+    local ffn = "ffn_inp:2x32 ffn_norm:2x32 ffn_gate:2x48 ffn_up:2x48 ffn_swiglu:2x48 ffn_out:2x32 l_out:2x32 "
+    check("the trace: a delta net's stages in order, each its width", seen[0] == "attn_norm:2x32 linear_attn_qkv_mixed:2x544 "
+        .. "z:2x272 alpha:2x4 beta:2x4 conv_output_silu:2x544 attn_output:2x272 final_output:2x272 linear_attn_out:2x32 "
+        .. ffn, seen[0])
+    check("the trace: the attention's, with its norms and its gate", seen[1] == "attn_norm:2x32 Qcur:2x128 Kcur:2x64 "
+        .. "Vcur:2x64 Qcur_normed:2x128 Kcur_normed:2x64 Qcur_rope:2x128 Kcur_rope:2x64 kq:1 kq_soft_max:1 kq:2 "
+        .. "kq_soft_max:2 kqv_out:2x128 attn_gated:2x128 attn_out:2x32 " .. ffn, seen[1])
+end)
+
+-- A delta net's state has moved on by the time a prompt is cut, and can't go back (Model:prompt): the model is then
+-- where it was before its first token, and says so by its position
+section("D: a reset, and a prompt cut short, start from nothing", function()
+    for _, k in ipairs({ K, N }) do
+        local fresh = assert(open_model(D_path, { kernels = k }))
+        local want = {}
+        for i, t in ipairs(A_TOKENS) do want[i] = bits_of(fresh:step(t), 19) end
+        local m = assert(open_model(D_path, { kernels = k }))
+        local function as_fresh()
+            for i, t in ipairs(A_TOKENS) do if not same_bits(want[i], bits_of(m:step(t), 19)) then return false, i end end
+            return true
+        end
+        m:reset()
+        check(k.name .. ": a reset before the first token is no error", m.pos == 0)
+        m:prompt({ 9, 8, 7, 6, 5 })
+        m:reset()
+        check(k.name .. ": after a reset, a new model's bits at every step", as_fresh())
+        H.with(llama, "UBATCH", 3, function()   -- (five tokens: two chunks of three layers)
+            local bad = {}
+            for at = 1, 6 do
+                m:reset(); m:prompt({ 1, 2 })
+                local n = 0
+                local r = m:prompt({ 11, 12, 13, 14, 15 }, { cut = function() n = n + 1; return n == at end })
+                if r ~= nil or m.pos ~= 0 or n ~= at or not as_fresh() then bad[#bad + 1] = at end
+            end
+            check(k.name .. ": cut at any layer of any chunk: no logits, position 0, and a new model's bits", #bad == 0,
+                table.concat(bad, ", "))
+        end)
+        m:reset(); m:step(3)
+        local ok = pcall(m.prompt, m, { 1, 99 })
+        check(k.name .. ": a prompt that is refused moves nothing", not ok and m.pos == 1
+            and same_bits(want[2], bits_of(m:step(A_TOKENS[2]), 19)))
+    end
+end)
+
+section("D: what a Qwen3.5's file must say, or it is refused by name", function()
+    local function set(key, kind, ...) return { kv_set = { ["qwen35." .. key] = { "qwen35." .. key, kind, ... } } } end
+    local function without(key) return { drop = { "qwen35." .. key } } end
+    local function tensor_of(name, dims, type_id, data)
+        return { drop = { name }, tensors_extra = { { name = name, dims = dims, type = type_id, data = data } } }
+    end
+    local taps, nan = ffi.new("float[?]", 4 * 544, 1), ffi.new("uint32_t[1]", 0xffd00001)
+    ffi.copy(taps + 2175, nan, 4)   -- (the last value: a NaN LuaJIT would read as a table)
+    local layers = "qwen35.attention.recurrent_layers"
+    -- several keys at once: { key, kind, value … } each
+    local function sizes(list)
+        local t = {}
+        for _, e in ipairs(list) do t["qwen35." .. e[1]] = { "qwen35." .. e[1], unpack(e, 2) } end
+        return { kv_set = t }
+    end
+    local function rope_of(hd, each)
+        return sizes({ { "attention.key_length", "u32", hd }, { "attention.value_length", "u32", hd },
+            { "rope.dimension_count", "u32", hd }, { "rope.dimension_sections", "array", "u32", { each, each, each, 0 } } })
+    end
+    local function state_of(size)   -- (4 heads)
+        return sizes({ { "ssm.state_size", "u32", size }, { "ssm.inner_size", "u32", 4 * size } })
+    end
+    local no_list = "rope.dimension_sections is not a list of 4 whole numbers from 0 up"
+    local began = os.clock()
+    for i, case in ipairs({
+        { "no sections", without("rope.dimension_sections"), no_list },
+        { "three sections", set("rope.dimension_sections", "array", "i32", { 3, 3, 2 }), no_list },
+        { "five sections", set("rope.dimension_sections", "array", "i32", { 3, 3, 2, 0, 0 }), no_list },
+        { "sections that are texts", set("rope.dimension_sections", "array", "string", { "3", "3", "2", "0" }), no_list },
+        { "sections that are no whole numbers", set("rope.dimension_sections", "array", "f32", { 3, 3.5, 2, 0 }), no_list },
+        { "a section below 0", set("rope.dimension_sections", "array", "i32", { 3, 3, 2, -1 }), no_list },
+        { "a section that is a NaN", set("rope.dimension_sections", "array", "f32", { 3, 3, 0 / 0, 0 }), no_list },
+        { "a pair no section has room for", set("rope.dimension_sections", "array", "i32", { 3, 2, 2, 0 }),
+            "(3, 2, 2, 0) have no room for pair 7 of 8" },
+        { "… in the first section", set("rope.dimension_sections", "array", "i32", { 2, 3, 2, 0 }), "room for pair 6 of 8" },
+        { "… in the third", set("rope.dimension_sections", "array", "i32", { 3, 3, 1, 0 }), "room for pair 5 of 8" },
+        -- (heads of four thousand million values: a walk over their pairs takes minutes)
+        { "heads beyond any file", rope_of(4294967294, 4294967295), "MB of working memory" },
+        { "… with a pair out of a billion left without room", rope_of(4294967294, 715827882),
+            "room for pair 2147483646 of 2147483647" },
+        -- (a file without attention has no weight that shows the size of its heads)
+        { "… when no layer is attention", (function()
+            local t = rope_of(2 ^ 20, 2 ^ 20)
+            t.kv_set["qwen35.full_attention_interval"] = { "qwen35.full_attention_interval", "u32", 4 }
+            return t
+        end)(), "MB of working memory" },
+        -- (the weights grow with the state's size, the state with its square)
+        { "a state beyond any model's", state_of(4096), "MB of working memory" },
+        { "RoPE on an odd count", set("rope.dimension_count", "u32", 15), "15 is odd or more than the head size 64" },
+        { "RoPE past the head", set("rope.dimension_count", "u32", 66), "66 is odd or more than the head size 64" },
+        { "layers that predict further tokens", { kv_extra = { { "qwen35.nextn_predict_layers", "u32", 1 } } },
+            "nextn_predict_layers > 0" },
+        { "no taps", without("ssm.conv_kernel"), "ssm.conv_kernel is missing" },
+        { "one tap", set("ssm.conv_kernel", "u32", 1), "ssm.conv_kernel is 1, less than 2" },
+        { "no state size", without("ssm.state_size"), "ssm.state_size is missing" },
+        { "heads that don't share q and k evenly", set("ssm.group_count", "u32", 3), "not a multiple of ssm.group_count" },
+        { "another inner size", set("ssm.inner_size", "u32", 256), "ssm.inner_size 256 is not time_step_rank × state_size (272)" },
+        { "an interval of 0", set("full_attention_interval", "u32", 0), "full_attention_interval is 0, less than 1" },
+        { "a list of too few layers", { kv_extra = { { layers, "array", "bool", { true, false } } } },
+            "not a yes or no for each of 3 layers" },
+        { "a list of too many", { kv_extra = { { layers, "array", "bool", { true, false, true, true } } } },
+            "not a yes or no for each of 3 layers" },
+        { "a list of something else", { kv_extra = { { layers, "array", "u32", { 1, 0, 2 } } } },
+            "not a yes or no for each of 3 layers" },
+        { "one value for every layer", { kv_extra = { { layers, "bool", true } } }, "not a yes or no for each of 3 layers" },
+        { "no norm of q", { drop = { "blk.1.attn_q_norm.weight" } }, "blk.1.attn_q_norm.weight" },
+        { "a convolution in halves", tensor_of("blk.0.ssm_conv1d.weight", { 4, 544 }, 1, ("\0"):rep(2 * 4 * 544)),
+            "a convolution's weights must be F32" },
+        { "a convolution the other way round", tensor_of("blk.0.ssm_conv1d.weight", { 544, 4 }, 0, ("\0"):rep(4 * 4 * 544)),
+            "blk.0.ssm_conv1d.weight is 544x4, the model's metadata says 4x544" },
+        { "a convolution holding a NaN", tensor_of("blk.2.ssm_conv1d.weight", { 4, 544 }, 0, ffi.string(taps, 4 * 4 * 544)),
+            "blk.2.ssm_conv1d.weight" },
+        { "a tensor of the other kind of layer", { tensors_extra = { { name = "blk.0.attn_k.weight", dims = { 32, 64 },
+            type = 0, data = ("\0"):rep(4 * 32 * 64) } } }, "blk.0.attn_k.weight is a tensor this graph does not compute" },
+    }) do
+        local m, why = open_model((write_model("qwen_refused_" .. i, variant(D_OPTS, case[2]))), { kernels = K })
+        check(case[1] .. " is refused, by name", m == nil and tostring(why):find(case[3], 1, true)
+            and tostring(why):find("qwen35: ", 1, true), tostring(why))
+    end
+    check("each of them at once, whatever size it claims", os.clock() - began < 20, os.clock() - began)
+end)
+
 section("another family: its own keys, and its description's names", function()
-    llama.FAMILIES.toy = { ffn_norm = "post_attention_norm" }
+    llama.FAMILIES.toy = { ffn_norm = "post_attention_norm", rope = "norm" }
     local o = variant(A_OPTS, { arch = "toy", ffn_norm = "post_attention_norm" })
     local path, ref = write_model("toy", o)
     local m, why = open_model(path, { kernels = K, kv = "f32" })
@@ -1153,6 +1470,13 @@ section("another family: its own keys, and its description's names", function()
     m, why = open_model((write_model("toy_names", o)), { kernels = K })
     check("a file without the tensor its description names is refused", m == nil
         and tostring(why):find("blk.0.post_attention_norm.weight", 1, true), why)
+    -- a description that is wrong is luamemo's own fault, no file's: an error, never a model that turns its heads wrongly
+    for _, kind in ipairs({ "neox", false }) do
+        llama.FAMILIES.toy.rope = kind or nil
+        local ok, err = pcall(open_model, path, { kernels = K })
+        check(("RoPE %s: no such kind, an error"):format(tostring(kind or nil)), not ok
+            and tostring(err):find("names no kind of RoPE for toy", 1, true), err)
+    end
     llama.FAMILIES.toy = nil
 end)
 

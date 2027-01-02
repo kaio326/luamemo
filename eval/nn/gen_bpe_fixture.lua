@@ -9,9 +9,10 @@
 --                                   but a few (so some bytes have no token), special tokens of every type (control,
 --                                   user-defined, unknown, unused; one a prefix of another), an empty token, a merge
 --                                   listed twice, a merge with no space, merges whose result is not a token
---   eval/fixtures/bpe/expected.txt  one line per text: SHA-256 (first 16 hex digits) of llama.cpp's ids with
---                                   add_special and parse_special off, of its ids with both on, and of its
---                                   pre-tokenizer pieces (byte-encoded), as llama_ref and unicode_check print them
+--   eval/fixtures/bpe/expected*.txt one file per pre-tokenizer (bpe_corpus.PRE), on the same vocabulary, one line per
+--                                   text: SHA-256 (first 16 hex digits) of llama.cpp's ids with add_special and
+--                                   parse_special off, of its ids with both on, and of its pre-tokenizer pieces
+--                                   (byte-encoded), as llama_ref and unicode_check print them
 --
 -- The two tools are dev builds over libllama: llama_ref is eval/nn/llama_ref.c (eval/nn/llama_ref.sh builds it);
 -- unicode_check is kept outside the repository with the other engine references
@@ -51,7 +52,7 @@ local texts = corpus.texts(REPO)
 -- byte-encoded pieces (the pre-tokenizer's) with their counts
 local words = {}
 for _, t in ipairs(texts) do
-    for _, p in ipairs(bpe._pre("smollm", t)) do
+    for _, p in ipairs(bpe._pieces("smollm", t)) do
         if #p <= 64 then
             local w = words[p]
             if not w then
@@ -123,22 +124,28 @@ local vocab = {
 }
 
 -- ── llama.cpp's answers ─────────────────────────────────────────────────────────────────────────────────────────
-local tmp = pins.tmpdir()
-pins.write(tmp .. "/vocab.gguf", W.bytes(corpus.vocab_gguf(vocab)))     -- (the test writes the same file)
-pins.write(tmp .. "/texts.bin", table.concat(texts, "\0"))
-local tokenize = q(args["--llama-ref"]) .. " tokenize " .. q(tmp .. "/vocab.gguf") .. " " .. q(tmp .. "/texts.bin")
-local ids0 = pins.lines_of(tokenize .. " --add 0 --special 0")
-local ids1 = pins.lines_of(tokenize .. " --add 1 --special 1")
-local pieces = pins.lines_of(q(args["--unicode-check"]) .. " split smollm " .. q(tmp .. "/texts.bin"))
-os.execute("rm -rf " .. q(tmp))
-for _, l in ipairs({ ids0, ids1, pieces }) do
-    if #l ~= #texts then pins.fail(("%d answers for %d texts"):format(#l, #texts)) end
+local files = {}
+for _, pre in ipairs(corpus.PRE) do
+    local asked = corpus.pre_texts(REPO, pre)
+    vocab.pre = pre.name                                                    -- (the test writes the same file)
+    local tmp = pins.tmpdir()
+    pins.write(tmp .. "/vocab.gguf", W.bytes(corpus.vocab_gguf(vocab)))
+    pins.write(tmp .. "/texts.bin", table.concat(asked, "\0"))
+    local tokenize = q(args["--llama-ref"]) .. " tokenize " .. q(tmp .. "/vocab.gguf") .. " " .. q(tmp .. "/texts.bin")
+    local ids0 = pins.lines_of(tokenize .. " --add 0 --special 0")
+    local ids1 = pins.lines_of(tokenize .. " --add 1 --special 1")
+    local pieces = pins.lines_of(q(args["--unicode-check"]) .. " split " .. pre.name .. " " .. q(tmp .. "/texts.bin"))
+    os.execute("rm -rf " .. q(tmp))
+    for _, l in ipairs({ ids0, ids1, pieces }) do
+        if #l ~= #asked then pins.fail(("%s: %d answers for %d texts"):format(pre.name, #l, #asked)) end
+    end
+    local h = pins.h16
+    local exp = { ("# %d texts: sha256[:16] of llama.cpp's ids (add 0, special 0), ids (add 1, special 1), "
+                   .. "pre-tokenizer pieces (hex, space-separated)"):format(#asked) }
+    for i = 1, #asked do exp[#exp + 1] = h(ids0[i]) .. " " .. h(ids1[i]) .. " " .. h(pieces[i]) end
+    files[FIXDIR .. "/" .. pre.file] = table.concat(exp, "\n") .. "\n"
+    print(("%s: %d texts"):format(pre.name, #asked))
 end
-
-local h = pins.h16
-local exp = { ("# %d texts: sha256[:16] of llama.cpp's ids (add 0, special 0), ids (add 1, special 1), "
-               .. "pre-tokenizer pieces (hex, space-separated)"):format(#texts) }
-for i = 1, #texts do exp[#exp + 1] = h(ids0[i]) .. " " .. h(ids1[i]) .. " " .. h(pieces[i]) end
 -- (vocab.json: a line for each part, so a diff says what changed)
 local vocab_json = table.concat({
     "{",
@@ -151,8 +158,6 @@ local vocab_json = table.concat({
     "}",
 }, "\n") .. "\n"
 assert(json.decode(vocab_json).tokens[#tokens] == tokens[#tokens], "vocab.json does not read back")
-print(("%d texts, %d tokens, %d merges"):format(#texts, #tokens, #file_merges))
-os.exit(pins.save({
-    [FIXDIR .. "/vocab.json"] = vocab_json,
-    [FIXDIR .. "/expected.txt"] = table.concat(exp, "\n") .. "\n",
-}, args))
+print(("%d tokens, %d merges"):format(#tokens, #file_merges))
+files[FIXDIR .. "/vocab.json"] = vocab_json
+os.exit(pins.save(files, args))

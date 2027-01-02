@@ -60,7 +60,7 @@ function M.load(g, opts)
     local L = tensor.loader(g, "bert")
     local c, need = L.c, L.need
     need("n_embd", "embedding_length", nil, true, 1)
-    need("n_layer", "block_count", nil, true, 1)
+    L.layers()
     need("n_ff", "feed_forward_length", nil, true, 1)
     need("n_head", "attention.head_count", nil, true, 1)
     need("n_ctx_train", "context_length", nil, true, 1)
@@ -80,6 +80,19 @@ function M.load(g, opts)
     if c.n_head_kv ~= c.n_head then return nil, "bert: head_count_kv other than head_count is not computed" end
     c.hd = c.n_embd / c.n_head
     c.kq_scale = f32(1 / f32(sqrt(c.hd)))   -- llama.cpp: 1.0f/sqrtf(float(n_embd_head))
+
+    -- the working buffers, for a text of n_ctx_train tokens: the values a row takes in each, the input converted to an
+    -- input type (xq: never more than 4 bytes a value, kernels.VEC), V in its blocks (kernels.store_v) and the
+    -- attention's scratch, a slot for each thread, for npad positions at most
+    local n, widest = c.n_ctx_train, max(c.n_embd, c.n_ff)
+    local npad_max = ceil(n / M.KV_PAD) * M.KV_PAD
+    local _, vbytes = kernels.kv_bytes("f32", npad_max, c.n_head, c.hd)
+    local widths = { U = c.n_ff }
+    for _, name in ipairs({ "X", "H", "Q", "K", "V", "A", "cols" }) do widths[name] = c.n_embd end
+    local row = widest
+    for _, w in pairs(widths) do row = row + w end
+    local scratch = kernels.attn_scratch(npad_max, c.hd)
+    L.room(4 * (n * row + scratch) + vbytes)
 
     local vocab = L.rows("token_embd.weight")
     local n_types = L.rows("token_types.weight", true)   -- (optional: without it, no type row is added)
@@ -105,6 +118,7 @@ function M.load(g, opts)
             dn = MW(p .. "ffn_down.weight", ff, d), db = V(p .. "ffn_down.bias", d, true),
             n2w = V(p .. "layer_output_norm.weight", d), n2b = V(p .. "layer_output_norm.bias", d),
         }
+        if L.err then return nil, L.err end
     end
     L.all_read()
     local k = L.kernels(opts)
@@ -112,22 +126,12 @@ function M.load(g, opts)
     m.k = k
     if m.types then m.trow = tensor.floats(d); tensor.row(k, m.types, 0, m.trow) end   -- token type 0 ("sentence A")
 
-    -- working buffers for n_ctx rows (luamemo.nn.tensor: native memory)
-    local n = c.n_ctx_train
-    m.X, m.H, m.Q, m.K, m.V = tensor.floats(n * d), tensor.floats(n * d), tensor.floats(n * d), tensor.floats(n * d),
-        tensor.floats(n * d)
-    m.A, m.U = tensor.floats(n * d), tensor.floats(n * ff)
-    -- attention (kernels.attention): the rows' K as they are (position by position, every head: the cache layout),
-    -- V in its blocks (kernels.store_v), for npad positions at most; the scratch, a slot for each thread
-    m.ctx = ceil(n / M.KV_PAD) * M.KV_PAD
-    local _, vbytes = kernels.kv_bytes("f32", m.ctx, c.n_head, c.hd)
-    m.Vc = tensor.mapped(vbytes)
-    m.S = tensor.floats(kernels.attn_scratch(m.ctx, c.hd))
-    m.row = tensor.floats(d)
-    m.cols, m.mean = tensor.floats(n * d), tensor.floats(n)
-    m.out = tensor.floats(d)
-    -- rows converted to an input type: never more than 4 bytes a value (kernels.VEC)
-    m.xq = tensor.bytes(4 * n * max(d, ff))
+    -- the working buffers, in native memory (luamemo.nn.tensor). Attention (kernels.attention) reads the rows' K as they
+    -- are (position by position, every head: the cache layout); S is its scratch
+    for name, w in pairs(widths) do m[name] = tensor.floats(n * w) end
+    m.xq, m.Vc, m.ctx = tensor.bytes(4 * n * widest), tensor.mapped(vbytes), npad_max
+    m.S = tensor.floats(scratch)
+    m.row, m.mean, m.out = tensor.floats(d), tensor.floats(n), tensor.floats(d)
     return m
 end
 

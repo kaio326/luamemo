@@ -32,6 +32,11 @@
  *   layer norm   nn_layer_norm against a ggml graph of ggml_norm, ggml_mul (weight), ggml_add (bias) on random rows.
  *   gelu         nn_gelu against a ggml graph of ggml_gelu: every half in (−10, 10) as a float, and random floats
  *                (the table's rounding of the input included).
+ *   rope         nn_rope_cache and nn_rope against ggml_rope_ext (NORM, NEOX) and ggml_rope_multi (IMROPE with a text's
+ *                positions), whole heads and the first part of them.
+ *   silu, gate   nn_silu and nn_gate against ggml_silu and ggml_mul by ggml_sigmoid.
+ *   delta net    nn_conv against ggml_ssm_conv; nn_delta_gates and nn_delta against Qwen3.5's graph around
+ *                ggml_gated_delta_net (the gates, the norm of q and k), outputs and state, a prompt cut in two.
  *   batch        a ggml graph's MUL_MAT of 2–31 input rows (some of 120–169, past nnkern's run of 128):
  *                nn_linear_f32x16 / f16x16 / bf16x16 (llamafile's tinyBLAS; d_out not a multiple of 4: the plain
  *                rows), Q8_0 / Q5_0 / IQ4_NL / Q4_0 (tinyBLAS_Q0: the plain rows; nnkern's row tiles below 16 rows,
@@ -871,6 +876,156 @@ static void check_bert_ops(void) {
     report("gelu (values)", ng, dg);
 }
 
+/* nn_rope_cache + nn_rope against ggml's own rope: NORM and NEOX through ggml_rope_ext, and IMROPE through
+ * ggml_rope_multi as Qwen3.5's text gets it (the same position in the first three of its four parts, sections that
+ * between them cover every pair); the whole head and a part of it, 1–3 threads */
+static void check_rope(void) {
+    static const int DIMS[][2] = { { 256, 64 }, { 64, 64 }, { 64, 16 }, { 32, 8 }, { 48, 20 }, { 16, 4 }, { 256, 256 },
+                                   { 36, 36 }, { 30, 30 }, { 40, 14 }, { 4, 2 } };
+    static const char *NAMES[] = { "rope NORM (values)", "rope NEOX (values)", "rope IMROPE (values)" };
+    for (int kind = 0; kind < 3; kind++) {
+        long long nv = 0, dv = 0;
+        for (size_t z = 0; z < sizeof DIMS / sizeof DIMS[0]; z++)
+            for (int it = 0; it < 12; it++) {
+                const int hd = DIMS[z][0], nd = DIMS[z][1], heads = 1 + it % 5, rows = it % 3 ? 1 + (int)(rnd() % 90) : 1;
+                const int base = (int)(rnd() % 30000), all = rows * heads * hd, parts = kind == 2 ? 4 : 1;
+                const float freq = it % 2 ? 1e7f : 1e4f;
+                struct ggml_context *c = op_ctx((size_t)all * 4 * 3 + 1024 * 1024);
+                struct ggml_tensor *x = ggml_new_tensor_3d(c, GGML_TYPE_F32, hd, heads, rows);
+                struct ggml_tensor *p = ggml_new_tensor_1d(c, GGML_TYPE_I32, rows * parts);
+                for (int i = 0; i < rows * parts; i++) ((int32_t *)p->data)[i] = i < 3 * rows ? base + i % rows : 0;
+                float *mine = malloc((size_t)all * 4), *cache = malloc((size_t)rows * nd * 4);
+                for (int i = 0; i < all; i++) ((float *)x->data)[i] = normal();
+                memcpy(mine, x->data, (size_t)all * 4);
+                /* (pair i belongs to section i % 3 while that has room: these sizes leave no pair outside) */
+                int sec[4] = { (nd / 2 + 2) / 3, (nd / 2 + 1) / 3, nd / 2 / 3, 0 };
+                struct ggml_tensor *y = compute(c, kind == 2
+                    ? ggml_rope_multi(c, x, p, NULL, nd, sec, GGML_ROPE_TYPE_IMROPE, 4096, freq, 1, 0, 1, 32, 1)
+                    : ggml_rope_ext(c, x, p, NULL, nd, kind ? GGML_ROPE_TYPE_NEOX : GGML_ROPE_TYPE_NORMAL, 4096, freq,
+                                    1, 0, 1, 32, 1));
+                nn_threads(1 + it % 3);
+                nn_rope_cache(base, rows, freq, nd, cache);
+                nn_rope(mine, rows, heads, hd, nd, kind != 0, cache);
+                for (int i = 0; i < all; i++) { dv += f2u(mine[i]) != f2u(((float *)y->data)[i]); nv++; }
+                free(mine); free(cache);
+                ggml_free(c);
+            }
+        nn_threads(1);
+        report(NAMES[kind], nv, dv);
+    }
+}
+
+/* nn_silu and nn_gate against ggml_silu and ggml_mul(x, ggml_sigmoid(g)) */
+static void check_gates(void) {
+    long long ns = 0, ds = 0, dg = 0;
+    for (int it = 0; it < 300; it++) {
+        const int n = it < 70 ? 1 + it : 1 + (int)(rnd() % 3000), rows = 1 + it % 4, all = n * rows;
+        struct ggml_context *c = op_ctx((size_t)all * 4 * 6 + 1024 * 1024);
+        struct ggml_tensor *x = ggml_new_tensor_2d(c, GGML_TYPE_F32, n, rows), *g = ggml_dup_tensor(c, x);
+        float *xf = (float *)x->data, *gf = (float *)g->data, *mine = malloc((size_t)all * 4);
+        for (int i = 0; i < all; i++) { xf[i] = normal() * (float)(1 + it % 40); gf[i] = normal() * (float)(1 + it % 40); }
+        if (it % 10 == 0) { xf[0] = INFINITY; gf[all - 1] = -INFINITY; xf[all / 2] = -200.0f; gf[all / 2] = 200.0f; }
+        nn_threads(1 + it % 3);
+        nn_silu(xf, rows, n, mine);
+        const float *y = (const float *)compute(c, ggml_silu(c, x))->data;
+        for (int i = 0; i < all; i++) { ds += !same_f32(mine[i], y[i]); ns++; }
+        y = (const float *)compute(c, ggml_mul(c, x, ggml_sigmoid(c, g)))->data;
+        memcpy(mine, xf, (size_t)all * 4);
+        nn_gate(mine, gf, all);
+        for (int i = 0; i < all; i++) dg += !same_f32(mine[i], y[i]);
+        free(mine);
+        ggml_free(c);
+    }
+    nn_threads(1);
+    report("silu (values)", ns, ds);
+    report("sigmoid gate (values)", ns, dg);
+}
+
+/* nn_conv against ggml_ssm_conv, 1–9 taps (the models have 4) */
+static void check_conv(void) {
+    long long nv = 0, dv = 0;
+    for (int it = 0; it < 300; it++) {
+        const int taps = it % 3 ? 1 + it % 9 : 4, width = 1 + (int)(rnd() % 700), rows = 1 + (int)(rnd() % 50);
+        const int in = taps - 1 + rows;
+        struct ggml_context *c = op_ctx((size_t)4 * width * (in + taps + rows) + 1024 * 1024);
+        struct ggml_tensor *s = ggml_new_tensor_3d(c, GGML_TYPE_F32, in, width, 1);
+        struct ggml_tensor *w = ggml_new_tensor_2d(c, GGML_TYPE_F32, taps, width);
+        float *sm = malloc((size_t)4 * in * width), *wm = malloc((size_t)4 * taps * width);
+        float *mine = malloc((size_t)4 * rows * width);
+        for (int ch = 0; ch < width; ch++) {   /* (ggml's has a channel's values side by side, ours a row's) */
+            for (int r = 0; r < in; r++) sm[r * width + ch] = ((float *)s->data)[ch * in + r] = normal();
+            for (int j = 0; j < taps; j++) wm[j * width + ch] = ((float *)w->data)[ch * taps + j] = normal();
+        }
+        const float *y = (const float *)compute(c, ggml_ssm_conv(c, s, w))->data;
+        nn_threads(1 + it % 3);
+        nn_conv(sm, rows, width, wm, taps, mine);
+        for (int i = 0; i < rows * width; i++) { dv += f2u(mine[i]) != f2u(y[i]); nv++; }
+        free(sm); free(wm); free(mine);
+        ggml_free(c);
+    }
+    nn_threads(1);
+    report("short convolution (values)", nv, dv);
+}
+
+/* nn_delta_gates + nn_delta against the delta layer's own graph (models/qwen35.cpp from alpha, beta and the convolved
+ * q, k, v on): softplus(alpha + dt) · a, sigmoid(beta), build_gdn_l2_norm of q and k, ggml_gated_delta_net with its
+ * state. Our rows go in two calls, the second on the state the first left: a prompt cut anywhere is the prompt. The
+ * state is compared by value (its zeros' signs are not ggml's: splat16; no output depends on them). Head sizes 128
+ * (the models') and others, with and without a rest past the last 64. */
+static void check_delta(void) {
+    static const int SIZES[] = { 128, 64, 32, 16, 48, 100, 7, 70, 192 };
+    long long no = 0, dout = 0, ns = 0, ds = 0;
+    for (int it = 0; it < 90; it++) {
+        const int n = SIZES[it % 9], kh = 1 + it % 4, heads = kh * (1 + it / 9 % 3), rows = it % 5 ? 1 + (int)(rnd() % 40) : 1;
+        const int width = (2 * kh + heads) * n, state = heads * n * n;
+        const float eps = it % 2 ? 1e-6f : 1e-5f;
+        struct ggml_context *c = op_ctx((size_t)4 * (4 * (size_t)rows * width + 4 * (size_t)state) + 4 * 1024 * 1024);
+        struct ggml_tensor *x = ggml_new_tensor_2d(c, GGML_TYPE_F32, width, rows);
+        struct ggml_tensor *al = ggml_new_tensor_2d(c, GGML_TYPE_F32, heads, rows), *be = ggml_dup_tensor(c, al);
+        struct ggml_tensor *dt = ggml_new_tensor_1d(c, GGML_TYPE_F32, heads), *a = ggml_dup_tensor(c, dt);
+        struct ggml_tensor *s0 = ggml_new_tensor_4d(c, GGML_TYPE_F32, n, n, heads, 1);
+        for (int i = 0; i < rows * width; i++) ((float *)x->data)[i] = normal();
+        /* (an alpha of 100 now and then: 1 + e^100 is past a float, so softplus must take its branch for large values) */
+        for (int i = 0; i < rows * heads; i++) {
+            ((float *)al->data)[i] = i % 7 == 3 ? 100.0f : normal() * 12;
+            ((float *)be->data)[i] = normal() * 3;
+        }
+        for (int i = 0; i < heads; i++) { ((float *)dt->data)[i] = normal(); ((float *)a->data)[i] = -fabsf(normal()) / 8; }
+        for (int i = 0; i < state; i++) ((float *)s0->data)[i] = it % 3 ? normal() : 0.0f;
+        float *xm = malloc((size_t)4 * rows * width), *g = malloc((size_t)4 * rows * heads), *b = malloc((size_t)4 * rows * heads);
+        float *S = malloc((size_t)4 * state), *out = malloc((size_t)4 * rows * heads * n);
+        memcpy(xm, x->data, (size_t)4 * rows * width); memcpy(S, s0->data, (size_t)4 * state);
+        memcpy(g, al->data, (size_t)4 * rows * heads); memcpy(b, be->data, (size_t)4 * rows * heads);
+
+        const size_t f = 4, hb = f * n, rb = f * width;
+        struct ggml_tensor *q = ggml_view_4d(c, x, n, kh, rows, 1, hb, rb, rb * rows, 0);
+        struct ggml_tensor *k = ggml_view_4d(c, x, n, kh, rows, 1, hb, rb, rb * rows, hb * kh);
+        struct ggml_tensor *v = ggml_view_4d(c, x, n, heads, rows, 1, hb, rb, rb * rows, hb * 2 * kh);
+        q = ggml_scale(c, ggml_rms_norm(c, q, eps / (float)n), 1.0f / sqrtf((float)n));
+        k = ggml_scale(c, ggml_rms_norm(c, k, eps / (float)n), 1.0f / sqrtf((float)n));
+        struct ggml_tensor *gt = ggml_reshape_4d(c, ggml_mul(c, ggml_softplus(c, ggml_add(c, al, dt)), a), 1, heads, rows, 1);
+        struct ggml_tensor *bt = ggml_sigmoid(c, ggml_reshape_4d(c, be, 1, heads, rows, 1));
+        const float *y = (const float *)compute(c, ggml_gated_delta_net(c, q, k, v, gt, bt, s0, 1))->data;
+
+        nn_threads(1 + it % 3);
+        nn_delta_gates(g, b, rows, heads, (const float *)dt->data, (const float *)a->data);
+        const int cut = (int)(rnd() % (uint64_t)rows);
+        for (int part = 0; part < 2; part++) {
+            const int r0 = part ? cut : 0, r1 = part ? rows : cut;
+            const struct nn_delta args = { S, xm + (size_t)r0 * width, g + (size_t)r0 * heads, b + (size_t)r0 * heads,
+                                           out + (size_t)r0 * heads * n, r1 - r0, heads, kh, n, eps };
+            if (r1 > r0) nn_delta(&args);
+        }
+        for (int i = 0; i < rows * heads * n; i++) { dout += f2u(out[i]) != f2u(y[i]); no++; }
+        for (int i = 0; i < state; i++) { ds += !(S[i] == y[rows * heads * n + i]); ns++; }
+        free(xm); free(g); free(b); free(S); free(out);
+        ggml_free(c);
+    }
+    nn_threads(1);
+    report("delta net: out (values)", no, dout);
+    report("delta net: state (values)", ns, ds);
+}
+
 int main(int argc, char **argv) {
     int plant = argc > 1 && strcmp(argv[1], "--plant") == 0;
     int fast = argc > 1 && strcmp(argv[1], "--fast") == 0;
@@ -885,6 +1040,10 @@ int main(int argc, char **argv) {
     check_fwht();
     check_attention();
     check_bert_ops();
+    check_rope();
+    check_gates();
+    check_conv();
+    check_delta();
     check_batch();
     printf(failed ? "kern_check: DIFFERENCES\n" : "kern_check: all equal\n");
     return failed;

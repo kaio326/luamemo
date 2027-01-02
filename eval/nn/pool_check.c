@@ -15,7 +15,8 @@
  *      with 1
  *   8. codes.h's kernels (codes and their sums and NaN count, the gates, the matmuls of 2-, 4- and 8-bit weights) and
  *      nn_scale the same way
- *   9. exit with workers alive (returning from main: the destructor joins them)
+ *   9. delta.h's kernels, nn_silu and nn_rope on halves the same way, the delta's state too
+ *  10. exit with workers alive (returning from main: the destructor joins them)
  * All of it as the library ships; where that is the fast path (arm64: nnkern.h's nn_exact) 1 and 7 again on the exact
  * code.
  */
@@ -39,6 +40,8 @@ static void *rbytes(size_t n) {
     for (size_t i = 0; i < n; i++) p[i] = (uint8_t)rnd();
     return p;
 }
+/* a value from -2 to 2 */
+static float small(void) { return (float)((int)(rnd() % 2001) - 1000) / 500.0f; }
 static int failed;
 static void report(const char *what, int ok) { printf("%-4s %s\n", ok ? "ok" : "FAIL", what); if (!ok) failed = 1; }
 static double cpu_s(void) { struct timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -211,7 +214,7 @@ static void check_rows(void) {
     enum { R = 37, W = 768, N = R * W };   /* 28,416 values: above the row runs' threshold (16,384) */
     float *x = malloc(sizeof(float) * N), *y = malloc(sizeof(float) * N), *w = malloc(sizeof(float) * W);
     for (int i = 0; i < N; i++) { x[i] = (float)((int)(rnd() % 24001) - 12000) / 1000.0f; y[i] = (float)(rnd() % 1000) / 7.0f; }
-    for (int i = 0; i < W; i++) w[i] = (float)((int)(rnd() % 2001) - 1000) / 500.0f;
+    for (int i = 0; i < W; i++) w[i] = small();
     float *g1 = malloc(sizeof(float) * N), *g2 = malloc(sizeof(float) * N), *o = malloc(sizeof(float) * N);
     float *ref[4];
     for (int k = 0; k < 4; k++) ref[k] = malloc(sizeof(float) * N);
@@ -259,11 +262,11 @@ static void check_attention(void) {
     float *v = malloc(sizeof(float) * NPOS * W), *Q = malloc(sizeof(float) * NA);
     float *ref = malloc(sizeof(float) * NA), *o = malloc(sizeof(float) * NA);
     void *Kc = malloc(4 * NPAD * W), *Vc = malloc(4 * NPAD * W), *V1 = malloc(4 * NPAD * W);
-    for (int i = 0; i < NA; i++) Q[i] = (float)((int)(rnd() % 2001) - 1000) / 500.0f;
+    for (int i = 0; i < NA; i++) Q[i] = small();
     int differ = 0, runs = 0;
     for (int kind = NN_KV_F32; kind <= NN_KV_Q8_0; kind++) {
         const size_t vb = (size_t)NPAD * W * (kind == NN_KV_F32 ? 4 : 2);
-        for (int i = 0; i < NPOS * W; i++) v[i] = (float)((int)(rnd() % 2001) - 1000) / 500.0f;
+        for (int i = 0; i < NPOS * W; i++) v[i] = small();
         store_k(kind, v, NPOS, W, Kc);
         memset(V1, 0, vb);
         nn_threads(1);
@@ -369,8 +372,57 @@ static void check_codes(void) {
     free(x); free(T); free(m); free(g); free(u); free(q); free(ref); free(W); free(o); free(oref);
 }
 
+/* ── 9 ── */
+static void check_delta(void) {
+    /* (every kernel's work above its threshold for the pool; DELTA: 40 rows, more than one run of them) */
+    enum { R = 40, HEADS = 4, KH = 2, SIZE = 128, W = (2 * KH + HEADS) * SIZE, TAPS = 4, NX = R * W, NS = HEADS * SIZE * SIZE,
+           NO = R * HEADS * SIZE, GR = 400, NG = GR * HEADS, NMAX = NS };
+    float *in = malloc(sizeof(float) * (R + TAPS - 1) * W), *tap = malloc(sizeof(float) * TAPS * W), *cache = malloc(sizeof(float) * R * 64);
+    float *g = malloc(sizeof(float) * NG), *b = malloc(sizeof(float) * NG), *S = malloc(sizeof(float) * NS);
+    float *out[2], *more[2];   /* (one thread's, and what is compared with it) */
+    float dt[HEADS], a[HEADS];
+    for (int i = 0; i < (R + TAPS - 1) * W; i++) in[i] = small();
+    for (int i = 0; i < TAPS * W; i++) tap[i] = small();
+    for (int i = 0; i < NG; i++) { g[i] = small(); b[i] = small(); }
+    for (int i = 0; i < NS; i++) S[i] = small();
+    for (int h = 0; h < HEADS; h++) { dt[h] = small(); a[h] = -0.05f; }
+    for (int t = 0; t < 2; t++) { out[t] = malloc(sizeof(float) * NMAX); more[t] = malloc(sizeof(float) * NMAX); }
+    nn_threads(1);
+    nn_rope_cache(5, R, 10000.0f, 64, cache);
+    static const char *const OPS[] = { "rope, halves", "silu", "gate", "conv", "delta_gates", "delta" };
+    int differ = 0;
+    for (int op = 0; op < 6; op++)
+        for (size_t c = 0; c <= N_COUNTS; c++) {
+            float *o = out[c > 0], *m = more[c > 0];
+            memset(o, 0xff, sizeof(float) * NMAX);   /* (a value no run computed shows) */
+            memset(m, 0xff, sizeof(float) * NMAX);
+            nn_threads(c ? COUNTS[c - 1] : 1);
+            if (op == 0) { memcpy(o, in, sizeof(float) * NX); nn_rope(o, R, W / SIZE, SIZE, 64, 1, cache); }
+            else if (op == 1) nn_silu(in, R, W, o);
+            else if (op == 2) { memcpy(o, in, sizeof(float) * NX); nn_gate(o, in + 7, NX); }
+            else if (op == 3) nn_conv(in, R, W, tap, TAPS, o);
+            else if (op == 4) {
+                memcpy(o, g, sizeof(float) * NG); memcpy(m, b, sizeof(float) * NG);
+                nn_delta_gates(o, m, GR, HEADS, dt, a);
+            } else {
+                float *x = malloc(sizeof(float) * NX);
+                memcpy(x, in, sizeof(float) * NX); memcpy(m, S, sizeof(float) * NS);
+                const struct nn_delta d = { m, x, b, b + R * HEADS, o, R, HEADS, KH, SIZE, 1e-6f };
+                nn_delta(&d);
+                free(x);
+            }
+            if (c && (memcmp(out[0], out[1], sizeof(float) * NMAX) || memcmp(more[0], more[1], sizeof(float) * NMAX))) {
+                differ++;
+                printf("     differs: %s threads %d\n", OPS[op], COUNTS[c - 1]);
+            }
+        }
+    report("delta.h: rope on halves, silu, gate, conv, delta_gates, delta (and its state) the same bytes with " COUNTS_TEXT " threads", differ == 0);
+    for (int t = 0; t < 2; t++) { free(out[t]); free(more[t]); }
+    free(in); free(tap); free(cache); free(g); free(b); free(S);
+}
+
 int main(void) {
-    alarm(600);  /* a hang fails the run (SIGALRM) instead of stalling it */
+    alarm(600); /* a hang fails the run (SIGALRM) instead of stalling it */
     check_same_bits();
     check_many();
     check_two_callers();
@@ -379,6 +431,7 @@ int main(void) {
     check_rows();
     check_attention();
     check_codes();
+    check_delta();
     if (!nn_exact(-1)) {
         printf("     the same two on the exact code:\n");
         nn_exact(1);
@@ -386,7 +439,7 @@ int main(void) {
         check_attention();
         nn_exact(0);
     }
-    /* 9: leave with workers running */
+    /* 10: leave with workers running */
     struct job j = make_job(lin_type("q8_0"), 1, 512, 192);
     free(run_job(&j, 4));
     free_job(&j);

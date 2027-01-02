@@ -114,7 +114,7 @@ value is in the result for the caller to compare.
 ### The engine's arithmetic: `nn/kern_check.sh`, `nn/arch_check.sh`, `nn/pool_check.sh`, `nn/quality_check.lua`
 
 The checks for a change to `nnkern/nnkern.c`, beside the test suite
-(`luajit eval/tests/run.lua --only nn_kernels,nn_codes,nn_llama,nn_bert,nn_gemma4,nn_fixture`). The three scripts build into a temporary
+(`luajit eval/tests/run.lua --only nn_kernels,nn_codes,nn_delta,nn_llama,nn_bert,nn_gemma4,nn_fixture`). The three scripts build into a temporary
 directory with `nnkern/build.sh`'s own flags and exit 1 on any difference. The library computes the same bits on every
 machine with one exception (plan 7.14): on arm64 with the dot product and half-precision arithmetic it starts on a fast
 path that rounds otherwise. There the checks compare both: the exact code (`nn_exact(1)`, in Lua `k.exact(true)`) bit
@@ -122,7 +122,7 @@ for bit, the fast path within limits.
 
 | Script | What it proves | What it needs |
 |---|---|---|
-| `kern_check.sh` | ggml's bits: all 2^32 floats through the half conversions, quantised blocks, dots, matmuls, attention, softmax, SwiGLU, the Hadamard transform, layer norm and GELU. Not RMS norm, RoPE or the residual add: `test_nn_fixture` compares those with llama.cpp, as part of whole models. Nor the kernels over 2-, 4- and 8-bit codes (`nnkern/codes.h`), which ggml does not have: `test_nn_codes` compares them with their definition and the Lua twin | a built llama.cpp with its x86-64 AVX-512 CPU library (`LLAMA_DIR`, default `~/llama.cpp`); not in CI |
+| `kern_check.sh` | ggml's bits: all 2^32 floats through the half conversions, quantised blocks, dots, matmuls, attention, softmax, SwiGLU, the Hadamard transform, layer norm, GELU, RoPE, SiLU, the sigmoid gate and a gated delta net's operations. Not RMS norm or the residual add: `test_nn_fixture` compares those with llama.cpp, as part of whole models. Nor the kernels over 2-, 4- and 8-bit codes (`nnkern/codes.h`), which ggml does not have: `test_nn_codes` compares them with their definition and the Lua twin | a built llama.cpp with its x86-64 AVX-512 CPU library (`LLAMA_DIR`, default `~/llama.cpp`); not in CI |
 | `arch_check.sh` | the same bits from the AVX-512, AVX2 and portable builds and from four arm64 builds (the baseline, with the dot product, and the exact code of the two with a fast path); the fast path's kernels, and no others, differ, each within its tolerance | x86-64 Linux, an aarch64 cross compiler and `qemu-user` (CI job `arch-check`) |
 | `pool_check.sh` | the same bits at any thread count, and a thread pool that survives forks, two callers and exit | a C compiler (the suite runs it) |
 | `quality_check.lua` | on real models, the library as it ships is as good as its exact code: a text's perplexity within 1 %, the same top token at 93 % of the positions or more, embeddings at a cosine of 0.999 or more, the nearest text as near. Exit 4 past a limit; without a fast path every bit must be the same | GGUF files (CI job `speed-arm`, on `speed_models.lua`'s) |

@@ -907,9 +907,10 @@ section("background maintenance backs the database up: checked, rotated, never a
     -- the database seen at another path (moved, renamed, another XDG_DATA_HOME): its record travels with it, its backups
     -- get another name — the floor is a time, so they are measured by when they were taken. (A path whose name sorts
     -- before this one's: compared as names, none of its backups would ever be measured.)
-    -- (each candidate made before its prefix is read: the id hashes the resolved path, and /tmp may be a link)
+    -- (each candidate made before its prefix is read: the id hashes the resolved path, and /tmp may be a link. Most runs
+    -- need a few; a run whose own name sorts very low needs many: N candidates are too few for one run in N + 1)
     local moved
-    for i = 1, 200 do
+    for i = 1, 5000 do
         local p = TMP .. "/moved" .. i .. "/" .. name .. ".db"
         assert(os.execute("mkdir -p " .. util.shell_quote(p:match("^(.*)/"))))
         H.write_file(p, "")

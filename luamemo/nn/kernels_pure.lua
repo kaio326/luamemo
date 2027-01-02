@@ -6,7 +6,7 @@
 -- float operation of the C library is done here in the same order and rounded the same way — float32 rounding emulated
 -- (a sum or product of two floats is exact in a double, or its double rounding is still the float's, so storing it to
 -- a float rounds as C does; a quotient or square root rounded twice, double then float, is still the float one), a
--- fused multiply-add and the libm functions (expf, cosf, sinf, powf, tanhf)
+-- fused multiply-add and the libm functions (expf, logf, cosf, sinf, powf, tanhf)
 -- called through the FFI: the same libm the C library calls. nnkern.c's header has the semantics (ggml's, D17), the
 -- lanes of each dot and the block layouts.
 --
@@ -38,11 +38,12 @@ local POS_NAN, from_bits, rdf, f32 = floats.NAN, floats.from_bits, floats.get, f
 local function bits(v) U.f = v; return tonumber(U.u) end   -- (v a Lua number: safe to store and read back)
 
 -- libm, as the C library calls it (one declaration at a time: one another module made already stops only itself)
-for _, decl in ipairs({ "float fmaf(float, float, float);", "float expf(float);", "float cosf(float);",
-                        "float sinf(float);", "float powf(float, float);", "float tanhf(float);" }) do
+for _, decl in ipairs({ "float fmaf(float, float, float);", "float expf(float);", "float logf(float);",
+                        "float cosf(float);", "float sinf(float);", "float powf(float, float);", "float tanhf(float);" }) do
     pcall(ffi.cdef, decl)
 end
-local fmaf, expf, cosf, sinf, powf, tanhf = ffi.C.fmaf, ffi.C.expf, ffi.C.cosf, ffi.C.sinf, ffi.C.powf, ffi.C.tanhf
+local fmaf, expf, logf, cosf, sinf, powf, tanhf = ffi.C.fmaf, ffi.C.expf, ffi.C.logf, ffi.C.cosf, ffi.C.sinf, ffi.C.powf,
+    ffi.C.tanhf
 
 -- The one NaN the kernels give, as the C library's canon: stored as a float it is 0x7fc00000.
 local function canon(v) if v ~= v then return POS_NAN end return v end
@@ -202,21 +203,21 @@ end
 
 -- ── dots, one input row (at byte xo of x) with one weight row (at byte wo of w), n values ───────────────────────
 -- ggml_vec_dot_f32 (nnkern.c's dot_f32f): 64 lanes over the first n − n % 64 values, reduce64, then the rest in a
--- float, products rounded and added, the last (rest mod 4) fused
-local function dot_f32(x, xo, w, wo, n)
-    local xb, wb = ffi.cast(u32p, x + xo), ffi.cast(u32p, w + wo)
+-- float, products rounded and added, the last (rest mod 4) fused; get(p, i) value i of either
+local function dot64(get, x, w, n)
     local np = n - n % 64
     local acc = 0
     if np > 0 then
         for j = 0, 63 do LANES[j] = 0 end
-        for i = 0, np - 1 do LANES[i % 64] = fmaf(rdf(xb, i), rdf(wb, i), LANES[i % 64]) end
+        for i = 0, np - 1 do LANES[i % 64] = fmaf(get(x, i), get(w, i), LANES[i % 64]) end
         acc = reduce64(LANES)
     end
     local fused = n - (n - np) % 4
-    for i = np, fused - 1 do acc = f32(acc + f32(rdf(xb, i) * rdf(wb, i))) end
-    for i = fused, n - 1 do acc = fmaf(rdf(xb, i), rdf(wb, i), acc) end
+    for i = np, fused - 1 do acc = f32(acc + f32(get(x, i) * get(w, i))) end
+    for i = fused, n - 1 do acc = fmaf(get(x, i), get(w, i), acc) end
     return acc
 end
+local function dot_f32(x, xo, w, wo, n) return dot64(rdf, ffi.cast(u32p, x + xo), ffi.cast(u32p, w + wo), n) end
 
 -- ggml_vec_dot_f16 (nnkern.c's dot_f16h): halves; the rest, float products, added in a double
 local function dot_f16(x, xo, w, wo, n)
@@ -730,13 +731,17 @@ for name, t in pairs(KQ) do
 end
 
 -- ── the graph's other operations (nnkern.c's section of that name), rows each computed as one ──────────────────────
+local function rms_scale(xb, o, n, eps)   -- (n values from value o on)
+    local sum = 0
+    for i = o, o + n - 1 do local v = rdf(xb, i); sum = sum + f32(v * v) end
+    return f32(1 / f32(math.sqrt(f32(f32(sum / n) + f32(eps)))))
+end
+
 function M.nn_rms_norm(x, rows, n, eps, w, out)
     local xb, wb, y = ffi.cast(u32p, x), ffi.cast(u32p, w), ffi.cast(fp, out)
     for r = 0, rows - 1 do
         local o = r * n
-        local sum = 0
-        for i = o, o + n - 1 do local v = rdf(xb, i); sum = sum + f32(v * v) end
-        local scale = f32(1 / f32(math.sqrt(f32(f32(sum / n) + f32(eps)))))
+        local scale = rms_scale(xb, o, n, eps)
         for i = 0, n - 1 do y[o + i] = canon(f32(f32(rdf(xb, o + i) * scale) * rdf(wb, i))) end
     end
 end
@@ -754,17 +759,21 @@ function M.nn_rope_cache(pos, rows, freq_base, n_dims, cache)
     end
 end
 
-function M.nn_rope_norm(x, rows, heads, hd, cache)
+function M.nn_rope(x, rows, heads, hd, n_dims, halves, cache)
     local xf, xb, cb = ffi.cast(fp, x), ffi.cast(u32p, x), ffi.cast(u32p, cache)
+    local np = n_dims / 2
+    local step, apart = 2, 1           -- (pair i: values step·i and step·i + apart)
+    if halves ~= 0 then step, apart = 1, np end
     for r = 0, rows - 1 do
-        local co = r * hd
+        local co = r * n_dims
         for h = 0, heads - 1 do
             local o = (r * heads + h) * hd
-            for i = 0, hd / 2 - 1 do
-                local x0, x1 = rdf(xb, o + 2 * i), rdf(xb, o + 2 * i + 1)
+            for i = 0, np - 1 do
+                local i0 = o + step * i
+                local x0, x1 = rdf(xb, i0), rdf(xb, i0 + apart)
                 local cs, sn = rdf(cb, co + 2 * i), rdf(cb, co + 2 * i + 1)
-                xf[o + 2 * i] = canon(fmaf(x0, cs, -f32(x1 * sn)))
-                xf[o + 2 * i + 1] = canon(fmaf(x0, sn, f32(x1 * cs)))
+                xf[i0] = canon(fmaf(x0, cs, -f32(x1 * sn)))
+                xf[i0 + apart] = canon(fmaf(x0, sn, f32(x1 * cs)))
             end
         end
     end
@@ -811,17 +820,32 @@ end
 
 local function v_silu(x) return f32(x / f32(1 + v_expf(f32(0 - x)))) end
 
+local function sigmoid(v) return f32(1 / f32(1 + expf(-v))) end
+
+-- (value i of a row of n: the vector form up to the last whole sixteen, libm's expf after it)
+local function silu_at(gb, r, n, i)
+    local gv = rdf(gb, r * n + i)
+    if i < n - n % 16 then return v_silu(gv) end
+    return f32(gv / f32(1 + expf(-gv)))
+end
+
 function M.nn_swiglu(g, u, rows, n, out)
     local gb, ub, y = ffi.cast(u32p, g), ffi.cast(u32p, u), ffi.cast(fp, out)
-    local nv = n - n % 16
     for r = 0, rows - 1 do
-        local o = r * n
-        for i = o, o + nv - 1 do y[i] = canon(f32(v_silu(rdf(gb, i)) * rdf(ub, i))) end
-        for i = o + nv, o + n - 1 do
-            local gv = rdf(gb, i)
-            y[i] = canon(f32(f32(gv / f32(1 + expf(-gv))) * rdf(ub, i)))
-        end
+        for i = 0, n - 1 do y[r * n + i] = canon(f32(silu_at(gb, r, n, i) * rdf(ub, r * n + i))) end
     end
+end
+
+function M.nn_silu(x, rows, n, out)
+    local xb, y = ffi.cast(u32p, x), ffi.cast(fp, out)
+    for r = 0, rows - 1 do
+        for i = 0, n - 1 do y[r * n + i] = canon(silu_at(xb, r, n, i)) end
+    end
+end
+
+function M.nn_gate(x, g, n)
+    local xf, xb, gb = ffi.cast(fp, x), ffi.cast(u32p, x), ffi.cast(u32p, g)
+    for i = 0, n - 1 do xf[i] = canon(f32(rdf(xb, i) * sigmoid(rdf(gb, i)))) end
 end
 
 function M.nn_softmax(s, n, npad, scale)
@@ -1017,6 +1041,70 @@ function M.nn_store_v(kv, x, rows, width, Vc, pos)
         for c = 0, width - 1 do
             local b = xb[r * width + c]
             o[v_index(width, c, pos + r)] = f16 and M.bits_to_f16(b) or b
+        end
+    end
+end
+
+-- ── a gated delta net (nnkern/delta.h, plan 20.2) ─────────────────────────────────────────────────────────────────
+function M.nn_conv(x, rows, width, w, taps, out)
+    local xb, wb, y = ffi.cast(u32p, x), ffi.cast(u32p, w), ffi.cast(fp, out)
+    local fused = taps - taps % 4
+    for r = 0, rows - 1 do
+        for c = 0, width - 1 do
+            local acc = 0
+            for j = 0, fused - 1 do acc = f32(acc + f32(rdf(xb, (r + j) * width + c) * rdf(wb, j * width + c))) end
+            for j = fused, taps - 1 do acc = fmaf(rdf(xb, (r + j) * width + c), rdf(wb, j * width + c), acc) end
+            y[r * width + c] = canon(acc)
+        end
+    end
+end
+
+function M.nn_delta_gates(g, b, rows, heads, dt, a)
+    local gf, gb, bf, bb = ffi.cast(fp, g), ffi.cast(u32p, g), ffi.cast(fp, b), ffi.cast(u32p, b)
+    local db, ab = ffi.cast(u32p, dt), ffi.cast(u32p, a)
+    for i = 0, rows * heads - 1 do
+        local h = i % heads
+        local v = f32(rdf(gb, i) + rdf(db, h))
+        if not (v > 20) then v = logf(f32(1 + expf(v))) end
+        gf[i] = canon(expf(f32(v * rdf(ab, h))))
+        bf[i] = canon(sigmoid(rdf(bb, i)))
+    end
+end
+
+local function value_of(t, i) return t[i] end
+function M.nn_delta(d)  -- (nnkern.h's struct nn_delta)
+    local heads, kheads, n = d.heads, d.kheads, d.n
+    local width = (2 * kheads + heads) * n
+    local Sf, Sb, xf, xb = ffi.cast(fp, d.S), ffi.cast(u32p, d.S), ffi.cast(fp, d.x), ffi.cast(u32p, d.x)
+    local gb, bb = ffi.cast(u32p, d.g), ffi.cast(u32p, d.b)
+    local root = f32(1 / f32(math.sqrt(n)))
+    -- every token's q and k at length 1, in x and here: QK[token][head], the k after the q
+    local QK, eps = {}, f32(d.eps / n)
+    for t = 0, d.rows - 1 do
+        QK[t] = {}
+        for h = 0, 2 * kheads - 1 do
+            local o, v = t * width + h * n, {}
+            local s = rms_scale(xb, o, n, eps)
+            for i = 0, n - 1 do v[i] = canon(f32(f32(rdf(xb, o + i) * s) * root)) end
+            for i = 0, n - 1 do xf[o + i] = v[i] end
+            QK[t][h] = v
+        end
+    end
+    local m = {}   -- (a row of S, every token's four steps on it)
+    for h = 0, heads - 1 do
+        for j = 0, n - 1 do
+            local so = (h * n + j) * n
+            for i = 0, n - 1 do m[i] = rdf(Sb, so + i) end
+            for t = 0, d.rows - 1 do
+                local q, k = QK[t][h % kheads], QK[t][kheads + h % kheads]
+                local g, b = rdf(gb, t * heads + h), rdf(bb, t * heads + h)
+                for i = 0, n - 1 do m[i] = f32(m[i] * g) end
+                local v = rdf(xb, t * width + (2 * kheads + h) * n + j)
+                local c = 0 + f32(f32(v - dot64(value_of, m, k, n)) * b)   -- (a −0 is +0, as in C)
+                for i = 0, n - 1 do m[i] = fmaf(k[i], c, m[i]) end
+                d.out[(t * heads + h) * n + j] = canon(f32(dot64(value_of, m, q, n) * root))
+            end
+            for i = 0, n - 1 do Sf[so + i] = canon(m[i]) end
         end
     end
 end

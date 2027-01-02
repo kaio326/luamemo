@@ -3,6 +3,8 @@
 -- tokenizer gives the same; both build the list here, so nothing but the answers is stored.
 --
 --   require("eval.nn.bpe_corpus").texts(repo) → { text, … }   (repo: the checkout's root)
+--   .PRE → the pre-tokenizers checked, a list: { name, file = its answers', in eval/fixtures/bpe, … }
+--   .pre_texts(repo, pre) → the texts for one of them: texts(repo), then edges and mixes of its own rules
 --   .sp_texts(repo) → those, then the edges of a SentencePiece-style vocabulary and mixes with its markers
 --                     (luamemo.nn.spbpe, plan 8.7a, checked against Hugging Face's tokenizers:
 --                     eval/nn/gen_spbpe_fixture.lua)
@@ -124,6 +126,32 @@ function M.texts(repo)
     end
     for _, e in ipairs(EDGES) do out[#out + 1] = e end
     mixes(out, M.MIXES, WORDS, 6)
+    return out
+end
+
+-- Qwen3.5's own rules: line ends after punctuation and in runs of white space, contractions in capitals (and with
+-- letters that Unicode lower-cases to ASCII ones, or nearly: the Kelvin sign, a long s), marks before, inside and
+-- after letters, a character before a word.
+local QWEN35_EDGES = {
+    "a.\n", "a.\r\n\r\nb", "a !\n\n b", "?\n ?", ".\r.", ".\n\t.", "x \n", "x \n ", "x \n  y", "x\n\n  y", " \r\n \n\t y", "\r", "\r\r\n ",
+    " \n", "\n ", "  \n  \n  ", "\t\n!", "!\t\n", " !", "  !", " \t!", "! ", "\n!", "\nx", "\rx", "\tx", " \tx",
+    "I'M", "WE'RE WE'Re", "you'LL you'lL", "'D'T'S'M", "'V", "'VE", "'R", "'Re", "'L", "'1", "'\n", "''s", " 's", "'" .. u(0x17F), "'" .. u(0x212A),
+    u(0x301), " " .. u(0x301), "1" .. u(0x301) .. "2", u(0x301) .. "1", "." .. u(0x301), "\n" .. u(0x301), "a" .. u(0x301) .. u(0x302) .. "b",
+    "'" .. u(0x301), "-" .. u(0x301) .. "x", u(0x915) .. u(0x93F) .. u(0x924) .. u(0x93E) .. u(0x92C), " " .. u(0x94D), u(0x378) .. "x", u(0x378) .. " " .. u(0x378),
+    ".x", "..x", " .x", "$x$", "(a)(b)", "a1b2", " 1", "  1", "1 ", ".1", "1.\n2.\n", u(0xBD) .. "x", "<|im_start|>\n\n'S<|im_end|>\r\n",
+}
+local QWEN35_WORDS = { " ", "  ", "\n", "\r\n", "\t", "'", "'S", "'rE", "'Ll", "'v", "s", "1", ".", "!?", u(0x301),
+                       u(0x93F), "a", "Bc", u(0xE9), "<|im_end|>", "<tool>" }
+
+M.PRE = {
+    { name = "smollm", file = "expected.txt" },
+    { name = "qwen35", file = "expected_qwen35.txt", edges = QWEN35_EDGES, words = QWEN35_WORDS },
+}
+
+function M.pre_texts(repo, pre)
+    local out = M.texts(repo)
+    for _, e in ipairs(pre.edges or {}) do out[#out + 1] = e end
+    if pre.words then mixes(out, M.SP_MIXES, pre.words, 1) end      -- (1: made of its words alone)
     return out
 end
 

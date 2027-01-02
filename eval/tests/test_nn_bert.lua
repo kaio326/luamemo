@@ -454,6 +454,12 @@ section("what the engine does not compute is refused by name", function()
         { "q norms, in any layer", with({ n_layer = 2, tensors_extra = { { name = "blk.1.attn_q_norm.weight", dims = { 32 },
             type = 0, data = ("\0"):rep(128) } } }), "blk.1.attn_q_norm.weight is a tensor this graph does not compute" },
         { "a missing pooling type", with({ drop = { "bert.pooling_type" } }), "pooling_type is missing" },
+        { "more layers than the file has tensors",
+            with({ kv_set = { ["bert.block_count"] = { "bert.block_count", "u32", 4294967295 } } }),
+            "bert.block_count is 4294967295, for a file of " },
+        { "a feed-forward beyond any model's", with({ kv_set = {
+            ["bert.feed_forward_length"] = { "bert.feed_forward_length", "u32", 2 ^ 24 } } }),
+            "MB of working memory, beyond any model in a file of 0.0 MB" },
         { "a missing weight", with({ drop = { "blk.0.ffn_up.weight" } }), "blk.0.ffn_up.weight" },
         { "a missing position table", with({ drop = { "position_embd.weight" } }), "position_embd.weight" },
         { "kv heads other than the heads", with({ kv_extra = { { "bert.attention.head_count_kv", "u32", 1 } } }),
@@ -476,6 +482,30 @@ section("what the engine does not compute is refused by name", function()
         local m, why = open_model(p, { kernels = K })
         check(case[1] .. " is refused, by name", m == nil and tostring(why):find(case[3], 1, true), tostring(why))
     end
+end)
+
+-- (a buffer left out of the sum is a size that a file may claim freely)
+section("the working memory that is checked at load is the memory it takes", function()
+    local tensor = require("luamemo.nn.tensor")
+    local loader, kernels_of = tensor.loader, tensor.kernels
+    local asked, took, counting = nil, 0, false
+    local function counted(name, size, fn)
+        local real = tensor[name]
+        return H.with(tensor, name, function(n) if counting then took = took + size * n end; return real(n) end, fn)
+    end
+    local m = counted("floats", 4, function() return counted("bytes", 1, function() return counted("mapped", 1, function()
+        return H.with(tensor, "kernels", function(...) counting = true; return kernels_of(...) end, function()
+            return H.with(tensor, "loader", function(...)
+                local L = loader(...)
+                local room = L.room
+                function L.room(bytes) asked = bytes; return room(bytes) end
+                return L
+            end, open_model, A_path, { kernels = K })
+        end)
+    end) end) end)
+    -- (beside it: the token type's row, one row, the pooled vector and the 1/n of the mean)
+    local rest = 4 * (3 * m.dim + m.n_ctx)
+    check("byte for byte", asked ~= nil and asked + rest == took, ("%s + %d asked, %d taken"):format(asked, rest, took))
 end)
 
 section("the trace hook: llama.cpp's stages", function()

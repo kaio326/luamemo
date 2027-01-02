@@ -516,7 +516,7 @@ function M.parse_args(argv)
         elseif a == "--steps" then o.steps = number(a, 1)
         elseif a == "--kv" then o.kv = value(a)
             local kernels = require("luamemo.nn.kernels")
-            if not kernels.KV[o.kv] then error(("--kv takes %s, not %s"):format(kernels.names(kernels.KV), o.kv), 0) end
+            if not kernels.KV[o.kv] then error(("--kv takes %s, not %s"):format(util.names(kernels.KV), o.kv), 0) end
         elseif a == "--threads" then
             o.threads = {}
             for t in value(a):gmatch("[^,]+") do

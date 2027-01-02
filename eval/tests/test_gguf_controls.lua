@@ -286,15 +286,15 @@ section("memo maintain --max-seconds stops a summary in progress, and writes not
         local summaries, shown = p.rows("repo:slow")
         return #summaries, shown
     end
-    -- (the answer takes 20 s here, the box 2: "cut" is a few seconds, "not cut" 20 and more — far apart on any runner.
-    -- The box is counted in whole seconds, os.time() + 2, so it lasts 1 to 2 s: always longer than memo's start —
-    -- a box of 1 could be over before the model is reached, and then nothing loads at all)
-    local dt, out, code = timed(p.memo, "maintain --scope repo:slow --summarize --max-seconds 2",
+    -- (the answer takes 20 s here, the box 5: "cut" is a few seconds, "not cut" 20 and more — far apart on any runner.
+    -- The box is counted in whole seconds, os.time() + 5, so it lasts 4 to 5 s, which memo's start has to fit in: when it
+    -- is over before the model is reached, nothing loads at all. A box of 2 was, once, on a busy machine)
+    local dt, out, code = timed(p.memo, "maintain --scope repo:slow --summarize --max-seconds 5",
         "MEMO_GGUF_THREADS=8 STUB_SLOW_SECONDS=20")
     local s, v = counts()
-    check(("--max-seconds 2: back in seconds (%.1f s; the answer takes 20)"):format(dt), code == 0 and dt < 8, out)
+    check(("--max-seconds 5: back in seconds (%.1f s; the answer takes 20)"):format(dt), code == 0 and dt < 12, out)
     check("… no summary written, the three notes as they were", s == 0 and v == 3, ("summaries %d, notes %d"):format(s, v))
-    local st = H.slurp(state) or ""
+    local st = H.slurp(state) or ("the model was never reached; memo said: " .. out)
     check("… computing with MEMO_MAINTAIN_THREADS (2), not the foreground's MEMO_GGUF_THREADS (8)",
         st:find("gen_threads=2", 1, true) ~= nil and not st:find("gen_threads=8", 1, true), st)
     check("… with llama.cpp's log quiet", st:find("quiet=1", 1, true) ~= nil, st)

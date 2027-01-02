@@ -39,7 +39,7 @@
 --   only the last token's row matters, and only it is computed; a chunk of a prompt before the last ends there.
 --
 -- Kept as the model has it, not as it is written there:
---   RoPE turns pairs (i, i + hd/2) in Google's files, (2i, 2i + 1) in kernels.rope_norm: the converter permutes the rows
+--   RoPE turns pairs (i, i + hd/2) in Google's files, (2i, 2i + 1) in our file: the converter permutes the rows
 --     of Q and K and the weights of their norms, and nothing after the scores sees the order. A global layer turns only
 --     the first n_rot of its hd values, by angles base^(−2i/hd) = (base^(n_rot/hd))^(−2i/n_rot).
 --   P·x₀ / √E, normed: the norm undoes the factor all but in eps, so eps · E without it.
@@ -340,7 +340,7 @@ function Model:_attention(l, li, pos, n, only)
         k.codes_linear(l.v, cin, sum, n, "codes", s.v, nil, vt)
         k.rms_norm(kt, n, hd, c.eps, l.kn, kt)
         k.rms_norm(vt, n, hd, c.eps, self.ones, vt)
-        k.rope_norm(kt, n, 1, hd, rope)
+        k.rope(kt, n, 1, hd, hd, false, rope)
         if tr then tr("Kcur_pos", li, kt, n, hd); tr("Vcur_normed", li, vt, n, hd) end
         room(ca, pos, n)
         k.quant(KV_K, kt, n, hd, ca.k + (pos - ca.base) * ca.kb)
@@ -351,7 +351,7 @@ function Model:_attention(l, li, pos, n, only)
     local q, a = self.q, self.a
     k.codes_linear(l.q, cin, sum, n, "codes", s.q, nil, q)
     k.rms_norm(q, n * nh, hd, c.eps, l.qn, q)
-    k.rope_norm(q, n, nh, hd, rope)
+    k.rope(q, n, nh, hd, hd, false, rope)
     if tr then tr("Qcur_pos", li, q, n, nh * hd) end
     local npos = pos + n - ca.base
     k.attention(KV, true, q, n, nh, nh, hd, ca.k, ca.v, ca.cells, npos, ceil(npos / BLOCK) * BLOCK, 1, self.S, nil, nil,
